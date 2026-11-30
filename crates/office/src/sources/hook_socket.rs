@@ -342,7 +342,7 @@ pub fn tool_summary(tool: &str, input: &Value) -> String {
     }
     if tool == "AskUserQuestion" {
         if let Some(q) = input.get("questions").and_then(|q| q.get(0)).and_then(|q| q.get("question")).and_then(Value::as_str) {
-            return short(q, 40);
+            return short(q, 200);
         }
     }
     if let Some(x) = s(input, &["pattern", "url", "query", "Query", "description", "prompt"]) {

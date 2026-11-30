@@ -77,31 +77,62 @@ pub fn rss_by_pid(ps_text: &str) -> HashMap<u32, u32> {
         kids.entry(ppid).or_default().push(pid);
     }
 
-    let mut out = HashMap::with_capacity(self_rss.len());
-    for (&root, &root_kb) in &self_rss {
-        let mut kb = root_kb;
-        let mut stack = vec![root];
-        let mut visited = HashSet::from([root]);
-        let mut guard = 0usize;
-        while let Some(p) = stack.pop() {
-            guard += 1;
-            if guard > 10_000 {
-                break;
+    // Post-order once per process: recomputing every descendant tree for every root made
+    // snapshots quadratic in the number of running processes.
+    let mut totals = HashMap::with_capacity(self_rss.len());
+    let mut visiting = HashSet::new();
+    let mut has_cycle = false;
+    for &root in self_rss.keys() {
+        if totals.contains_key(&root) {
+            continue;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((pid, expanded)) = stack.pop() {
+            if totals.contains_key(&pid) {
+                continue;
             }
-            if let Some(children) = kids.get(&p) {
-                for &c in children {
-                    if visited.insert(c) {
-                        if let Some(&ckb) = self_rss.get(&c) {
-                            kb = kb.saturating_add(ckb);
+            if expanded {
+                visiting.remove(&pid);
+                let mut total = self_rss.get(&pid).copied().unwrap_or(0);
+                for child in kids.get(&pid).into_iter().flatten() {
+                    total = total.saturating_add(totals.get(child).copied().unwrap_or(0));
+                }
+                totals.insert(pid, total);
+            } else if visiting.insert(pid) {
+                stack.push((pid, true));
+                for &child in kids.get(&pid).into_iter().flatten().rev() {
+                    if self_rss.contains_key(&child) {
+                        if visiting.contains(&child) {
+                            has_cycle = true;
+                        } else {
+                            stack.push((child, false));
                         }
-                        stack.push(c);
                     }
                 }
             }
         }
-        out.insert(root, (kb / 1024) as u32);
     }
-    out
+    // Real process parentage is acyclic. Keep the old cycle-safe semantics for malformed
+    // snapshots without slowing down the normal path.
+    if has_cycle {
+        for (&root, &root_kb) in &self_rss {
+            let mut total = root_kb;
+            let mut stack = vec![root];
+            let mut visited = HashSet::from([root]);
+            while let Some(pid) = stack.pop() {
+                if let Some(children) = kids.get(&pid) {
+                    for &child in children {
+                        if visited.insert(child) {
+                            total = total.saturating_add(self_rss.get(&child).copied().unwrap_or(0));
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            totals.insert(root, total);
+        }
+    }
+    totals.into_iter().map(|(pid, kb)| (pid, (kb / 1024) as u32)).collect()
 }
 
 pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {

@@ -869,11 +869,24 @@ impl App {
             .clone()
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| self.default_cwd(scene));
+        let question = if a.state == AgentState::NeedsYou
+            && a.current_tool.as_deref() == Some("AskUserQuestion")
+            && !a.activity.trim().is_empty()
+        {
+            Some(a.activity.trim())
+        } else if target.state == AgentState::NeedsYou
+            && target.current_tool.as_deref() == Some("AskUserQuestion")
+            && !target.activity.trim().is_empty()
+        {
+            Some(target.activity.trim())
+        } else {
+            None
+        };
         self.popup = Popup::Dispatch {
             field: 2,
             target_idx: 0,
             cwd,
-            prompt: String::new(),
+            prompt: question.map(|q| format!("Answer the question raised in the office: {q}\n\n")).unwrap_or_default(),
             followup: Some((target.id.clone(), target.label.clone())),
         };
     }
@@ -1249,6 +1262,15 @@ impl App {
                             }
                             any_checked = true;
                             if let Some(a) = scene.agents.get(&t.id) {
+                                let still_idle = matches!(a.state, AgentState::Idle | AgentState::Done);
+                                let has_active_child = scene.agents.values().any(|child| {
+                                    child.parent.as_deref() == Some(a.id.as_str())
+                                        && !matches!(child.state, AgentState::Idle | AgentState::Done | AgentState::Leaving)
+                                });
+                                if a.pid != Some(t.pid) || !still_idle || has_active_child {
+                                    last_err = Some(anyhow::anyhow!("{} is no longer idle; skipped", a.label));
+                                    continue;
+                                }
                                 match ctl.kill_agent(a, t.pid) {
                                     Ok(()) => {
                                         stopped += 1;

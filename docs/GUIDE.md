@@ -56,6 +56,9 @@ each session its own floor colour, so you can follow who belongs where.
   3 m 58 s`), and four views (Summary, Full, Brief, Raw; see below). Errors and
   questions for you are shown in red or yellow right under the title. Use `↑` `↓` / `PgUp`
   `PgDn` to scroll, `g` to go to the sender, `o` to resume its session, `esc` to go back.
+- When an agent is waiting on a question, select it and press `f`. The reply box opens in the
+  office with the question copied into the prompt; add your answer and press `Enter` to send it
+  to that session. The agent's response returns through the normal inbox/report flow.
 
 ### The report reader in detail
 
@@ -69,7 +72,7 @@ Below it are four **views**. Switch with `Tab` or `←` `→`:
 
 | View | What it shows |
 |---|---|
-| Summary | the status line, the first paragraph, and short bullet cards for the lists it finds (Findings, Required changes, Risks, Open issues, Next steps, numbered items or the first table). Words like critical, major, minor, high or low colour the bullet. |
+| Summary | the status line, the first readable paragraph, and short bullet cards for key lists (Findings, Required changes, Risks, Open issues, Next steps, numbered items or the first table). Fenced code and standalone shell commands are omitted. Words like critical, major, minor, high or low colour the bullet. |
 | Full | the whole text, formatted |
 | Brief | what the agent was asked |
 | Raw | the unformatted text, exactly as received |
@@ -87,9 +90,17 @@ keeps its own `1`-`9` while it is open). With the sidebar hidden, pressing a num
 | Tab | What it shows |
 |---|---|
 | `1 Agents` | the agent list, the selected agent's inspector, the router gauge and the alerts (the original view) |
-| `2 Jobs` | one block per ROSSO job: its name, the subject, how many documents it has, who sent the last one, a status (`active`, `idle`, `done`, `blocked`, `failed`), the latest verdict, how long ago, and a progress bar. The bar shows how far the job got through the pipeline: memo, task card, critique, decision, work order, sign-off, inspection. `↑` `↓` pick a job, `enter` opens its latest document. |
+| `2 Jobs` | one block per ROSSO job: its name, the subject, how many documents it has, who sent the last one, a status (`active`, `idle`, `done`, `blocked`, `failed`), the latest verdict, how long ago, and a progress bar. The bar shows how far the job got through the pipeline: memo, task card, critique, decision, work order, sign-off, inspection. An `AUTO` job runs the configured autonomous pipeline; its phase and call count show what it is doing and how much of its call budget it has used. `execute` means the pipeline is carrying out approved work. `R` resumes a paused/failed job; `X` aborts a running job. `↑` `↓` pick a job, `enter` opens its latest document. |
 | `3 Activity` | a timeline, newest first: `✉` a brief, `📁` a report, `⬆` a result for you, `⚠` an escalation, `✓` / `✗` a passed / failed verdict, `●` an agent that needs you, hit an error or finished. `↑` `↓` pick a line, `enter` reads the document. |
 | `4 Stats` | the router's busy slots against its capacity (green, then yellow, then red as it fills), memory pressure and queue, alert counts by level, token totals, a small graph of total cost over the last 30 minutes, another of how many agents were active, and bars for what each session has cost (top six). The graphs fill in as time passes: a point is taken every 10 seconds. |
+
+### Security Desk
+
+Security Desk watches the local `agy-guard` decision log. Denials appear as warnings with the
+agent, tool, and reason; command contents are deliberately not copied into alerts or summaries.
+The guard character reacts briefly to a denial. Use the Activity tab to review the alert history,
+and the Stats tab to see the cumulative denial count and the most recent blocked agent/tool. The log watcher starts at
+the end of the existing file, so old decisions are not replayed when the office opens.
 
 The header also shows a compact strip on the right when the window is wide enough:
 `● 3 active · ✉ 2 · $4.12 · router 2/5` (agents working, unread inbox items, total cost, busy and

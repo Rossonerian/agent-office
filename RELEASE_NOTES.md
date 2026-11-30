@@ -1,6 +1,15 @@
-# office_mode v1.2.0 Release Notes
+# office_mode v1.2.1 Release Notes
 
 Pixel-art native desktop & terminal office for your AI coding agents (**Claude Code** & **Antigravity**).
+
+## What's improved
+
+- Cleaner report summaries omit fenced code and standalone shell commands.
+- Agent replies can be composed directly in the office from a waiting question.
+- Free RAM revalidates an agent's state and process ID before stopping it.
+- Session memory tracking avoids repeated process-tree walks, reducing background CPU use.
+- Security stats show denial totals and the most recently blocked agent/tool.
+- Auto job phases and their meaning are explained in the guide.
 
 Includes `office`, `office_mode`, `office-hook`, and the native `office-desktop` GUI app (launch directly or via `office desktop`).
 

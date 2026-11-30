@@ -1158,6 +1158,19 @@ fn draw_stats(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: u
             Span::styled(format!("warn {aw}"), Style::new().fg(level_color(AlertLevel::Warn))),
             Span::raw(" · "),
             Span::styled(format!("crit {ac}"), Style::new().fg(if ac > 0 { Color::LightRed } else { Color::DarkGray })),
+            Span::raw(" · "),
+            Span::styled(
+                format!(
+                    "guard {}{}",
+                    scene.guard.deny_total,
+                    if scene.guard.deny_total > 0 {
+                        format!(" · {}/{}", scene.guard.last_agent, scene.guard.last_tool)
+                    } else {
+                        String::new()
+                    }
+                ),
+                Style::new().fg(if scene.guard.deny_total > 0 { Color::LightRed } else { Color::DarkGray }),
+            ),
         ])),
         areas[2],
     );

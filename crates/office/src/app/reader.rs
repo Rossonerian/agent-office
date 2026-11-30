@@ -499,7 +499,22 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
 
 /// The "Summary" of some content: its first paragraph, or its first three bullets.
 pub fn summary_of(content: &str) -> String {
-    let lines: Vec<&str> = content.lines().map(str::trim_end).collect();
+    let mut in_fence = false;
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                return false;
+            }
+            if in_fence {
+                return false;
+            }
+            !is_command_line(trimmed)
+        })
+        .collect();
     let mut i = 0;
     // Skip leading blanks, headings, rules and fences' openers.
     while i < lines.len() && (lines[i].trim().is_empty() || heading(lines[i]).is_some() || lines[i].trim_start().starts_with("---")) {
@@ -522,6 +537,15 @@ pub fn summary_of(content: &str) -> String {
         }
     }
     out.join("\n")
+}
+
+fn is_command_line(line: &str) -> bool {
+    let line = line.trim_start_matches(['-', '*', ' ', '`']);
+    line.starts_with("$ ")
+        || line.starts_with("% ")
+        || ["cargo ", "npm ", "pnpm ", "yarn ", "bun ", "git ", "sudo ", "curl ", "wget ", "docker ", "kubectl "]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
 }
 
 /// First readable line of some content (for the inbox card), markers stripped.
@@ -981,7 +1005,11 @@ pub fn tab_lines(r: &Report, tab: ReaderTab, width: usize) -> Vec<Line<'static>>
                 }
                 v.extend(render_markdown(&summary, w));
             }
-            let lists = key_lists(&content);
+            let mut lists = key_lists(&content);
+            for list in &mut lists {
+                list.items.retain(|(item, _)| !is_command_line(item));
+            }
+            lists.retain(|list| !list.items.is_empty());
             if !lists.is_empty() {
                 v.push(Line::raw(""));
                 v.extend(render_key_lists(&lists, w));
