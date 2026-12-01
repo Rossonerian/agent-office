@@ -132,8 +132,7 @@ jobs:
           "@echo off`r`nstart `"`" `"%~dp0office-desktop.exe`" %*`r`n" | Out-File -FilePath "$Stage\Launch Agent Office.cmd" -Encoding ascii
           Compress-Archive -Path "$Stage\*" -DestinationPath "dist\$Archive" -Force
           $Hash = (Get-FileHash -Path "dist\$Archive" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$Hash  $Archive" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii -NoNewline
-          "`n" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii -Append
+          "$Hash  $Archive" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii
 
       - uses: actions/upload-artifact@v4
         with:
@@ -166,7 +165,7 @@ jobs:
       - name: Build SHA256SUMS.txt
         run: |
           cd artifacts
-          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          awk 'NF' *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create Release Notes

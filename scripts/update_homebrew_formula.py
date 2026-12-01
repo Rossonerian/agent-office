@@ -25,6 +25,8 @@ def main() -> None:
 
     sums = {}
     for line in Path(sums_path).read_text().splitlines():
+        if not line.strip():
+            continue
         digest, filename = line.split(maxsplit=1)
         sums[filename.strip()] = digest
 
