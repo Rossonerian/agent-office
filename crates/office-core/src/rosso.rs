@@ -262,6 +262,7 @@ mod tests {
             last_tool_ok: None,
             resume_id: None,
             pending_permission: None,
+            pending_question: None,
         }
     }
 

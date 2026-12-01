@@ -80,6 +80,36 @@ pub struct Agent {
     pub resume_id: Option<String>,
     /// Pending Claude permission request id (control action: approve/deny).
     pub pending_permission: Option<String>,
+    /// Pending `AskUserQuestion` prompt awaiting user answer from the office.
+    #[serde(default)]
+    pub pending_question: Option<PendingQuestion>,
+}
+
+/// One selectable option in an `AskUserQuestion` prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// One question in an `AskUserQuestion` prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuestionPrompt {
+    pub question: String,
+    pub header: String,
+    pub options: Vec<QuestionOption>,
+    #[serde(alias = "multiSelect")]
+    pub multi_select: bool,
+}
+
+/// Pending `AskUserQuestion` request on an agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingQuestion {
+    pub request_id: String,
+    pub questions: Vec<QuestionPrompt>,
 }
 
 impl Agent {
@@ -178,6 +208,18 @@ pub struct Scene {
     /// Security Desk (agy-guard) tallies.
     #[serde(default)]
     pub guard: GuardStats,
+    /// Total `GuardDecision` allow events observed.
+    #[serde(default)]
+    pub guard_allows: u64,
+    /// Total `GuardDecision` deny events observed.
+    #[serde(default)]
+    pub guard_denials: u64,
+    /// Recent Security Desk decisions (bounded to `MAX_GUARD_EVENTS` = 64).
+    #[serde(default)]
+    pub guard_events: Vec<GuardEvent>,
+    /// Daily/provider budget and quota status.
+    #[serde(default)]
+    pub credits: CreditsStatus,
     /// Extra agy-route --status fields (orphans, reserved RAM, role models).
     #[serde(default)]
     pub router_extra: RouterExtra,
@@ -193,6 +235,9 @@ pub struct Scene {
     /// Active/recent `rosso-auto` autonomous pipeline jobs.
     #[serde(default)]
     pub auto_jobs: Vec<AutoJob>,
+    /// Active Antigravity native team/swarm snapshots.
+    #[serde(default)]
+    pub teams: Vec<SwarmTeam>,
     pub alerts: Vec<Alert>,
     pub router: RouterStatus,
     pub total_tokens: u64,
@@ -224,6 +269,30 @@ pub struct GuardStats {
 }
 
 pub const MAX_GUARD_REASONS: usize = 24;
+pub const MAX_GUARD_EVENTS: usize = 64;
+
+/// One Security Desk (`agy-guard`) decision event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardEvent {
+    pub at_ms: u64,
+    pub agent: String,
+    pub tool: String,
+    pub decision: String,
+    pub reason: String,
+}
+
+/// Daily budget and provider quota snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreditsStatus {
+    pub today_cost_usd: f64,
+    pub daily_budget_usd: f64,
+    pub quota_exhausted: bool,
+    pub quota_note: Option<String>,
+    pub reset_hint: Option<String>,
+    pub extra_label: Option<String>,
+}
 
 /// `agy-route --status` fields beyond `RouterStatus`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -296,4 +365,31 @@ pub struct AutoJob {
     pub report_path: Option<String>,
     pub needs_path: Option<String>,
     pub last_error: Option<String>,
+}
+
+/// One member in an Antigravity native team/swarm.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmMember {
+    pub name: String,
+    pub role: String,
+    pub model: String,
+    pub state: String,
+    pub killed: bool,
+    pub conversation_id: String,
+    pub last_post: Option<String>,
+}
+
+/// Snapshot of an Antigravity native team/swarm.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmTeam {
+    pub id: String,
+    pub title: String,
+    pub backend: String,
+    pub goal_title: Option<String>,
+    pub goal_line: Option<String>,
+    pub members: Vec<SwarmMember>,
+    pub tasks_total: usize,
+    pub tasks_done: usize,
+    pub recent_messages: Vec<String>,
+    pub updated_ms: u64,
 }

@@ -17,11 +17,15 @@ $ErrorActionPreference = "Stop"
 
 $Repo = "Rossonerian/office_mode"
 $Target = "x86_64-pc-windows-msvc"
+$StartMenuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "Agent Office.lnk"
 
 if ($Uninstall) {
     Write-Host "Removing office_mode from $InstallDir ..."
     if (Test-Path $InstallDir) {
         Remove-Item -Recurse -Force $InstallDir
+    }
+    if (Test-Path $StartMenuShortcut) {
+        Remove-Item -Force $StartMenuShortcut -ErrorAction SilentlyContinue
     }
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($UserPath) {
@@ -73,8 +77,12 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Copy-Item -Path (Join-Path $UnpackDir "office.exe") -Destination (Join-Path $InstallDir "office.exe") -Force
     Copy-Item -Path (Join-Path $UnpackDir "office-hook.exe") -Destination (Join-Path $InstallDir "office-hook.exe") -Force
+    $DesktopExe = Join-Path $InstallDir "office-desktop.exe"
     if (Test-Path (Join-Path $UnpackDir "office-desktop.exe")) {
-        Copy-Item -Path (Join-Path $UnpackDir "office-desktop.exe") -Destination (Join-Path $InstallDir "office-desktop.exe") -Force
+        Copy-Item -Path (Join-Path $UnpackDir "office-desktop.exe") -Destination $DesktopExe -Force
+    }
+    if (Test-Path (Join-Path $UnpackDir "Launch Agent Office.cmd")) {
+        Copy-Item -Path (Join-Path $UnpackDir "Launch Agent Office.cmd") -Destination (Join-Path $InstallDir "Launch Agent Office.cmd") -Force
     }
 
     $DestAssets = Join-Path $InstallDir "assets"
@@ -99,12 +107,27 @@ try {
         Write-Host "Added $InstallDir to User PATH."
     }
 
+    if ((Test-Path $DesktopExe) -and [Environment]::UserInteractive) {
+        try {
+            $WshShell = New-Object -ComObject WScript.Shell
+            $Shortcut = $WshShell.CreateShortcut($StartMenuShortcut)
+            $Shortcut.TargetPath = $DesktopExe
+            $Shortcut.WorkingDirectory = $InstallDir
+            $Shortcut.Description = "Pixel-art desktop office for AI coding agents"
+            $Shortcut.Save()
+            Write-Host "Created Start Menu shortcut: $StartMenuShortcut"
+        }
+        catch {
+            Write-Host "Note: could not create Start Menu shortcut; launch $DesktopExe directly."
+        }
+    }
+
     Write-Host ""
     Write-Host "Installed office_mode ($Version) to $InstallDir"
     Write-Host "Next steps:"
     Write-Host "  office install-hooks   # wire Claude Code + Antigravity hooks"
     Write-Host "  office doctor          # check setup & bundled themes"
-    Write-Host "  office desktop --demo  # preview native desktop app (or 'office-desktop')"
+    Write-Host "  office desktop --demo  # preview native desktop app (or run 'office-desktop.exe' directly)"
     Write-Host "  office demo            # preview terminal office with synthetic agents"
     Write-Host "  office                 # launch live terminal office (or 'office desktop')"
 }

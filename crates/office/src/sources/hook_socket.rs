@@ -1,6 +1,6 @@
 //! Hook IPC listener for office-hook lines; decodes Claude Code and Antigravity hook payloads into Events.
 use super::{basename, reports, short};
-use office_core::model::{AgentKind, AgentState, ReportKind};
+use office_core::model::{AgentKind, AgentState, QuestionPrompt, ReportKind};
 use office_core::{config::Config, paths, Event, EventKind, SourceKind};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
@@ -368,6 +368,13 @@ fn ev(at: u64, source: SourceKind, kind: EventKind) -> Event {
     Event { at_ms: at, source, kind }
 }
 
+fn parse_questions(input: &Value) -> Vec<QuestionPrompt> {
+    input
+        .get("questions")
+        .and_then(|q| serde_json::from_value::<Vec<QuestionPrompt>>(q.clone()).ok())
+        .unwrap_or_default()
+}
+
 fn decode_claude(p: &Value, hook_event: Option<&str>, request_id: Option<String>, at: u64) -> Vec<Event> {
     let Some(session) = s(p, &["session_id"]) else { return vec![] };
     let name = s(p, &["hook_event_name"]).or(hook_event).unwrap_or("");
@@ -439,6 +446,12 @@ fn decode_claude(p: &Value, hook_event: Option<&str>, request_id: Option<String>
         }
         "PreToolUse" => {
             out.push(ev(at, src, EventKind::ToolStart { id: id.clone(), tool: tool.clone(), summary: tool_summary(&tool, &input) }));
+            if tool == "AskUserQuestion" {
+                if let Some(req_id) = request_id {
+                    let questions = parse_questions(&input);
+                    out.push(ev(at, src, EventKind::QuestionRequested { id: id.clone(), request_id: req_id, questions }));
+                }
+            }
         }
         "PostToolUse" => out.push(ev(at, src, EventKind::ToolEnd { id: id.clone(), tool, ok: true })),
         "PostToolUseFailure" => {
@@ -464,6 +477,11 @@ fn decode_claude(p: &Value, hook_event: Option<&str>, request_id: Option<String>
         "OfficePermissionResolved" => {
             if let Some(r) = request_id.or_else(|| s(p, &["request_id"]).map(str::to_string)) {
                 out.push(ev(at, src, EventKind::PermissionResolved { id: id.clone(), request_id: r }));
+            }
+        }
+        "OfficeQuestionResolved" => {
+            if let Some(r) = request_id.or_else(|| s(p, &["request_id"]).map(str::to_string)) {
+                out.push(ev(at, src, EventKind::QuestionResolved { id: id.clone(), request_id: r }));
             }
         }
         "Stop" => {
@@ -720,6 +738,62 @@ mod tests {
         let end = r#"{"source":"claude","payload":{"session_id":"s","hook_event_name":"SessionEnd"}}"#;
         assert!(matches!(decode_line(end, 0)[1].kind, EventKind::Gone { .. }));
         assert!(decode_line("not json", 0).is_empty());
+    }
+
+    #[test]
+    fn decodes_ask_user_question_and_resolution() {
+        let ask = serde_json::json!({
+            "source": "claude",
+            "ts": 42,
+            "request_id": "q-123",
+            "payload": {
+                "session_id": "s1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "AskUserQuestion",
+                "tool_input": {
+                    "questions": [
+                        {
+                            "question": "Which database should we use?",
+                            "header": "Database",
+                            "multiSelect": true,
+                            "options": [
+                                {"label": "Postgres", "description": "Relational DB"},
+                                {"label": "SQLite", "description": "Embedded DB"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let evs = decode_line(&ask, 0);
+        assert_eq!(kinds(&evs), vec!["AgentSeen", "ToolStart", "QuestionRequested"]);
+        match &evs[2].kind {
+            EventKind::QuestionRequested { id, request_id, questions } => {
+                assert_eq!(id, "cc:s1");
+                assert_eq!(request_id, "q-123");
+                assert_eq!(questions.len(), 1);
+                assert_eq!(questions[0].question, "Which database should we use?");
+                assert_eq!(questions[0].header, "Database");
+                assert!(questions[0].multi_select);
+                assert_eq!(questions[0].options.len(), 2);
+                assert_eq!(questions[0].options[0].label, "Postgres");
+                assert_eq!(questions[0].options[0].description, "Relational DB");
+            }
+            k => panic!("expected QuestionRequested, got {k:?}"),
+        }
+
+        // Without request_id, PreToolUse AskUserQuestion does not emit QuestionRequested
+        let no_req = r#"{"source":"claude","payload":{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[]}}}"#;
+        assert_eq!(kinds(&decode_line(no_req, 0)), vec!["AgentSeen", "ToolStart"]);
+
+        let resolved = r#"{"source":"claude","request_id":"q-123","payload":{"session_id":"s1","hook_event_name":"OfficeQuestionResolved"}}"#;
+        let evs = decode_line(resolved, 99);
+        assert_eq!(kinds(&evs), vec!["AgentSeen", "QuestionResolved"]);
+        assert!(matches!(
+            &evs[1].kind,
+            EventKind::QuestionResolved { id, request_id } if id == "cc:s1" && request_id == "q-123"
+        ));
     }
 
     #[test]

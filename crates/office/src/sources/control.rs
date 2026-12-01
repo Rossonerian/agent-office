@@ -40,18 +40,51 @@ fn exe_stem(name: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
+fn has_exe_segment(s: &str, name: &str) -> bool {
+    for sep in ['/', '\\'] {
+        let needle = format!("{sep}{name}");
+        let mut rest = s;
+        while let Some(pos) = rest.find(&needle) {
+            let after = &rest[pos + needle.len()..];
+            if after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.to_ascii_lowercase().starts_with(".exe")
+            {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 /// True when `comm`/`cmd` identify a killable agent CLI or `agy-route` process (never `office`,
-/// shells, `launchd`, or Electron/Antigravity GUI helpers).
+/// shells, `launchd`, or Electron/Antigravity/Claude GUI helpers).
 pub fn is_killable_agent_cmd(comm: &str, cmd: &str) -> bool {
+    let comm_base = exe_stem(&super::basename(comm.trim()));
+    let cmd_base = exe_stem(&super::basename(cmd.split_whitespace().next().unwrap_or("")));
     if comm.contains(".app/Contents/")
         || cmd.contains(".app/Contents/")
+        || comm.contains("Claude Helper")
+        || cmd.contains("Claude Helper")
         || comm.contains("Antigravity Helper")
         || cmd.contains("Antigravity Helper")
+        || comm_base == "electron"
+        || cmd_base == "electron"
+        || cmd.contains("/Electron")
+        || cmd.contains("\\Electron")
     {
         return false;
     }
-    let comm_base = exe_stem(&super::basename(comm.trim()));
-    let cmd_base = exe_stem(&super::basename(cmd.split_whitespace().next().unwrap_or("")));
+    if matches!(
+        comm_base.as_str(),
+        "zsh" | "bash" | "sh" | "fish" | "dash" | "tcsh" | "csh" | "launchd" | "office"
+    ) || matches!(
+        cmd_base.as_str(),
+        "zsh" | "bash" | "sh" | "fish" | "dash" | "tcsh" | "csh" | "launchd" | "office"
+    ) {
+        return false;
+    }
     let is_base = |name: &str| comm_base == name || cmd_base == name;
     if is_base("claude") || is_base("agy") {
         return true;
@@ -64,7 +97,17 @@ pub fn is_killable_agent_cmd(comm: &str, cmd: &str) -> bool {
     {
         return true;
     }
-    false
+    // Paths containing spaces (e.g. `.../Application Support/Claude/claude-code/.../claude`)
+    // truncate `cmd_base` at the first space; check full `comm` and `cmd` for agent segments.
+    [comm, cmd].iter().any(|s| {
+        has_exe_segment(s, "claude")
+            || has_exe_segment(s, "agy")
+            || s.contains("/claude-code/")
+            || s.contains("\\claude-code\\")
+            || s.contains("agy-route")
+            || s.contains("rosso-auto")
+            || s.contains("rosso-run")
+    })
 }
 
 #[cfg(unix)]
@@ -203,9 +246,7 @@ pub fn reap_orphan_agy() -> anyhow::Result<(usize, u32)> {
     Ok((0, 0))
 }
 
-/// Answer a pending Claude permission request that office-hook --permission is waiting on
-/// (write "allow"/"deny" to <runtime_dir>/decisions/<request_id>).
-pub fn resolve_permission(request_id: &str, allow: bool) -> anyhow::Result<()> {
+fn write_decision(request_id: &str, suffix: &str, bytes: &[u8]) -> anyhow::Result<()> {
     let id = paths::sanitize_id(request_id);
     anyhow::ensure!(!id.is_empty(), "empty request id");
     let _ = paths::ensure_runtime_dir()?;
@@ -219,8 +260,21 @@ pub fn resolve_permission(request_id: &str, allow: bool) -> anyhow::Result<()> {
     {
         std::fs::create_dir_all(&dir)?;
     }
-    paths::atomic_write(&dir.join(&id), if allow { b"allow" } else { b"deny" })?;
+    paths::atomic_write(&dir.join(format!("{id}{suffix}")), bytes)?;
     Ok(())
+}
+
+/// Answer a pending Claude permission request that office-hook --permission is waiting on
+/// (write "allow"/"deny" to <runtime_dir>/decisions/<request_id>).
+pub fn resolve_permission(request_id: &str, allow: bool) -> anyhow::Result<()> {
+    write_decision(request_id, "", if allow { b"allow" } else { b"deny" })
+}
+
+/// Answer a pending Claude AskUserQuestion prompt that office-hook is waiting on
+/// (write JSON answers to <runtime_dir>/decisions/<request_id>.json).
+pub fn resolve_question(request_id: &str, answers_json: &serde_json::Value) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(answers_json)?;
+    write_decision(request_id, ".json", &bytes)
 }
 
 /// Validates a Claude/Agy session identifier: non-empty, <= 128 chars, does not start with `'-'`,
@@ -748,10 +802,22 @@ mod tests {
         assert!(is_killable_agent_cmd("bun", "/opt/homebrew/bin/bun /Users/u/.claude/bin/rosso-auto demo --task hi"));
         assert!(is_killable_agent_cmd("bun", "bun /Users/u/.claude/bin/rosso-run --plan p"));
         assert!(is_killable_agent_cmd("node", "node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"));
+        assert!(is_killable_agent_cmd(
+            "Application",
+            "/Users/u/Library/Application Support/Claude/claude-code/2.1.330/abc/claude --resume s1"
+        ));
+        assert!(is_killable_agent_cmd(
+            "",
+            "/Users/u/Library/Application Support/Claude/claude-code/2.1.330/abc/claude --resume s1"
+        ));
 
         assert!(!is_killable_agent_cmd("office", "/Users/u/bin/office"));
         assert!(!is_killable_agent_cmd("zsh", "/bin/zsh -lic claude"));
         assert!(!is_killable_agent_cmd("launchd", "/sbin/launchd"));
+        assert!(!is_killable_agent_cmd(
+            "Claude Helper",
+            "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper"
+        ));
         assert!(!is_killable_agent_cmd(
             "Antigravity Helper",
             "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper"

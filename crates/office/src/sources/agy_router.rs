@@ -1,7 +1,7 @@
 //! agy-route watcher: `ps` scan of live routers (1 s), slot/worker lock files, dry-run capacity (5 s),
 //! and the audit log tail (~/.claude/run/agy-route.log.jsonl) for failed calls.
 use super::basename;
-use office_core::model::{AgentKind, AgentState, Alert, AlertLevel, FailureInfo, QueueTicket, ReportKind, RouterExtra, RouterStatus};
+use office_core::model::{AgentKind, AgentState, Alert, AlertLevel, CreditsStatus, FailureInfo, QueueTicket, ReportKind, RouterExtra, RouterStatus};
 use office_core::{config::Config, paths, AgentId, Event, EventKind, SourceKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -52,6 +52,10 @@ struct Shared {
     role_models: HashMap<String, String>,
     /// Last orphan count alerted on.
     orphans_alerted: u32,
+    /// Recent quota exhaustion state from agy-route.log.jsonl.
+    quota_exhausted: bool,
+    quota_note: Option<String>,
+    reset_hint: Option<String>,
 }
 
 pub fn spawn(cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
@@ -63,31 +67,39 @@ pub fn spawn(cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
         std::thread::Builder::new().name("agy-scan".into()).spawn(move || scan_loop(cfg, tx, shared, run_dir))?;
     }
     {
-        let (route, tx, shared) = (cfg.agy_route.clone(), tx.clone(), shared.clone());
-        std::thread::Builder::new().name("agy-dry-run".into()).spawn(move || loop {
-            if Path::new(&route).exists() {
-                if let Some(text) = run_dry(&route) {
-                    let mut st = parse_dry_run(&text);
-                    let scan_queued = shared.lock().map(|s| s.queued).unwrap_or(0);
-                    st.queued = st.queued.max(scan_queued);
-                    let extra = parse_router_extra(&text);
-                    let mut evs = vec![EventKind::Router(st)];
-                    if let Ok(mut sh) = shared.lock() {
-                        sh.role_models = extra.role_models.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                        if let Some(a) = orphan_alert(extra.orphans, sh.orphans_alerted, paths::now_ms()) {
-                            evs.push(EventKind::Alert(a));
+        let (cfg_c, route, tx, shared) = (cfg.clone(), cfg.agy_route.clone(), tx.clone(), shared.clone());
+        let projects_dir = paths::claude_dir().join("projects");
+        std::thread::Builder::new().name("agy-dry-run".into()).spawn(move || {
+            let mut cost_cache: HashMap<PathBuf, (std::time::SystemTime, u64, f64)> = HashMap::new();
+            loop {
+                if Path::new(&route).exists() {
+                    if let Some(text) = run_dry(&route) {
+                        let mut st = parse_dry_run(&text);
+                        let scan_queued = shared.lock().map(|s| s.queued).unwrap_or(0);
+                        st.queued = st.queued.max(scan_queued);
+                        let extra = parse_router_extra(&text);
+                        let mut evs = vec![EventKind::Router(st)];
+                        if let Ok(mut sh) = shared.lock() {
+                            sh.role_models = extra.role_models.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                            if let Some(a) = orphan_alert(extra.orphans, sh.orphans_alerted, paths::now_ms()) {
+                                evs.push(EventKind::Alert(a));
+                            }
+                            sh.orphans_alerted = extra.orphans;
                         }
-                        sh.orphans_alerted = extra.orphans;
-                    }
-                    evs.push(EventKind::RouterExtra(extra));
-                    for k in evs {
-                        if tx.send(Event::now(SourceKind::AgyRouter, k)).is_err() {
-                            return;
+                        evs.push(EventKind::RouterExtra(extra));
+                        for k in evs {
+                            if tx.send(Event::now(SourceKind::AgyRouter, k)).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
+                let credits = build_credits_status(&cfg_c, &projects_dir, &shared, &mut cost_cache);
+                if tx.send(Event::now(SourceKind::AgyRouter, EventKind::Credits(credits))).is_err() {
+                    return;
+                }
+                std::thread::sleep(DRY_RUN_EVERY);
             }
-            std::thread::sleep(DRY_RUN_EVERY);
         })?;
     }
     {
@@ -848,6 +860,11 @@ fn audit_loop(log: PathBuf, tx: Sender<Event>, shared: Arc<Mutex<Shared>>) {
                             if let Some(m) = v.get("model").and_then(Value::as_str) {
                                 s.models.insert(role.clone(), m.to_string());
                             }
+                            let (mut qe, mut qn, mut rh) = (s.quota_exhausted, s.quota_note.take(), s.reset_hint.take());
+                            update_quota_from_audit(&v, &mut qe, &mut qn, &mut rh);
+                            s.quota_exhausted = qe;
+                            s.quota_note = qn;
+                            s.reset_hint = rh;
                             agent = s.recent.get(&(role.clone(), canon_cwd(&cwd))).cloned();
                         }
                         if replay {
@@ -883,6 +900,215 @@ fn audit_loop(log: PathBuf, tx: Sender<Event>, shared: Arc<Mutex<Shared>>) {
             }
         }
         std::thread::sleep(SCAN_EVERY);
+    }
+}
+
+fn build_credits_status(
+    cfg: &Config,
+    projects_dir: &Path,
+    shared: &Arc<Mutex<Shared>>,
+    cost_cache: &mut HashMap<PathBuf, (std::time::SystemTime, u64, f64)>,
+) -> CreditsStatus {
+    let (quota_exhausted, quota_note, reset_hint) = shared
+        .lock()
+        .map(|s| (s.quota_exhausted, s.quota_note.clone(), s.reset_hint.clone()))
+        .unwrap_or_default();
+    let today_cost_usd = today_transcript_cost(cfg, projects_dir, cost_cache);
+    let extra_label = cfg.credits.provider_cmd.as_deref().and_then(run_provider_cmd);
+    CreditsStatus {
+        today_cost_usd,
+        daily_budget_usd: cfg.credits.daily_budget_usd,
+        quota_exhausted,
+        quota_note,
+        reset_hint,
+        extra_label,
+    }
+}
+
+/// Update quota exhaustion and reset hints from a single `agy-route.log.jsonl` entry.
+pub fn update_quota_from_audit(
+    v: &Value,
+    quota_exhausted: &mut bool,
+    quota_note: &mut Option<String>,
+    reset_hint: &mut Option<String>,
+) {
+    let code = v.get("errorCode").and_then(Value::as_str).unwrap_or("");
+    let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+    let err_txt = v
+        .get("error")
+        .or_else(|| v.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lower = err_txt.to_ascii_lowercase();
+    let exhausted = code.eq_ignore_ascii_case("QUOTA_EXHAUSTED")
+        || status.eq_ignore_ascii_case("QUOTA_EXHAUSTED")
+        || lower.contains("quota_exhausted")
+        || lower.contains("quota exhausted");
+    if exhausted {
+        *quota_exhausted = true;
+        *quota_note = Some(if !err_txt.is_empty() {
+            super::short(err_txt, 80)
+        } else {
+            "QUOTA_EXHAUSTED".into()
+        });
+        let explicit_reset = v
+            .get("resetHint")
+            .or_else(|| v.get("resetAt"))
+            .or_else(|| v.get("reset"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| super::short(s, 60));
+        *reset_hint = explicit_reset.or_else(|| {
+            lower
+                .find("reset")
+                .map(|idx| super::short(&err_txt[idx..], 60))
+        });
+    } else if (status.eq_ignore_ascii_case("OK") || status.eq_ignore_ascii_case("SUCCESS"))
+        && code.is_empty()
+    {
+        *quota_exhausted = false;
+        *quota_note = None;
+        *reset_hint = None;
+    }
+}
+
+fn today_start_system_time() -> std::time::SystemTime {
+    let now = std::time::SystemTime::now();
+    #[cfg(unix)]
+    {
+        if let Ok(d) = now.duration_since(std::time::UNIX_EPOCH) {
+            let secs = d.as_secs() as libc::time_t;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            unsafe { libc::localtime_r(&secs, &mut tm) };
+            let elapsed_today = (tm.tm_hour as u64) * 3600 + (tm.tm_min as u64) * 60 + (tm.tm_sec as u64);
+            return now.checked_sub(Duration::from_secs(elapsed_today)).unwrap_or(now);
+        }
+    }
+    now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
+}
+
+fn collect_recent_jsonl(dir: &Path, depth: u32, cutoff: std::time::SystemTime, out: &mut Vec<(PathBuf, std::time::SystemTime, u64)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() && depth < 3 {
+            collect_recent_jsonl(&p, depth + 1, cutoff, out);
+        } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            if let Ok(mtime) = meta.modified() {
+                if mtime >= cutoff {
+                    out.push((p, mtime, meta.len()));
+                }
+            }
+        }
+    }
+}
+
+fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
+    let Ok(f) = std::fs::File::open(path) else { return 0.0 };
+    let reader = std::io::BufReader::new(f.take(16 << 20));
+    let mut seen: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
+    let mut total = 0.0;
+    for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(msg) = v.get("message") else { continue };
+        let model = msg.get("model").and_then(Value::as_str).unwrap_or("");
+        if model == "<synthetic>" {
+            continue;
+        }
+        let Some(u) = msg.get("usage") else { continue };
+        let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cw = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cr = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let key = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("uuid").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let prev = seen.get(&key).copied().unwrap_or((0, 0, 0, 0));
+        if prev == (inp, out, cw, cr) {
+            continue;
+        }
+        let (di, do_, dcw, dcr) = (
+            inp.saturating_sub(prev.0),
+            out.saturating_sub(prev.1),
+            cw.saturating_sub(prev.2),
+            cr.saturating_sub(prev.3),
+        );
+        if !key.is_empty() {
+            seen.insert(key, (prev.0.max(inp), prev.1.max(out), prev.2.max(cw), prev.3.max(cr)));
+        }
+        total += cfg.cost_usd(model, di, do_, dcw, dcr);
+    }
+    total
+}
+
+/// Sum today's Claude transcript cost (cached by file mtime+len).
+pub fn today_transcript_cost(
+    cfg: &Config,
+    projects_dir: &Path,
+    cache: &mut HashMap<PathBuf, (std::time::SystemTime, u64, f64)>,
+) -> f64 {
+    let cutoff = today_start_system_time();
+    let mut files = Vec::new();
+    collect_recent_jsonl(projects_dir, 0, cutoff, &mut files);
+    let mut sum = 0.0;
+    for (p, mtime, len) in files {
+        let cost = match cache.get(&p) {
+            Some(&(cm, cl, c)) if cm == mtime && cl == len => c,
+            _ => {
+                let c = transcript_file_cost(cfg, &p);
+                cache.insert(p, (mtime, len, c));
+                c
+            }
+        };
+        sum += cost;
+    }
+    sum
+}
+
+fn run_provider_cmd(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    let mut child = Command::new("sh")
+        .args(["-c", trimmed])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    #[cfg(windows)]
+    let mut child = Command::new("cmd")
+        .args(["/C", trimmed])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(4096).read_to_string(&mut out);
+                }
+                let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
+                return Some(super::short(line, 60));
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
 }
 
@@ -1152,5 +1378,46 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn credits_aggregates_quota_hints_and_transcript_cost() {
+        let mut qe = false;
+        let mut qn = None;
+        let mut rh = None;
+        let exhausted: Value = serde_json::from_str(
+            r#"{"errorCode":"QUOTA_EXHAUSTED","error":"Quota exhausted; resets at 00:00 UTC","resetHint":"00:00 UTC"}"#,
+        )
+        .unwrap();
+        update_quota_from_audit(&exhausted, &mut qe, &mut qn, &mut rh);
+        assert!(qe);
+        assert!(qn.as_deref().unwrap().contains("Quota exhausted"));
+        assert_eq!(rh.as_deref(), Some("00:00 UTC"));
+
+        let ok: Value = serde_json::from_str(r#"{"status":"OK","responseChars":42}"#).unwrap();
+        update_quota_from_audit(&ok, &mut qe, &mut qn, &mut rh);
+        assert!(!qe);
+        assert!(qn.is_none());
+        assert!(rh.is_none());
+
+        let dir = std::env::temp_dir().join(format!("office-credits-{}", std::process::id()));
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tf = proj.join("sess.jsonl");
+        std::fs::write(
+            &tf,
+            concat!(
+                r#"{"uuid":"u1","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                "\n",
+                r#"{"uuid":"u2","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let mut cache = HashMap::new();
+        let cost = today_transcript_cost(&cfg, &dir, &mut cache);
+        assert!(cost > 0.0, "expected positive transcript cost, got {cost}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

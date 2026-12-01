@@ -48,6 +48,8 @@ pub trait OfficeView: ThemeHost {
     fn set_hover(&mut self, _id: Option<AgentId>) {}
     /// Push updated whiteboard checklist tasks to the renderer.
     fn set_whiteboard(&mut self, _wb: &office_core::whiteboard::Whiteboard) {}
+    /// Update the list of hidden agent ids in the renderer.
+    fn set_hidden_agents(&mut self, _hidden: &[String]) {}
     /// Theme / outfit load errors recorded by the renderer.
     fn theme_errors(&self) -> &[String] {
         &[]
@@ -104,6 +106,9 @@ impl OfficeView for RendererView {
     }
     fn set_whiteboard(&mut self, wb: &office_core::whiteboard::Whiteboard) {
         let _ = guarded(|| self.0.set_whiteboard(wb));
+    }
+    fn set_hidden_agents(&mut self, hidden: &[String]) {
+        let _ = guarded(|| self.0.set_hidden_agents(hidden));
     }
     fn theme_errors(&self) -> &[String] {
         self.0.theme_errors()
@@ -297,6 +302,9 @@ impl Control for RealControl {
     fn resolve_permission(&mut self, _agent: &Agent, request_id: &str, allow: bool) -> anyhow::Result<()> {
         guarded(|| sources::control::resolve_permission(request_id, allow)).map_err(not_ready)?
     }
+    fn resolve_question(&mut self, _agent: &Agent, request_id: &str, answers: &serde_json::Value) -> anyhow::Result<()> {
+        guarded(|| sources::control::resolve_question(request_id, answers)).map_err(not_ready)?
+    }
     fn resume_claude(&mut self, cwd: Option<&str>, session_id: &str) -> anyhow::Result<String> {
         guarded(|| sources::control::resume_claude(cwd, session_id)).map_err(not_ready)?
     }
@@ -376,6 +384,18 @@ impl Control for DemoControl {
             (office_core::AgentState::Thinking, "denied: finding another way")
         };
         let _ = self.tx.send(Event::now(SourceKind::Demo, EventKind::State { id, state, activity: Some(act.into()) }));
+        Ok(())
+    }
+    fn resolve_question(&mut self, agent: &Agent, request_id: &str, _answers: &serde_json::Value) -> anyhow::Result<()> {
+        let id = agent.id.clone();
+        let _ = self.tx.send(Event::now(
+            SourceKind::Demo,
+            EventKind::QuestionResolved { id: id.clone(), request_id: request_id.into() },
+        ));
+        let _ = self.tx.send(Event::now(
+            SourceKind::Demo,
+            EventKind::State { id, state: office_core::AgentState::Thinking, activity: Some("answered question".into()) },
+        ));
         Ok(())
     }
     fn resume_claude(&mut self, cwd: Option<&str>, session_id: &str) -> anyhow::Result<String> {
@@ -459,7 +479,7 @@ pub fn frame_interval_ms(scene: &Scene, cfg: &Config, now_ms: u64, walking: bool
 }
 
 pub fn poll_wait_ms(cadence_ms: u64, since_draw_ms: u64) -> u64 {
-    cadence_ms.saturating_sub(since_draw_ms).clamp(5, 20)
+    cadence_ms.saturating_sub(since_draw_ms).clamp(5, 150)
 }
 
 pub fn run(cfg: Config, demo: bool) -> anyhow::Result<()> {
@@ -532,6 +552,7 @@ fn event_loop(
             v.set_mix(&cfg.theme);
             v.set_show(&cfg.show);
             v.set_whiteboard(&app.whiteboard);
+            v.set_hidden_agents(&app.hidden_agents);
             let mut errs: Vec<String> = v.theme_errors().to_vec();
             errs.sort();
             errs.dedup();
@@ -655,6 +676,11 @@ fn event_loop(
                             quit = true;
                             break;
                         }
+                        if let Some(hidden) = app.pending_hidden.take() {
+                            if let Some(v) = office.view.as_deref_mut() {
+                                v.set_hidden_agents(&hidden);
+                            }
+                        }
                     }
                     TermEvent::Mouse(m) if m.kind == MouseEventKind::Moved => {
                         last_move = Some(m);
@@ -668,6 +694,11 @@ fn event_loop(
                         if let Some(mix) = app.pending_mix.take() {
                             if let Some(v) = office.view.as_deref_mut() {
                                 v.set_mix(&mix);
+                            }
+                        }
+                        if let Some(hidden) = app.pending_hidden.take() {
+                            if let Some(v) = office.view.as_deref_mut() {
+                                v.set_hidden_agents(&hidden);
                             }
                         }
                     }
@@ -744,6 +775,7 @@ pub mod testutil {
             tool_failures: 0,
             resume_id: None,
             pending_permission: None,
+            pending_question: None,
         }
     }
 
@@ -930,6 +962,13 @@ pub mod testutil {
             self.calls.push(format!("perm {req} {}", if allow { "allow" } else { "deny" }));
             Ok(())
         }
+        fn resolve_question(&mut self, _a: &Agent, req: &str, answers: &serde_json::Value) -> anyhow::Result<()> {
+            if self.fail {
+                anyhow::bail!("boom")
+            }
+            self.calls.push(format!("question {req} {answers}"));
+            Ok(())
+        }
         fn resume_claude(&mut self, cwd: Option<&str>, id: &str) -> anyhow::Result<String> {
             if self.fail {
                 anyhow::bail!("boom")
@@ -1057,7 +1096,7 @@ mod tests {
 
     #[test]
     fn poll_wait_ms_and_frame_interval_tiers() {
-        assert_eq!(poll_wait_ms(1000, 0), 20);
+        assert_eq!(poll_wait_ms(1000, 0), 150);
         assert_eq!(poll_wait_ms(16, 15), 5);
         assert_eq!(poll_wait_ms(20, 10), 10);
 

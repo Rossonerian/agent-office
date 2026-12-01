@@ -76,10 +76,20 @@ fn send_line(line: String, timeout: Duration) -> bool {
     rx.recv_timeout(timeout).unwrap_or(false)
 }
 
+fn is_ask_user_question(question_flag: bool, hook_event: Option<&str>, payload: &Value) -> bool {
+    if question_flag {
+        return true;
+    }
+    let is_pre_tool_use = hook_event == Some("PreToolUse")
+        || payload.get("hook_event_name").and_then(|v| v.as_str()) == Some("PreToolUse");
+    is_pre_tool_use && payload.get("tool_name").and_then(|v| v.as_str()) == Some("AskUserQuestion")
+}
+
 fn run() {
     let start = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let permission = args.iter().any(|a| a == "--permission");
+    let question_flag = args.iter().any(|a| a == "--question");
     let hook_event = args.iter().position(|a| a == "--hook-event").and_then(|i| args.get(i + 1)).cloned();
     let source_arg = args.iter().position(|a| a == "--source").and_then(|i| args.get(i + 1)).cloned();
 
@@ -94,11 +104,13 @@ fn run() {
         .or_else(|| std::env::var("OFFICE_SOURCE").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "claude".into());
 
+    let question = !permission && is_ask_user_question(question_flag, hook_event.as_deref(), &payload);
+
     let mut line = json!({ "source": source, "payload": payload, "ts": paths::now_ms() });
     if let Some(e) = &hook_event {
         line["hook_event"] = json!(e);
     }
-    let request_id = permission.then(|| paths::permission_request_id(&payload));
+    let request_id = (permission || question).then(|| paths::permission_request_id(&payload));
     if let Some(id) = &request_id {
         line["request_id"] = json!(id);
     }
@@ -112,7 +124,38 @@ fn run() {
     if !delivered {
         return;
     }
-    let timeout_s = office_core::config::Config::load().permission_timeout_s;
+
+    let cfg = office_core::config::Config::load();
+    if question {
+        if cfg.question_timeout_s == 0 {
+            return;
+        }
+        let answers = wait_json_decision(&request_id, Duration::from_secs(cfg.question_timeout_s));
+        let mut done = json!({
+            "hook_event_name": "OfficeQuestionResolved",
+            "request_id": request_id,
+            "session_id": payload.get("session_id").cloned().unwrap_or(Value::Null),
+        });
+        if let Some(a) = payload.get("agent_id") {
+            done["agent_id"] = a.clone();
+        }
+        send_line(json!({ "source": source, "payload": done, "ts": paths::now_ms(), "request_id": request_id }).to_string(), SEND_CAP);
+
+        if let Some(answers) = answers {
+            let questions = payload
+                .get("tool_input")
+                .and_then(|ti| ti.get("questions"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let out = question_decision_json(questions, answers);
+            let mut so = std::io::stdout();
+            let _ = writeln!(so, "{out}");
+            let _ = so.flush();
+        }
+        return;
+    }
+
+    let timeout_s = cfg.permission_timeout_s;
     let decision = if timeout_s > 0 {
         wait_decision(&request_id, Duration::from_secs(timeout_s))
     } else {
@@ -160,6 +203,28 @@ fn wait_decision(request_id: &str, timeout: Duration) -> Option<bool> {
     res
 }
 
+/// Poll <runtime_dir>/decisions/<id>.json for a JSON answer payload. None on timeout.
+fn wait_json_decision(request_id: &str, timeout: Duration) -> Option<Value> {
+    let dir = paths::decisions_dir();
+    let path = dir.join(format!("{request_id}.json"));
+    // Drop any stale decision file left by an earlier aborted run with the same id.
+    let _ = std::fs::remove_file(&path);
+    let deadline = Instant::now() + timeout;
+    let mut res = None;
+    while Instant::now() < deadline {
+        if let Ok(s) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                let _ = std::fs::remove_file(&path);
+                res = Some(v);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    prune_old_decisions(&dir);
+    res
+}
+
 fn prune_old_decisions(dir: &std::path::Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -181,6 +246,20 @@ fn decision_json(allow: bool) -> Value {
     json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } })
 }
 
+/// Claude Code PreToolUse hook output for `AskUserQuestion`.
+fn question_decision_json(questions: Value, answers: Value) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": {
+                "questions": questions,
+                "answers": answers,
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +269,30 @@ mod tests {
         assert_eq!(a["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
         assert_eq!(a["hookSpecificOutput"]["decision"]["behavior"], "allow");
         assert_eq!(decision_json(false)["hookSpecificOutput"]["decision"]["behavior"], "deny");
+    }
+
+    #[test]
+    fn question_detection_and_decision_shape() {
+        let ask = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "AskUserQuestion",
+            "tool_input": { "questions": [{ "question": "Pick one" }] }
+        });
+        assert!(is_ask_user_question(false, None, &ask));
+        assert!(is_ask_user_question(true, None, &json!({})));
+
+        let bash = json!({ "hook_event_name": "PreToolUse", "tool_name": "Bash" });
+        assert!(!is_ask_user_question(false, None, &bash));
+        assert!(!is_ask_user_question(false, Some("PostToolUse"), &json!({ "tool_name": "AskUserQuestion" })));
+        assert!(is_ask_user_question(false, Some("PreToolUse"), &json!({ "tool_name": "AskUserQuestion" })));
+
+        let out = question_decision_json(
+            json!([{ "question": "Pick one" }]),
+            json!({ "Pick one": "Option A" }),
+        );
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");
+        assert_eq!(out["hookSpecificOutput"]["updatedInput"]["questions"][0]["question"], "Pick one");
+        assert_eq!(out["hookSpecificOutput"]["updatedInput"]["answers"]["Pick one"], "Option A");
     }
 }

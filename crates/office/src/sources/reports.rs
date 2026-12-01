@@ -92,8 +92,12 @@ pub fn last_agy_report(path: &Path) -> Option<String> {
         if !is_planner && !is_model {
             continue;
         }
-        if let Some(c) = v.get("content").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            return Some(c.to_string());
+        if let Some(c) = v
+            .get("content")
+            .and_then(|c| c.as_str().map(str::to_string).or_else(|| content_text(c)))
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(c);
         }
     }
     last_report(path)
@@ -150,9 +154,29 @@ pub fn first_brief(path: &Path) -> Option<String> {
     })
 }
 
+fn is_router_header_line(line: &str) -> bool {
+    const KEYS: [&str; 18] = [
+        "STATUS:", "ACCOUNT:", "MODEL:", "ROLE:", "QUEUED_MS:", "SLOT:", "CAPACITY:",
+        "FREE_MB:", "PER_PROC_MB:", "RESERVED_MB:", "PRESSURE:", "DURATION_MS:",
+        "ERROR_CODE:", "ERROR:", "NEEDS_USER_INPUT:", "RESPONSE_FILE:", "SESSION:", "RESPONSE:",
+    ];
+    KEYS.iter().any(|k| line.starts_with(k))
+}
+
 /// First non-empty line of `s`, cut to `n` chars: a document title.
 pub fn title_of(s: &str, n: usize) -> String {
-    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut in_fence = false;
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            if l.starts_with("```") || l.starts_with("~~~") {
+                in_fence = !in_fence;
+                return false;
+            }
+            !in_fence && !l.is_empty() && !is_router_header_line(l)
+        })
+        .unwrap_or("");
     let line = line.trim_start_matches(['#', '*', '-', ' ']);
     super::short(line, n)
 }

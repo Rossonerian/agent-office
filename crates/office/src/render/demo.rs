@@ -31,6 +31,7 @@ fn mk(id: &str, kind: AgentKind, label: &str, parent: Option<&str>, cwd: &str, s
         tool_failures: 0,
         resume_id: None,
         pending_permission: None,
+        pending_question: None,
     }
 }
 

@@ -499,53 +499,156 @@ pub fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
 
 /// The "Summary" of some content: its first paragraph, or its first three bullets.
 pub fn summary_of(content: &str) -> String {
-    let mut in_fence = false;
-    let lines: Vec<&str> = content
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                in_fence = !in_fence;
-                return false;
-            }
-            if in_fence {
-                return false;
-            }
-            !is_command_line(trimmed)
-        })
-        .collect();
+    let lines = clean_prose_lines(content);
     let mut i = 0;
     // Skip leading blanks, headings, rules and fences' openers.
-    while i < lines.len() && (lines[i].trim().is_empty() || heading(lines[i]).is_some() || lines[i].trim_start().starts_with("---")) {
+    while i < lines.len() && (lines[i].trim().is_empty() || heading(&lines[i]).is_some() || lines[i].trim_start().starts_with("---")) {
         i += 1;
     }
     let mut out: Vec<&str> = Vec::new();
-    if i < lines.len() && (bullet(lines[i]).is_some() || numbered(lines[i]).is_some()) {
+    if i < lines.len() && (bullet(&lines[i]).is_some() || numbered(&lines[i]).is_some()) {
         while i < lines.len() && out.len() < 3 {
-            if bullet(lines[i]).is_some() || numbered(lines[i]).is_some() {
-                out.push(lines[i]);
+            if bullet(&lines[i]).is_some() || numbered(&lines[i]).is_some() {
+                out.push(&lines[i]);
             } else if !lines[i].trim().is_empty() && !lines[i].starts_with(' ') {
                 break;
             }
             i += 1;
         }
     } else {
-        while i < lines.len() && !lines[i].trim().is_empty() && out.len() < 4 && heading(lines[i]).is_none() && !is_table_row(lines[i]) {
-            out.push(lines[i]);
+        while i < lines.len() && !lines[i].trim().is_empty() && out.len() < 4 && heading(&lines[i]).is_none() && !is_table_row(&lines[i]) {
+            out.push(&lines[i]);
             i += 1;
         }
     }
     out.join("\n")
 }
 
+const CLI_PREFIXES: &[&str] = &[
+    "cargo ", "npm ", "pnpm ", "yarn ", "bun ", "git ", "sudo ", "curl ", "wget ", "docker ", "kubectl ",
+    "python ", "python3 ", "pip ", "pip3 ", "uv ", "pytest ", "go ", "make ", "sh ", "bash ", "zsh ",
+    "rg ", "grep ", "ls ", "cd ", "export ", "gh ", "brew ", "chmod ", "rm ", "cp ", "mv ", "cat ",
+    "echo ", "awk ", "sed ", "ps ", "find ",
+];
+
+fn is_shell_command(cmd: &str) -> bool {
+    let s = cmd.trim();
+    if s.is_empty() {
+        return false;
+    }
+    s.starts_with("$ ") || s.starts_with("% ") || CLI_PREFIXES.iter().any(|p| s.starts_with(p))
+}
+
 fn is_command_line(line: &str) -> bool {
-    let line = line.trim_start_matches(['-', '*', ' ', '`']);
-    line.starts_with("$ ")
-        || line.starts_with("% ")
-        || ["cargo ", "npm ", "pnpm ", "yarn ", "bun ", "git ", "sudo ", "curl ", "wget ", "docker ", "kubectl "]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let body = bullet(trimmed)
+        .map(|(_, r)| r)
+        .or_else(|| numbered(trimmed).map(|(_, _, r)| r))
+        .unwrap_or(trimmed)
+        .trim();
+    if body.starts_with('`') && body.ends_with('`') && body.len() >= 2 && !body[1..body.len() - 1].contains('`') {
+        return true;
+    }
+    let clean = body.trim_start_matches(['`', '*', ' ']);
+    let has_label = ["Command:", "Run:", "Verify:"]
+        .iter()
+        .any(|lbl| clean.len() >= lbl.len() && clean[..lbl.len()].eq_ignore_ascii_case(lbl));
+    has_label || is_shell_command(clean)
+}
+
+fn strip_inline_commands(line: &str) -> String {
+    let lead_len = line.len() - line.trim_start().len();
+    let indent = &line[..lead_len];
+    let mut rest = &line[lead_len..];
+    let mut out = String::with_capacity(line.len());
+    let mut stripped = false;
+    while let Some(open) = rest.find('`') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('`') {
+            let inner = &after_open[..close];
+            if is_shell_command(inner) {
+                stripped = true;
+            } else {
+                out.push('`');
+                out.push_str(inner);
+                out.push('`');
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push('`');
+            rest = after_open;
+            break;
+        }
+    }
+    out.push_str(rest);
+    if !stripped {
+        return line.to_string();
+    }
+    // Collapse double spaces introduced by removing an inline command span.
+    let mut collapsed = String::with_capacity(out.len());
+    let mut prev_space = false;
+    for ch in out.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                collapsed.push(' ');
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+            collapsed.push(ch);
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{indent}{trimmed}")
+    }
+}
+
+fn is_empty_after_strip(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let rest = bullet(t)
+        .map(|(_, r)| r)
+        .or_else(|| numbered(t).map(|(_, _, r)| r))
+        .unwrap_or(t)
+        .trim();
+    rest.is_empty() || rest.chars().all(|c| matches!(c, '.' | ',' | ':' | ';' | '-'))
+}
+
+fn clean_prose_lines(content: &str) -> Vec<String> {
+    let mut in_fence = false;
+    let mut out = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if raw.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        if is_command_line(trimmed) {
+            continue;
+        }
+        let cleaned = strip_inline_commands(line);
+        if !is_empty_after_strip(&cleaned) {
+            out.push(cleaned);
+        }
+    }
+    out
 }
 
 /// First readable line of some content (for the inbox card), markers stripped.
@@ -980,13 +1083,72 @@ fn status_and_alerts(p: &Parsed, w: usize) -> Vec<Line<'static>> {
     v
 }
 
+fn split_section_label<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let t = line.trim();
+    let stripped = t.strip_prefix("**").unwrap_or(t);
+    if stripped.len() < name.len() + 1 || !stripped[..name.len()].eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let after_name = &stripped[name.len()..];
+    let rest = after_name.strip_prefix(':')?;
+    let rest = rest.trim_start_matches('*').trim();
+    Some(rest)
+}
+
+fn format_brief_sections(lines: Vec<String>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        let mut matched = false;
+        for sec in ["Objective", "Requirements"] {
+            if let Some(rest) = split_section_label(trimmed, sec) {
+                if out.last().is_some_and(|l| !l.is_empty()) {
+                    out.push(String::new());
+                }
+                out.push(format!("## {sec}"));
+                if !rest.is_empty() {
+                    out.push(rest.to_string());
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if trimmed.is_empty() {
+                if !out.is_empty() && out.last().is_some_and(|l| !l.is_empty()) {
+                    out.push(String::new());
+                }
+            } else {
+                out.push(line);
+            }
+        }
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
 /// What the sender was asked: the brief, or for a brief itself, its text.
 fn brief_text(r: &Report) -> String {
-    if r.kind == ReportKind::Task && r.brief.trim().is_empty() {
-        r.body.trim().to_string()
+    let raw = if r.kind == ReportKind::Task && r.brief.trim().is_empty() {
+        r.body.as_str()
     } else {
-        r.brief.trim().to_string()
-    }
+        r.brief.as_str()
+    };
+    let parsed = parse_body(raw);
+    let body = parsed
+        .content
+        .trim()
+        .strip_prefix("RESPONSE:")
+        .map(str::trim_start)
+        .unwrap_or(&parsed.content);
+    format_brief_sections(clean_prose_lines(body))
+}
+
+fn clean_key_lists(content: &str) -> Vec<KeyList> {
+    let cleaned = clean_prose_lines(content).join("\n");
+    key_lists(&cleaned)
 }
 
 /// Lines for one reader tab, wrapped to `width` columns.
@@ -1005,11 +1167,7 @@ pub fn tab_lines(r: &Report, tab: ReaderTab, width: usize) -> Vec<Line<'static>>
                 }
                 v.extend(render_markdown(&summary, w));
             }
-            let mut lists = key_lists(&content);
-            for list in &mut lists {
-                list.items.retain(|(item, _)| !is_command_line(item));
-            }
-            lists.retain(|list| !list.items.is_empty());
+            let lists = clean_key_lists(&content);
             if !lists.is_empty() {
                 v.push(Line::raw(""));
                 v.extend(render_key_lists(&lists, w));
@@ -1071,7 +1229,7 @@ pub fn tab_plain(r: &Report, tab: ReaderTab) -> String {
             if !s.trim().is_empty() {
                 parts.push(s);
             }
-            for l in key_lists(&parsed.content) {
+            for l in clean_key_lists(&parsed.content) {
                 let items: Vec<String> = l.items.iter().map(|(t, _)| format!("- {t}")).collect();
                 parts.push(format!("{}:\n{}", l.title, items.join("\n")));
             }
@@ -1102,6 +1260,166 @@ pub fn report_markdown(r: &Report, now_ms: u64) -> String {
     }
     s.push_str(&format!("\n## {}\n\n{}\n", if r.kind == ReportKind::Task { "Brief" } else { "Report" }, parsed.content.trim()));
     s
+}
+
+/// Structured sections extracted from a report for crisp TUI and Desktop report cards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StructuredSections {
+    pub status: String,
+    pub summary: Vec<String>,
+    pub changes: Vec<String>,
+    pub checks: Vec<String>,
+    pub risks: Vec<String>,
+    pub next_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionBucket {
+    Summary,
+    Changes,
+    Checks,
+    Risks,
+    NextSteps,
+}
+
+fn classify_heading(title: &str) -> Option<SectionBucket> {
+    let lower = plain(title)
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | ' '))
+        .to_ascii_lowercase();
+    if lower.is_empty() || lower.chars().count() > 48 {
+        return None;
+    }
+    if ["required change", "changes required", "next", "follow-up", "followup", "todo", "action item", "recommendation"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        Some(SectionBucket::NextSteps)
+    } else if ["risk", "blocker", "warning", "issue", "concern", "problem", "objection", "caveat", "limitation"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        Some(SectionBucket::Risks)
+    } else if ["verif", "test", "check", "clippy", "build", "lint", "validation"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        Some(SectionBucket::Checks)
+    } else if ["change", "file", "modif", "implement", "added", "updated", "created", "fixed", "deliverable", "artifact"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        Some(SectionBucket::Changes)
+    } else if ["summary", "overview", "result", "conclusion", "status", "outcome", "tldr", "tl;dr", "finding"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        Some(SectionBucket::Summary)
+    } else {
+        None
+    }
+}
+
+fn section_header_text(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty() || bullet(t).is_some() || numbered(t).is_some() || is_table_row(t) {
+        return None;
+    }
+    if let Some((_, h)) = heading(t) {
+        return Some(plain(h));
+    }
+    if t.starts_with("**") && t.trim_end_matches(':').ends_with("**") {
+        return Some(plain(t).trim_end_matches(':').trim().to_string());
+    }
+    if t.ends_with(':') && t.chars().count() <= 48 {
+        return Some(plain(t.trim_end_matches(':')).trim().to_string());
+    }
+    None
+}
+
+fn push_section_item(dst: &mut Vec<String>, raw: String) {
+    let item = raw.trim().to_string();
+    if item.is_empty() || item == "---" || dst.len() >= 8 || dst.iter().any(|x| x == &item) {
+        return;
+    }
+    dst.push(item);
+}
+
+/// Extract clean, command-free structured sections from a `Report`.
+pub fn structured_report(r: &Report) -> StructuredSections {
+    let parsed = parse_body(&r.body);
+    let mut out = StructuredSections {
+        status: status_line(&parsed)
+            .map(|(st, _)| st)
+            .or_else(|| detect_verdict(&r.title, &parsed).map(|v| v.label().to_string()))
+            .unwrap_or_default(),
+        ..StructuredSections::default()
+    };
+
+    for (msg, _) in alert_lines(&parsed) {
+        push_section_item(&mut out.risks, msg);
+    }
+
+    let lines = clean_prose_lines(&parsed.content);
+    let mut current: Option<SectionBucket> = None;
+
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("---") || is_table_row(trimmed) {
+            continue;
+        }
+        if let Some(hdr) = section_header_text(trimmed) {
+            if let Some(bucket) = classify_heading(&hdr) {
+                current = Some(bucket);
+                continue;
+            }
+            // Unknown heading resets current section so unrelated prose doesn't leak into a prior bucket.
+            if heading(trimmed).is_some() {
+                current = None;
+                continue;
+            }
+        }
+
+        let item = bullet(trimmed)
+            .map(|(_, rest)| rest)
+            .or_else(|| numbered(trimmed).map(|(_, _, rest)| rest))
+            .unwrap_or(trimmed);
+        let cleaned = plain(item).trim().to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+
+        let target = current.unwrap_or_else(|| {
+            if let Some((prefix, _)) = cleaned.split_once(':') {
+                classify_heading(prefix).unwrap_or(SectionBucket::Summary)
+            } else {
+                SectionBucket::Summary
+            }
+        });
+
+        match target {
+            SectionBucket::Summary => push_section_item(&mut out.summary, cleaned),
+            SectionBucket::Changes => push_section_item(&mut out.changes, cleaned),
+            SectionBucket::Checks => push_section_item(&mut out.checks, cleaned),
+            SectionBucket::Risks => push_section_item(&mut out.risks, cleaned),
+            SectionBucket::NextSteps => push_section_item(&mut out.next_steps, cleaned),
+        }
+    }
+
+    if out.summary.is_empty() {
+        for line in summary_of(&parsed.content).lines() {
+            let t = line.trim();
+            let t = bullet(t)
+                .map(|(_, r)| r)
+                .or_else(|| numbered(t).map(|(_, _, r)| r))
+                .unwrap_or(t);
+            push_section_item(&mut out.summary, plain(t));
+        }
+    }
+
+    out
 }
 
 pub fn kind_name(k: ReportKind) -> &'static str {
@@ -1376,5 +1694,108 @@ mod tests {
         assert_eq!(card.len(), 3);
         assert!(card[0].contains(" PASS ") && card[0].contains(" Inspection ") && card[0].contains(" result "), "{card:?}");
         assert!(card[2].contains("A → you") && card[2].contains("10s ago") && card[2].contains("took 1 m 05 s") && card[2].contains("neon-high"), "{card:?}");
+    }
+
+    #[test]
+    fn commands_and_fences_are_stripped_from_summary_and_brief() {
+        for cmd in [
+            "python3 -m unittest",
+            "pytest tests/",
+            "go test ./...",
+            "make build",
+            "sh -c 'echo hi'",
+            "bash run.sh",
+            "zsh -lic claude",
+            "rg -n foo src/",
+            "grep -rn bar .",
+            "ls -la",
+            "cd /tmp",
+            "export PATH=/usr/bin",
+            "gh pr list",
+            "brew install rg",
+            "chmod +x a.sh",
+            "rm -rf out",
+            "cp a b",
+            "mv a b",
+            "cat foo.txt",
+            "echo hello",
+            "awk '{print $1}'",
+            "sed -i '' s/a/b/",
+            "ps aux",
+            "find . -name '*.rs'",
+            "Command: cargo test",
+            "Run: pytest -q",
+            "Verify: go test ./...",
+            "- `cargo clippy --all-targets`",
+            "`some_one_off_cmd`",
+        ] {
+            assert!(is_command_line(cmd), "expected command line: {cmd}");
+        }
+        assert!(!is_command_line("- `reader.rs`: fixed the parser"));
+        assert!(!is_command_line("Updated `reader.rs` and verified."));
+
+        let body = "STATUS: OK\nROLE: worker\nRESPONSE:\nFixed `reader.rs` after running `cargo test -p office`.\n\n```rust\nfn hidden_in_summary() {}\n```\n\n## Findings\n- `pytest -q`\n- Minor: cleaned `reader.rs` and ran `git status`";
+        let brief = "STATUS: OK\nROLE: council-architect\nRESPONSE:\nObjective: Clean up the reader output.\n\nRequirements:\n- Strip `rg -n foo` from prose\n- `bash verify.sh`\n\n```sh\ncargo test\n```\n";
+        let r = report(ReportKind::Report, "Fix [PASS]", body, brief);
+
+        let sum = text(&tab_lines(&r, ReaderTab::Summary, 80)).join("\n");
+        assert!(sum.contains("Fixed reader.rs"), "{sum}");
+        assert!(!sum.contains("cargo test"), "{sum}");
+        assert!(!sum.contains("hidden_in_summary"), "{sum}");
+        assert!(!sum.contains("pytest"), "{sum}");
+        assert!(!sum.contains("git status"), "{sum}");
+
+        let br = text(&tab_lines(&r, ReaderTab::Brief, 40)).join("\n");
+        assert!(!br.contains("STATUS:"), "{br}");
+        assert!(!br.contains("ROLE:"), "{br}");
+        assert!(!br.contains("RESPONSE:"), "{br}");
+        assert!(br.contains("Objective"), "{br}");
+        assert!(br.contains("Clean up the reader output."), "{br}");
+        assert!(br.contains("Requirements"), "{br}");
+        assert!(!br.contains("rg -n foo"), "{br}");
+        assert!(!br.contains("bash verify.sh"), "{br}");
+        assert!(!br.contains("cargo test"), "{br}");
+
+        let full = text(&tab_lines(&r, ReaderTab::Full, 80)).join("\n");
+        assert!(full.contains("hidden_in_summary"), "{full}");
+        let raw = text(&tab_lines(&r, ReaderTab::Raw, 80)).join("\n");
+        assert!(raw.contains("hidden_in_summary"), "{raw}");
+    }
+
+    #[test]
+    fn structured_report_extracts_clean_sections() {
+        let body = "\
+STATUS: OK
+MODEL: gemini-4-neon-high
+ROLE: worker
+DURATION_MS: 12000
+RESPONSE:
+## Summary
+- Added native Antigravity swarm watcher after running `cargo test -p office`.
+- `cargo clippy --all-targets`
+
+## Modified Files
+- `crates/office/src/sources/agy_swarm.rs`: watches swarm dirs.
+- `crates/office/src/app/reader.rs`: structured report extractor.
+
+## Verification
+- All 50 source tests pass.
+- `pytest -q`
+
+## Risks & Blockers
+- Polling interval is 2s; bursty boards may batch updates.
+
+## Next Steps
+- Wire structured cards into desktop drawer.
+";
+        let r = report(ReportKind::Report, "Swarm Support [PASS]", body, "");
+        let sec = structured_report(&r);
+        assert!(sec.status.contains("✓ OK") && sec.status.contains("Technician"), "{sec:?}");
+        assert_eq!(sec.summary, vec!["Added native Antigravity swarm watcher after running ."]);
+        assert_eq!(sec.changes.len(), 2, "{sec:?}");
+        assert!(sec.changes[0].contains("agy_swarm.rs"));
+        assert_eq!(sec.checks, vec!["All 50 source tests pass."]);
+        assert_eq!(sec.risks, vec!["Polling interval is 2s; bursty boards may batch updates."]);
+        assert_eq!(sec.next_steps, vec!["Wire structured cards into desktop drawer."]);
     }
 }

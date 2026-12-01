@@ -93,6 +93,16 @@ jobs:
           cp -R assets "$STAGE/assets"
           cp LICENSE README.md "$STAGE/"
           chmod +x "$STAGE/office" "$STAGE/office-hook" "$STAGE/office-desktop"
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            APP_DIR="$STAGE/Agent Office.app/Contents"
+            mkdir -p "$APP_DIR/MacOS" "$APP_DIR/Resources"
+            cp "target/${TARGET}/release/office-desktop" "$APP_DIR/MacOS/office-desktop"
+            chmod +x "$APP_DIR/MacOS/office-desktop"
+            cp "packaging/macos/Info.plist" "$APP_DIR/Info.plist"
+            cp -R assets "$APP_DIR/Resources/assets"
+          elif [[ "$TARGET" == *-unknown-linux-gnu ]]; then
+            cp "packaging/linux/office-desktop.desktop" "$STAGE/office-desktop.desktop"
+          fi
           tar -czf "dist/${ARCHIVE}" -C "$STAGE" .
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
@@ -114,6 +124,7 @@ jobs:
           Copy-Item "target\$Target\release\office-desktop.exe" "$Stage\"
           Copy-Item "assets" "$Stage\assets" -Recurse
           Copy-Item "LICENSE", "README.md" "$Stage\"
+          "@echo off`r`nstart `"`" `"%~dp0office-desktop.exe`" %*`r`n" | Out-File -FilePath "$Stage\Launch Agent Office.cmd" -Encoding ascii
           Compress-Archive -Path "$Stage\*" -DestinationPath "dist\$Archive" -Force
           $Hash = (Get-FileHash -Path "dist\$Archive" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$Hash  $Archive" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii -NoNewline

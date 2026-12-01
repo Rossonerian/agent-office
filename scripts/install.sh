@@ -64,18 +64,30 @@ done
 if [ -n "$PREFIX" ]; then
     BIN_DIR="$PREFIX/bin"
     SHARE_DIR="$PREFIX/share/office_mode"
+    APPS_DIR="$PREFIX/share/applications"
+    if [ "$(id -u)" -eq 0 ]; then
+        MAC_APPS_DIR="/Applications"
+    else
+        MAC_APPS_DIR="${HOME}/Applications"
+    fi
 elif [ "$(id -u)" -eq 0 ]; then
     BIN_DIR="/usr/local/bin"
     SHARE_DIR="/usr/local/share/office_mode"
+    APPS_DIR="/usr/local/share/applications"
+    MAC_APPS_DIR="/Applications"
 else
     BIN_DIR="${HOME}/.local/bin"
     SHARE_DIR="${HOME}/.local/share/office_mode"
+    APPS_DIR="${HOME}/.local/share/applications"
+    MAC_APPS_DIR="${HOME}/Applications"
 fi
 
 if [ "$UNINSTALL" -eq 1 ]; then
     echo "Removing office_mode from $BIN_DIR and $SHARE_DIR ..."
     rm -f "$BIN_DIR/office" "$BIN_DIR/office-hook" "$BIN_DIR/office_mode" "$BIN_DIR/office-desktop"
     rm -rf "$SHARE_DIR"
+    rm -f "$APPS_DIR/office-desktop.desktop"
+    rm -rf "${MAC_APPS_DIR}/Agent Office.app"
     echo "Done. (If you installed agent hooks, run 'office install-hooks --uninstall' before removing, or clean ~/.claude/settings.json and ~/.gemini/config/plugins/agent-office.)"
     exit 0
 fi
@@ -185,10 +197,34 @@ if [ -f "${UNPACK_DIR}/office-desktop" ]; then
     INSTALLED_BINS="${INSTALLED_BINS}, ${BIN_DIR}/office-desktop"
 fi
 
+INSTALLED_DESKTOP=""
+if [ "$OS" = "Linux" ]; then
+    DESKTOP_SRC=""
+    if [ -f "${UNPACK_DIR}/office-desktop.desktop" ]; then
+        DESKTOP_SRC="${UNPACK_DIR}/office-desktop.desktop"
+    elif [ -f "${UNPACK_DIR}/packaging/linux/office-desktop.desktop" ]; then
+        DESKTOP_SRC="${UNPACK_DIR}/packaging/linux/office-desktop.desktop"
+    fi
+    if [ -n "$DESKTOP_SRC" ]; then
+        mkdir -p "$APPS_DIR"
+        cp "$DESKTOP_SRC" "${APPS_DIR}/office-desktop.desktop"
+        chmod 644 "${APPS_DIR}/office-desktop.desktop"
+        INSTALLED_DESKTOP="${APPS_DIR}/office-desktop.desktop"
+    fi
+elif [ "$OS" = "Darwin" ] && [ -d "${UNPACK_DIR}/Agent Office.app" ]; then
+    mkdir -p "$MAC_APPS_DIR"
+    rm -rf "${MAC_APPS_DIR}/Agent Office.app"
+    cp -R "${UNPACK_DIR}/Agent Office.app" "${MAC_APPS_DIR}/Agent Office.app"
+    INSTALLED_DESKTOP="${MAC_APPS_DIR}/Agent Office.app"
+fi
+
 echo ""
 echo "Installed office_mode (${VERSION})!"
 echo "  binaries: ${INSTALLED_BINS}"
 echo "  assets:   ${SHARE_DIR}/assets"
+if [ -n "$INSTALLED_DESKTOP" ]; then
+    echo "  desktop:  ${INSTALLED_DESKTOP}"
+fi
 echo ""
 echo "Next steps:"
 echo "  office install-hooks   # wire Claude Code + Antigravity hooks"

@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 
 pub mod agy_guard;
 pub mod agy_router;
+pub mod agy_swarm;
 pub mod claude_transcripts;
 pub mod control;
 pub mod hook_socket;
@@ -33,6 +34,9 @@ pub fn spawn_all(cfg: &Config, tx: Sender<Event>) -> Option<hook_socket::SocketG
     }
     if let Err(e) = agy_guard::spawn(cfg, tx.clone()) {
         source_alert(&tx, SourceKind::AgyRouter, "agy_guard", format!("security desk watcher failed: {e}"));
+    }
+    if let Err(e) = agy_swarm::spawn(cfg, tx.clone()) {
+        source_alert(&tx, SourceKind::AgyHook, "agy_swarm", format!("agy swarm watcher failed: {e}"));
     }
     if let Err(e) = sessions::spawn(cfg, tx.clone()) {
         source_alert(&tx, SourceKind::ClaudeHook, "sessions", format!("session metadata watcher failed: {e}"));

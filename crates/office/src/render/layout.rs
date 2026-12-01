@@ -1,6 +1,6 @@
 //! Room + desk-pod layout in logical pixels (1×, 16 px tiles).
 use office_core::{model::AgentKind, Agent, AgentId, Scene};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const T: i32 = 16;
 pub const CELL_W: i32 = 48;
@@ -216,9 +216,34 @@ fn session_of<'a>(scene: &'a Scene, a: &'a Agent) -> Option<&'a AgentId> {
     None
 }
 
+/// True when `a` itself or any ancestor in its `parent` chain is in `hidden`.
+pub fn is_hidden(scene: &Scene, a: &Agent, hidden: &HashSet<String>) -> bool {
+    if hidden.is_empty() {
+        return false;
+    }
+    if hidden.contains(&a.id) {
+        return true;
+    }
+    let mut cur = a;
+    for _ in 0..8 {
+        let Some(p) = &cur.parent else { return false };
+        if hidden.contains(p) {
+            return true;
+        }
+        let Some(pa) = scene.agents.get(p) else { return false };
+        cur = pa;
+    }
+    false
+}
+
 /// Group agents: (kind, members) with each session's own pods first, then the lab.
 pub fn groups(scene: &Scene) -> Vec<(AgentId, Vec<AgentId>)> {
-    let mut agents: Vec<&Agent> = scene.agents.values().collect();
+    groups_filtered(scene, &HashSet::new())
+}
+
+/// Like `groups`, excluding hidden agents and interns whose parent session is hidden.
+pub fn groups_filtered(scene: &Scene, hidden: &HashSet<String>) -> Vec<(AgentId, Vec<AgentId>)> {
+    let mut agents: Vec<&Agent> = scene.agents.values().filter(|a| !is_hidden(scene, a, hidden)).collect();
     agents.sort_by(|a, b| a.started_ms.cmp(&b.started_ms).then(a.id.cmp(&b.id)));
     let sessions: Vec<&Agent> =
         agents.iter().copied().filter(|a| a.kind == AgentKind::Claude && a.parent.is_none()).collect();
@@ -286,9 +311,13 @@ pub fn build(scene: &Scene, px_w: u32, px_h: u32) -> Layout {
 }
 
 pub fn build_with(scene: &Scene, px_w: u32, px_h: u32, ex: Extras) -> Layout {
+    build_filtered(scene, px_w, px_h, ex, &HashSet::new())
+}
+
+pub fn build_filtered(scene: &Scene, px_w: u32, px_h: u32, ex: Extras, hidden: &HashSet<String>) -> Layout {
     let mut pod_plans: Vec<(PodKind, Vec<AgentId>, usize)> = Vec::new();
     let mut group_hosts: Vec<Option<AgentId>> = Vec::new();
-    for (g, (host, ids)) in groups(scene).into_iter().enumerate() {
+    for (g, (host, ids)) in groups_filtered(scene, hidden).into_iter().enumerate() {
         let lab = host.is_empty();
         group_hosts.push((!lab).then(|| host.clone()));
         let (council, desks): (Vec<AgentId>, Vec<AgentId>) = if lab || !ex.council {
@@ -640,6 +669,7 @@ mod tests {
             tool_failures: 0,
             resume_id: None,
             pending_permission: None,
+            pending_question: None,
         }
     }
 
@@ -849,5 +879,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hidden_agents_and_interns_are_filtered_and_pods_compact() {
+        let s = scene(vec![
+            agent("cc:s1", AgentKind::Claude, None, Some("/a"), 1),
+            agent("cc-sub:s1/1", AgentKind::ClaudeSub, Some("cc:s1"), Some("/a"), 2),
+            agent("cc:s2", AgentKind::Claude, None, Some("/b"), 3),
+            agent("agy:1", AgentKind::Agy, None, None, 4),
+        ]);
+        let full = build(&s, 800, 600);
+        assert_eq!(full.pods.len(), 3);
+        assert!(full.seats.contains_key("cc:s1"));
+        assert!(full.seats.contains_key("cc-sub:s1/1"));
+        assert!(full.seats.contains_key("cc:s2"));
+
+        let hidden: HashSet<String> = ["cc:s1".to_string()].into_iter().collect();
+        let filtered = build_filtered(&s, 800, 600, Extras::default(), &hidden);
+        assert!(!filtered.seats.contains_key("cc:s1"));
+        assert!(!filtered.seats.contains_key("cc-sub:s1/1"));
+        assert!(filtered.seats.contains_key("cc:s2"));
+        assert!(filtered.seats.contains_key("agy:1"));
+        assert_eq!(filtered.pods.len(), 2);
+        // Remaining pods compact into pod 0 and pod 1
+        assert_eq!(filtered.seats["cc:s2"].pod, 0);
+        assert_eq!(filtered.seats["agy:1"].pod, 1);
+        assert!(filtered.w <= full.w);
     }
 }

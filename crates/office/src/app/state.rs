@@ -7,13 +7,14 @@ use super::reader::{self, ReaderTab};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use office_core::{
     config::{CeoConfig, ShowConfig, ThemeMix},
-    model::AgentKind,
+    model::{AgentKind, QuestionPrompt},
     whiteboard::Whiteboard,
     Agent, AgentId, AgentState, AlertLevel, Scene,
 };
 use ratatui::layout::Rect;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+pub use serde_json;
 
 /// Theme access needed by the key handler (implemented by render::Renderer and test fakes).
 pub trait ThemeHost {
@@ -33,6 +34,9 @@ pub trait ThemeHost {
 pub trait Control {
     fn cancel_agy(&mut self, agent: &Agent, pid: u32) -> anyhow::Result<()>;
     fn resolve_permission(&mut self, agent: &Agent, request_id: &str, allow: bool) -> anyhow::Result<()>;
+    fn resolve_question(&mut self, _agent: &Agent, _request_id: &str, _answers: &serde_json::Value) -> anyhow::Result<()> {
+        anyhow::bail!("question answering not available")
+    }
     fn resume_claude(&mut self, cwd: Option<&str>, session_id: &str) -> anyhow::Result<String>;
     fn notify(&mut self, title: &str, body: &str);
     fn play_sound(&mut self, _chime: Chime) -> Result<(), String> {
@@ -80,6 +84,7 @@ pub struct IdleTarget {
     pub rss_mb: u32,
     pub idle_ms: u64,
     pub is_orphan: bool,
+    pub is_subagent: bool,
 }
 
 pub const DISPATCH_TARGETS: &[(&str, &str)] = &[
@@ -107,6 +112,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("o", "Open terminal for selected session"),
     ("B", "Prune old agy brain directories"),
     ("b", "Whiteboard checklist"),
+    ("S", "Security Desk — guard allows/denials"),
+    ("$", "Credits & Quota — spend vs budget"),
     ("O", "CEO Outfit"),
 ];
 
@@ -135,6 +142,7 @@ pub fn idle_kill_candidates(scene: &Scene, now_ms: u64) -> Vec<IdleTarget> {
                 rss_mb: a.rss_mb.unwrap_or(0),
                 idle_ms: now_ms.saturating_sub(a.last_event_ms),
                 is_orphan: a.id.starts_with("ag-orphan:"),
+                is_subagent: a.kind == AgentKind::ClaudeSub,
             })
         })
         .collect();
@@ -204,6 +212,23 @@ pub enum Popup {
     CeoOutfit { sel: usize, outfits: Vec<String>, mode_full: bool },
     /// Interactive whiteboard task checklist.
     Whiteboard { sel: usize, input: String, adding: bool },
+    /// Interactive `AskUserQuestion` prompt for an agent waiting on user input.
+    Question {
+        id: AgentId,
+        label: String,
+        request_id: String,
+        questions: Vec<QuestionPrompt>,
+        q_idx: usize,
+        sel: usize,
+        multi_checked: Vec<bool>,
+        other_text: String,
+        typing_other: bool,
+        answers: serde_json::Map<String, serde_json::Value>,
+    },
+    /// Security Desk: guard allows vs denials & recent events.
+    Security { sel: usize },
+    /// Credits & Quota breakdown.
+    Credits,
 }
 
 /// Reports newest first, optionally only those sent or received by `only`.
@@ -262,6 +287,8 @@ pub struct LayoutCache {
     pub side_tabs: Rect,
     /// Clickable Free RAM button in the header/sidebar (empty when not drawn).
     pub free_ram_btn: Rect,
+    /// Clickable Hidden (N) unhide row in the Agents sidebar (empty when not drawn).
+    pub unhide_rect: Rect,
 }
 
 pub fn mix_eq(a: &ThemeMix, b: &ThemeMix) -> bool {
@@ -295,6 +322,7 @@ pub fn layer_set(m: &mut ThemeMix, layer: usize, v: String) {
 
 /// Write persisted settings into the TOML config atomically via `office_core::paths::atomic_write`,
 /// keeping every other key and failing safely if an existing config file cannot be read or parsed.
+#[allow(clippy::too_many_arguments)]
 pub fn persist_config(
     path: &std::path::Path,
     mix: &ThemeMix,
@@ -303,6 +331,7 @@ pub fn persist_config(
     notifications: bool,
     sound: bool,
     ceo: &CeoConfig,
+    hidden_agents: &[String],
 ) -> anyhow::Result<()> {
     let mut table: toml::Table = match std::fs::read_to_string(path) {
         Ok(s) => s.parse::<toml::Table>()?,
@@ -315,6 +344,10 @@ pub fn persist_config(
     table.insert("notifications".into(), toml::Value::Boolean(notifications));
     table.insert("sound".into(), toml::Value::Boolean(sound));
     table.insert("ceo".into(), toml::Value::try_from(ceo)?);
+    table.insert(
+        "hidden_agents".into(),
+        toml::Value::Array(hidden_agents.iter().map(|s| toml::Value::String(s.clone())).collect()),
+    );
     let serialized = toml::to_string_pretty(&table)?;
     office_core::paths::atomic_write(path, serialized.as_bytes())?;
     Ok(())
@@ -348,6 +381,9 @@ pub struct App {
     pub whiteboard: Whiteboard,
     whiteboard_path: Option<PathBuf>,
     whiteboard_dirty: bool,
+    pub whiteboard_editing: Option<usize>,
+    pub hidden_agents: Vec<String>,
+    pub pending_hidden: Option<Vec<String>>,
     pub presets: BTreeMap<String, ThemeMix>,
     /// Recent activity per agent (time, text), newest last.
     pub history: HashMap<AgentId, VecDeque<(u64, String)>>,
@@ -400,6 +436,9 @@ impl App {
             whiteboard: Whiteboard::default(),
             whiteboard_path: None,
             whiteboard_dirty: false,
+            whiteboard_editing: None,
+            hidden_agents: cfg.hidden_agents.clone(),
+            pending_hidden: None,
             presets: cfg.presets.clone(),
             history: HashMap::new(),
             prev_states: HashMap::new(),
@@ -742,10 +781,47 @@ impl App {
 
     fn persist(&mut self, now_ms: u64) {
         if let Some(p) = self.config_path.clone() {
-            if let Err(e) = persist_config(&p, &self.mix, &self.show, self.sidebar, self.notifications, self.sound, &self.ceo) {
+            if let Err(e) = persist_config(
+                &p,
+                &self.mix,
+                &self.show,
+                self.sidebar,
+                self.notifications,
+                self.sound,
+                &self.ceo,
+                &self.hidden_agents,
+            ) {
                 self.toast(format!("could not save settings: {e}"), AlertLevel::Warn, now_ms);
             }
         }
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden_agents.iter().any(|h| h == id)
+    }
+
+    fn hide_agent_id(&mut self, id: &str, label: &str, now_ms: u64) {
+        if !self.is_hidden(id) {
+            self.hidden_agents.push(id.to_string());
+            self.pending_hidden = Some(self.hidden_agents.clone());
+            self.persist(now_ms);
+        }
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+        self.toast(format!("hid {label} (U to unhide all)"), AlertLevel::Info, now_ms);
+    }
+
+    pub fn unhide_all_agents(&mut self, now_ms: u64) {
+        if self.hidden_agents.is_empty() {
+            self.toast("no hidden desks", AlertLevel::Info, now_ms);
+            return;
+        }
+        let n = self.hidden_agents.len();
+        self.hidden_agents.clear();
+        self.pending_hidden = Some(Vec::new());
+        self.persist(now_ms);
+        self.toast(format!("unhid {n} desk{}", if n == 1 { "" } else { "s" }), AlertLevel::Info, now_ms);
     }
 
     fn open_ceo_outfit(&mut self, view: &dyn ThemeHost) {
@@ -952,6 +1028,8 @@ impl App {
                 Err(e) => self.toast(format!("prune failed: {e}"), AlertLevel::Critical, now_ms),
             },
             "b" => self.open_whiteboard(),
+            "S" => self.popup = Popup::Security { sel: 0 },
+            "$" => self.popup = Popup::Credits,
             "O" => self.open_ceo_outfit(view),
             _ => {}
         }
@@ -1250,12 +1328,36 @@ impl App {
                         self.popup = Popup::None;
                         self.reap_orphans_with_toast(ctl, now_ms);
                     }
+                    KeyCode::Char('D') => {
+                        let stale_ids: Vec<String> = scene
+                            .agents
+                            .values()
+                            .filter(|a| {
+                                a.pid.is_none_or(|p| p <= 1)
+                                    && matches!(a.state, AgentState::Idle | AgentState::Done | AgentState::Error)
+                                    && !self.is_hidden(&a.id)
+                            })
+                            .map(|a| a.id.clone())
+                            .collect();
+                        let count = stale_ids.len();
+                        for id in stale_ids {
+                            self.hidden_agents.push(id);
+                        }
+                        if count > 0 {
+                            self.pending_hidden = Some(self.hidden_agents.clone());
+                            self.persist(now_ms);
+                            self.toast(format!("cleared {count} stale desk{}", if count == 1 { "" } else { "s" }), AlertLevel::Info, now_ms);
+                        } else {
+                            self.toast("no stale desks without live PIDs", AlertLevel::Info, now_ms);
+                        }
+                        self.popup = Popup::None;
+                    }
                     KeyCode::Enter => {
                         self.popup = Popup::None;
                         let mut stopped = 0usize;
                         let mut freed_mb = 0u32;
                         let mut any_checked = false;
-                        let mut last_err = None;
+                        let mut errs: Vec<String> = Vec::new();
                         for (t, c) in targets.iter().zip(checked.iter()) {
                             if !*c {
                                 continue;
@@ -1268,7 +1370,7 @@ impl App {
                                         && !matches!(child.state, AgentState::Idle | AgentState::Done | AgentState::Leaving)
                                 });
                                 if a.pid != Some(t.pid) || !still_idle || has_active_child {
-                                    last_err = Some(anyhow::anyhow!("{} is no longer idle; skipped", a.label));
+                                    errs.push(format!("pid {} ({}) no longer idle", t.pid, a.label));
                                     continue;
                                 }
                                 match ctl.kill_agent(a, t.pid) {
@@ -1276,16 +1378,22 @@ impl App {
                                         stopped += 1;
                                         freed_mb = freed_mb.saturating_add(t.rss_mb);
                                     }
-                                    Err(e) => last_err = Some(e),
+                                    Err(e) => errs.push(format!("pid {}: {e}", t.pid)),
                                 }
                             }
                         }
                         if !any_checked {
                             self.toast("none selected", AlertLevel::Info, now_ms);
-                        } else if stopped > 0 {
+                        } else if stopped > 0 && errs.is_empty() {
                             self.toast(format!("stopped {stopped} idle agents (~{freed_mb} MB)"), AlertLevel::Info, now_ms);
-                        } else if let Some(e) = last_err {
-                            self.toast(format!("stop failed: {e}"), AlertLevel::Critical, now_ms);
+                        } else if stopped > 0 {
+                            self.toast(
+                                format!("stopped {stopped} (~{freed_mb} MB freed); {} err: {}", errs.len(), errs[0]),
+                                AlertLevel::Warn,
+                                now_ms,
+                            );
+                        } else if !errs.is_empty() {
+                            self.toast(format!("stop failed ({}): {}", errs.len(), errs[0]), AlertLevel::Critical, now_ms);
                         } else {
                             self.toast("none selected", AlertLevel::Info, now_ms);
                         }
@@ -1394,7 +1502,7 @@ impl App {
                         self.popup = Popup::None;
                         self.run_action(act, scene, view, ctl, now_ms);
                     }
-                    KeyCode::Char(c @ ('p' | 'f' | 'K' | 'R' | 'A' | 'i' | 'o' | 'B' | 'b' | 'O')) => {
+                    KeyCode::Char(c @ ('p' | 'f' | 'K' | 'R' | 'A' | 'i' | 'o' | 'B' | 'b' | 'S' | '$' | 'O')) => {
                         self.popup = Popup::None;
                         let mut buf = [0u8; 4];
                         self.run_action(c.encode_utf8(&mut buf), scene, view, ctl, now_ms);
@@ -1411,7 +1519,7 @@ impl App {
                         let mut approved = 0usize;
                         let mut last_err = None;
                         for (id, _label, req) in items {
-                            if let Some(a) = scene.agents.get(&id) {
+                            if let Some(a) = scene.agents.get(&id).filter(|a| a.pending_permission.as_deref() == Some(req.as_str())) {
                                 match ctl.resolve_permission(a, &req, true) {
                                     Ok(()) => approved += 1,
                                     Err(e) => last_err = Some(e),
@@ -1495,6 +1603,7 @@ impl App {
                 if adding {
                     match key.code {
                         KeyCode::Esc => {
+                            self.whiteboard_editing = None;
                             adding = false;
                             input.clear();
                             self.popup = Popup::Whiteboard { sel, input, adding };
@@ -1504,13 +1613,19 @@ impl App {
                             self.popup = Popup::Whiteboard { sel, input, adding };
                         }
                         KeyCode::Enter => {
-                            let added = self.whiteboard.add(&input);
+                            if let Some(edit_idx) = self.whiteboard_editing.take() {
+                                if self.whiteboard.edit_title(edit_idx, &input) {
+                                    self.save_whiteboard(now_ms);
+                                }
+                            } else {
+                                let added = self.whiteboard.add(&input);
+                                if added {
+                                    sel = self.whiteboard.items.len().saturating_sub(1);
+                                    self.save_whiteboard(now_ms);
+                                }
+                            }
                             adding = false;
                             input.clear();
-                            if added {
-                                sel = self.whiteboard.items.len().saturating_sub(1);
-                                self.save_whiteboard(now_ms);
-                            }
                             self.popup = Popup::Whiteboard { sel, input, adding };
                         }
                         KeyCode::Char(c)
@@ -1544,11 +1659,24 @@ impl App {
                             self.popup = Popup::Whiteboard { sel, input, adding };
                         }
                         KeyCode::Char('a') => {
+                            self.whiteboard_editing = None;
                             adding = true;
                             input.clear();
                             self.popup = Popup::Whiteboard { sel, input, adding };
                         }
-                        KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+                        KeyCode::Char('e') => {
+                            if let Some(item) = self.whiteboard.items.get(sel) {
+                                if item.source == office_core::whiteboard::TaskSource::Manual {
+                                    self.whiteboard_editing = Some(sel);
+                                    adding = true;
+                                    input = item.title.clone();
+                                } else {
+                                    self.toast("auto wave tasks cannot be edited", AlertLevel::Info, now_ms);
+                                }
+                            }
+                            self.popup = Popup::Whiteboard { sel, input, adding };
+                        }
+                        KeyCode::Char('d') | KeyCode::Delete => {
                             if self.whiteboard.remove(sel) {
                                 sel = sel.min(self.whiteboard.items.len().saturating_sub(1));
                                 self.save_whiteboard(now_ms);
@@ -1578,6 +1706,177 @@ impl App {
                         }
                         _ => {}
                     }
+                }
+                return Outcome::Continue;
+            }
+            Popup::Question {
+                id,
+                label,
+                request_id,
+                questions,
+                q_idx,
+                mut sel,
+                mut multi_checked,
+                mut other_text,
+                mut typing_other,
+                answers,
+            } => {
+                let Some(q) = questions.get(q_idx).cloned() else {
+                    self.popup = Popup::None;
+                    return Outcome::Continue;
+                };
+                let n = q.options.len();
+                if multi_checked.len() != n {
+                    multi_checked.resize(n, false);
+                }
+                if typing_other {
+                    match key.code {
+                        KeyCode::Esc => {
+                            typing_other = false;
+                            self.popup = Popup::Question {
+                                id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                            };
+                        }
+                        KeyCode::Backspace => {
+                            other_text.pop();
+                            self.popup = Popup::Question {
+                                id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                            };
+                        }
+                        KeyCode::Enter => {
+                            let ans = other_text.trim().to_string();
+                            if ans.is_empty() {
+                                self.toast("enter a reply first", AlertLevel::Info, now_ms);
+                                self.popup = Popup::Question {
+                                    id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                                };
+                            } else {
+                                self.submit_question_answer(scene, ctl, id, label, request_id, questions, q_idx, answers, ans, now_ms);
+                            }
+                        }
+                        KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                            other_text.push(ch);
+                            self.popup = Popup::Question {
+                                id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                            };
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            sel = sel.saturating_sub(1);
+                            self.popup = Popup::Question {
+                                id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                            };
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            sel = (sel + 1).min(n);
+                            self.popup = Popup::Question {
+                                id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                            };
+                        }
+                        KeyCode::Char(' ') => {
+                            if sel < n && q.multi_select {
+                                multi_checked[sel] = !multi_checked[sel];
+                            } else if sel == n {
+                                typing_other = true;
+                            }
+                            self.popup = Popup::Question {
+                                id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                            };
+                        }
+                        KeyCode::Char('o') => {
+                            sel = n;
+                            typing_other = true;
+                            self.popup = Popup::Question {
+                                id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                            };
+                        }
+                        KeyCode::Char(c @ '1'..='9') => {
+                            let idx = (c as usize) - ('1' as usize);
+                            if idx < n {
+                                sel = idx;
+                                if q.multi_select {
+                                    multi_checked[idx] = !multi_checked[idx];
+                                    self.popup = Popup::Question {
+                                        id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                                    };
+                                } else {
+                                    let ans = q.options[idx].label.clone();
+                                    self.submit_question_answer(scene, ctl, id, label, request_id, questions, q_idx, answers, ans, now_ms);
+                                }
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if sel == n {
+                                let ans = other_text.trim().to_string();
+                                if ans.is_empty() {
+                                    typing_other = true;
+                                    self.popup = Popup::Question {
+                                        id, label, request_id, questions, q_idx, sel, multi_checked, other_text, typing_other, answers,
+                                    };
+                                } else {
+                                    self.submit_question_answer(scene, ctl, id, label, request_id, questions, q_idx, answers, ans, now_ms);
+                                }
+                            } else if q.multi_select {
+                                let mut picked: Vec<String> = q
+                                    .options
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| multi_checked.get(*i).copied().unwrap_or(false))
+                                    .map(|(_, o)| o.label.clone())
+                                    .collect();
+                                if picked.is_empty() {
+                                    if let Some(o) = q.options.get(sel) {
+                                        picked.push(o.label.clone());
+                                    }
+                                }
+                                let ans = picked.join(", ");
+                                self.submit_question_answer(scene, ctl, id, label, request_id, questions, q_idx, answers, ans, now_ms);
+                            } else if let Some(o) = q.options.get(sel) {
+                                let ans = o.label.clone();
+                                self.submit_question_answer(scene, ctl, id, label, request_id, questions, q_idx, answers, ans, now_ms);
+                            }
+                        }
+                        KeyCode::Esc | KeyCode::Char('q') => self.popup = Popup::None,
+                        _ => {}
+                    }
+                }
+                return Outcome::Continue;
+            }
+            Popup::Security { mut sel } => {
+                let n = scene.guard_events.len();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        sel = sel.saturating_sub(1);
+                        self.popup = Popup::Security { sel };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if n > 0 {
+                            sel = (sel + 1).min(n - 1);
+                        }
+                        self.popup = Popup::Security { sel };
+                    }
+                    KeyCode::Enter => {
+                        if let Some(ev) = scene.guard_events.iter().rev().nth(sel) {
+                            if let Some(a) = scene.agents.values().find(|a| a.label == ev.agent || a.id == ev.agent) {
+                                self.selected = Some(a.id.clone());
+                                self.popup = Popup::None;
+                            } else {
+                                self.toast(format!("{} is no longer active", ev.agent), AlertLevel::Info, now_ms);
+                            }
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('S') => self.popup = Popup::None,
+                    _ => {}
+                }
+                return Outcome::Continue;
+            }
+            Popup::Credits => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('$') | KeyCode::Enter => self.popup = Popup::None,
+                    _ => {}
                 }
                 return Outcome::Continue;
             }
@@ -1690,6 +1989,9 @@ impl App {
             KeyCode::Tab => self.jump_next_attention(scene, now_ms),
             KeyCode::Enter => {
                 if let Some(a) = self.selected_agent(scene) {
+                    if a.state == AgentState::NeedsYou && self.try_open_question(a) {
+                        return Outcome::Continue;
+                    }
                     self.detail_scroll = 0;
                     self.popup = Popup::Detail(a.id.clone());
                 } else {
@@ -1740,6 +2042,17 @@ impl App {
                 }
             }
             KeyCode::Char('b') => self.open_whiteboard(),
+            KeyCode::Char('H') => match self.selected_agent(scene) {
+                Some(a) => {
+                    let id = a.id.clone();
+                    let label = a.label.clone();
+                    self.hide_agent_id(&id, &label, now_ms);
+                }
+                None => self.toast("no agent selected", AlertLevel::Info, now_ms),
+            },
+            KeyCode::Char('U') => self.unhide_all_agents(now_ms),
+            KeyCode::Char('S') => self.popup = Popup::Security { sel: 0 },
+            KeyCode::Char('$') => self.popup = Popup::Credits,
             KeyCode::Char('c') => {
                 let latest = scene.alerts.iter().map(|a| a.at_ms).max().unwrap_or(0);
                 self.alerts_cleared_at = Some(latest.max(self.alerts_cleared_at.unwrap_or(0)));
@@ -1792,8 +2105,117 @@ impl App {
         Outcome::Continue
     }
 
+    fn try_open_question(&mut self, a: &Agent) -> bool {
+        let Some(pq) = &a.pending_question else {
+            return false;
+        };
+        if pq.questions.is_empty() {
+            return false;
+        }
+        let multi_len = pq.questions[0].options.len();
+        self.popup = Popup::Question {
+            id: a.id.clone(),
+            label: a.label.clone(),
+            request_id: pq.request_id.clone(),
+            questions: pq.questions.clone(),
+            q_idx: 0,
+            sel: 0,
+            multi_checked: vec![false; multi_len],
+            other_text: String::new(),
+            typing_other: false,
+            answers: serde_json::Map::new(),
+        };
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_question_answer(
+        &mut self,
+        scene: &Scene,
+        ctl: &mut dyn Control,
+        id: AgentId,
+        label: String,
+        request_id: String,
+        questions: Vec<QuestionPrompt>,
+        mut q_idx: usize,
+        mut answers: serde_json::Map<String, serde_json::Value>,
+        answer_text: String,
+        now_ms: u64,
+    ) {
+        if let Some(q) = questions.get(q_idx) {
+            answers.insert(q.question.clone(), serde_json::Value::String(answer_text));
+        }
+        q_idx += 1;
+        if q_idx < questions.len() {
+            let multi_len = questions[q_idx].options.len();
+            self.popup = Popup::Question {
+                id,
+                label,
+                request_id,
+                questions,
+                q_idx,
+                sel: 0,
+                multi_checked: vec![false; multi_len],
+                other_text: String::new(),
+                typing_other: false,
+                answers,
+            };
+            return;
+        }
+        self.popup = Popup::None;
+        let fallback_text = answers
+            .iter()
+            .map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let answers_json = serde_json::Value::Object(answers);
+        let Some(a) = scene.agents.get(&id) else {
+            self.toast(format!("{label} already left"), AlertLevel::Info, now_ms);
+            return;
+        };
+        if !request_id.is_empty() {
+            match ctl.resolve_question(a, &request_id, &answers_json) {
+                Ok(()) => self.toast(format!("answered {label}"), AlertLevel::Info, now_ms),
+                Err(e) => {
+                    if a.resume_id.is_some() {
+                        match ctl.followup_session(a, &fallback_text) {
+                            Ok(msg) => self.toast(msg, AlertLevel::Info, now_ms),
+                            Err(_) => self.toast(format!("answer failed: {e}"), AlertLevel::Critical, now_ms),
+                        }
+                    } else {
+                        self.toast(format!("answer failed: {e}"), AlertLevel::Critical, now_ms);
+                    }
+                }
+            }
+        } else if a.resume_id.is_some() {
+            match ctl.followup_session(a, &fallback_text) {
+                Ok(msg) => self.toast(msg, AlertLevel::Info, now_ms),
+                Err(e) => self.toast(format!("follow-up failed: {e}"), AlertLevel::Critical, now_ms),
+            }
+        } else {
+            self.toast(format!("{label}: no request_id or session id"), AlertLevel::Warn, now_ms);
+        }
+    }
+
     fn permission(&mut self, scene: &Scene, allow: bool, ctl: &mut dyn Control, now_ms: u64) {
+        let Some(a) = self.selected_agent(scene) else {
+            self.toast("no agent selected", AlertLevel::Info, now_ms);
+            return;
+        };
+        if allow && a.state == AgentState::NeedsYou && self.try_open_question(a) {
+            return;
+        }
         let verb = if allow { "approve" } else { "deny" };
+        if a.pending_permission.is_none() {
+            if allow && a.state == AgentState::NeedsYou && a.resume_id.is_some() {
+                let id = a.id.clone();
+                self.open_followup(scene, &id, now_ms);
+                return;
+            }
+            let l = a.label.clone();
+            self.toast(format!("{l} has no pending permission"), AlertLevel::Info, now_ms);
+            return;
+        }
         if !self.permissions_enabled {
             self.toast(
                 format!("{verb} disabled: set permission_timeout_s > 0 and run `office install-hooks`"),
@@ -1802,13 +2224,7 @@ impl App {
             );
             return;
         }
-        let Some(a) = self.selected_agent(scene) else {
-            self.toast("no agent selected", AlertLevel::Info, now_ms);
-            return;
-        };
         let Some(req) = a.pending_permission.clone() else {
-            let l = a.label.clone();
-            self.toast(format!("{l} has no pending permission"), AlertLevel::Info, now_ms);
             return;
         };
         let label = a.label.clone();
@@ -1918,6 +2334,12 @@ impl App {
             self.dirty = true;
             return true;
         }
+        let ubtn = self.layout.unhide_rect;
+        if self.sidebar && ubtn.width > 0 && x >= ubtn.x && x < ubtn.x + ubtn.width && y >= ubtn.y && y < ubtn.y + ubtn.height {
+            self.unhide_all_agents(now_ms);
+            self.dirty = true;
+            return true;
+        }
         let tb = self.layout.side_tabs;
         if self.sidebar && tb.width > 0 && x >= tb.x && x < tb.x + tb.width && y >= tb.y && y < tb.y + tb.height {
             if let Some(t) = SideTab::at_offset(x - tb.x) {
@@ -1937,6 +2359,12 @@ impl App {
                 self.selected = Some(id.clone());
                 self.last_click = Some((now_ms, id.clone()));
                 if dbl && scene.agents.contains_key(&id) {
+                    if let Some(a) = scene.agents.get(&id).filter(|a| a.state == AgentState::NeedsYou) {
+                        if self.try_open_question(a) {
+                            self.dirty = true;
+                            return true;
+                        }
+                    }
                     self.detail_scroll = 0;
                     self.popup = Popup::Detail(id);
                 }
@@ -1962,6 +2390,16 @@ impl App {
                 self.dirty = true;
                 return true;
             }
+            if id == crate::render::SECURITY_ID {
+                self.popup = Popup::Security { sel: 0 };
+                self.dirty = true;
+                return true;
+            }
+            if id == crate::render::CREDITS_ID {
+                self.popup = Popup::Credits;
+                self.dirty = true;
+                return true;
+            }
             if scene.agents.contains_key(&id) || is_ambient(&id) {
                 let dbl = !is_ambient(&id)
                     && self
@@ -1971,6 +2409,12 @@ impl App {
                 self.selected = Some(id.clone());
                 self.last_click = Some((now_ms, id.clone()));
                 if dbl {
+                    if let Some(a) = scene.agents.get(&id).filter(|a| a.state == AgentState::NeedsYou) {
+                        if self.try_open_question(a) {
+                            self.dirty = true;
+                            return true;
+                        }
+                    }
                     self.detail_scroll = 0;
                     self.popup = Popup::Detail(id);
                 }
@@ -2954,6 +3398,17 @@ mod tests {
     }
 
     #[test]
+    fn approve_all_skips_permissions_that_changed_while_confirming() {
+        let mut h = Harness::new();
+        h.app.permissions_enabled = true;
+        h.press(key('A'));
+        h.scene.agents.get_mut("cc:dice").unwrap().pending_permission = Some("new-request".into());
+        h.press(key('y'));
+        assert_eq!(h.ctl.calls, vec!["perm perm-1 allow"]);
+        assert!(h.toast().contains("approved 1 permissions"));
+    }
+
+    #[test]
     fn actions_palette_runs_reap_and_prune() {
         let mut h = Harness::new();
         h.press(key(' '));
@@ -3316,5 +3771,57 @@ mod tests {
         assert_eq!(h.app.popup, Popup::None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn question_popup_whiteboard_edit_hide_security_and_credits() {
+        let mut h = Harness::new();
+        // 1. Question popup opens on NeedsYou agent with pending_question and submits via resolve_question.
+        let pq = office_core::model::PendingQuestion {
+            request_id: "q-req-1".into(),
+            questions: vec![QuestionPrompt {
+                question: "Pick mode".into(),
+                header: "Mode".into(),
+                options: vec![
+                    office_core::model::QuestionOption { label: "Fast".into(), description: "quick".into() },
+                    office_core::model::QuestionOption { label: "Safe".into(), description: "careful".into() },
+                ],
+                multi_select: false,
+            }],
+        };
+        h.scene.agents.get_mut("cc:office").unwrap().pending_question = Some(pq);
+        select(&mut h.app, "cc:office");
+        h.press(code(KeyCode::Enter));
+        assert!(matches!(h.app.popup, Popup::Question { .. }));
+        h.press(key('2'));
+        assert_eq!(h.app.popup, Popup::None);
+        assert!(h.ctl.calls.iter().any(|c| c.contains("question q-req-1") && c.contains("Safe")));
+
+        // 2. Whiteboard Backspace does NOT delete, 'e' edits manual task title.
+        h.app.whiteboard.add("Old task");
+        h.app.popup = Popup::Whiteboard { sel: 0, input: String::new(), adding: false };
+        h.press(code(KeyCode::Backspace));
+        assert_eq!(h.app.whiteboard.items.len(), 1);
+        h.press(key('e'));
+        assert!(matches!(h.app.popup, Popup::Whiteboard { adding: true, .. }));
+        h.press(key('!'));
+        h.press(code(KeyCode::Enter));
+        assert_eq!(h.app.whiteboard.items[0].title, "Old task!");
+        h.press(code(KeyCode::Esc));
+
+        // 3. Hide ('H') & Unhide ('U') desks.
+        select(&mut h.app, "cc:dice");
+        h.press(key('H'));
+        assert!(h.app.is_hidden("cc:dice"));
+        h.press(key('U'));
+        assert!(h.app.hidden_agents.is_empty());
+
+        // 4. Security ('S') & Credits ('$').
+        h.press(key('S'));
+        assert!(matches!(h.app.popup, Popup::Security { .. }));
+        h.press(code(KeyCode::Esc));
+        h.press(key('$'));
+        assert_eq!(h.app.popup, Popup::Credits);
+        h.press(code(KeyCode::Esc));
     }
 }

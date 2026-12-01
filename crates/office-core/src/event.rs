@@ -1,6 +1,6 @@
 use crate::model::{
-    AgentId, AgentKind, AgentState, Alert, AutoJob, DispatchMode, FailureInfo, QueueTicket, ReportKind, RouterExtra,
-    RouterStatus, WaveState,
+    AgentId, AgentKind, AgentState, Alert, AutoJob, CreditsStatus, DispatchMode, FailureInfo, QuestionPrompt,
+    QueueTicket, ReportKind, RouterExtra, RouterStatus, SwarmTeam, WaveState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,12 +64,16 @@ pub enum EventKind {
     Resources { id: AgentId, rss_mb: u32 },
     PermissionRequested { id: AgentId, request_id: String, summary: String },
     PermissionResolved { id: AgentId, request_id: String },
+    QuestionRequested { id: AgentId, request_id: String, questions: Vec<QuestionPrompt> },
+    QuestionResolved { id: AgentId, request_id: String },
     Gone { id: AgentId },
     Router(RouterStatus),
     /// Extra `--status` fields (orphans, reserved RAM, role models).
     RouterExtra(RouterExtra),
-    /// agy-guard (Security Desk) decision; only denials are emitted by the source.
+    /// agy-guard (Security Desk) decision (allow or deny).
     GuardDecision { agent: String, tool: String, reason: String, deny: bool },
+    /// Daily budget and provider quota status.
+    Credits(CreditsStatus),
     /// An agent's latest verdict (from the router audit log).
     Verdict { id: AgentId, verdict: String },
     /// A failed agy call attributed to an agent.
@@ -86,6 +90,8 @@ pub enum EventKind {
     DispatchModes(BTreeMap<AgentId, DispatchMode>),
     /// Active/recent `rosso-auto` autonomous pipeline jobs.
     AutoJobs(Vec<AutoJob>),
+    /// Active Antigravity native team/swarm snapshots.
+    TeamSync(Vec<SwarmTeam>),
     Alert(Alert),
     /// A document handed from one agent to another. `to: None` means "whoever asked": the
     /// sender's parent, or you (the boss) for a top-level session.

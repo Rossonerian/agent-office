@@ -135,6 +135,54 @@ pub fn rss_by_pid(ps_text: &str) -> HashMap<u32, u32> {
     totals.into_iter().map(|(pid, kb)| (pid, (kb / 1024) as u32)).collect()
 }
 
+/// Parse `ps -axo pid=,ppid=,rss=,command=` lines into `(pid, command)`.
+pub fn parse_ps_commands(ps_text: &str) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for line in ps_text.lines() {
+        let trimmed = line.trim_start();
+        let Some((pid_s, rest)) = trimmed.split_once(char::is_whitespace) else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        let rest = rest.trim_start();
+        let Some((_, rest)) = rest.split_once(char::is_whitespace) else { continue };
+        let rest = rest.trim_start();
+        let Some((_, cmd)) = rest.split_once(char::is_whitespace) else { continue };
+        let cmd = cmd.trim_start();
+        if !cmd.is_empty() {
+            out.push((pid, cmd.to_string()));
+        }
+    }
+    out
+}
+
+fn is_claude_cmd(cmd: &str) -> bool {
+    super::control::is_killable_agent_cmd("", cmd) && (cmd.contains("claude") || cmd.contains("Claude"))
+}
+
+/// Resolve a live PID for `meta`: returns `meta.pid` when it is alive in `rss`, otherwise
+/// searches `cmds` for a live Claude process whose command line contains `meta.id` or `meta.cwd`.
+pub fn resolve_live_pid(meta: &SessionMeta, cmds: &[(u32, String)], rss: &HashMap<u32, u32>) -> u32 {
+    if meta.pid > 1 && rss.contains_key(&meta.pid) {
+        return meta.pid;
+    }
+    if !meta.id.is_empty() {
+        if let Some((pid, _)) = cmds
+            .iter()
+            .find(|(pid, cmd)| *pid > 1 && rss.contains_key(pid) && is_claude_cmd(cmd) && cmd.contains(&meta.id))
+        {
+            return *pid;
+        }
+    }
+    if let Some(cwd) = meta.cwd.as_deref().filter(|c| c.len() > 1) {
+        if let Some((pid, _)) = cmds
+            .iter()
+            .find(|(pid, cmd)| *pid > 1 && rss.contains_key(pid) && is_claude_cmd(cmd) && cmd.contains(cwd))
+        {
+            return *pid;
+        }
+    }
+    0
+}
+
 pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
     let dir = sessions_dir();
     std::thread::Builder::new().name("sessions".into()).spawn(move || {
@@ -143,17 +191,20 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
             let metas = scan_meta(&dir);
             if !metas.is_empty() || !seen_live.is_empty() {
                 let ps_out = Command::new("/bin/ps")
-                    .args(["-axo", "pid=,ppid=,rss=,comm="])
+                    .args(["-axo", "pid=,ppid=,rss=,command="])
                     .stdin(Stdio::null())
                     .stderr(Stdio::null())
                     .output();
                 if let Ok(out) = ps_out {
                     if out.status.success() {
-                        let rss = rss_by_pid(&String::from_utf8_lossy(&out.stdout));
+                        let ps_text = String::from_utf8_lossy(&out.stdout);
+                        let rss = rss_by_pid(&ps_text);
+                        let cmds = parse_ps_commands(&ps_text);
                         for meta in metas {
                             let id = format!("cc:{}", meta.id);
-                            if meta.pid > 1 && rss.contains_key(&meta.pid) {
-                                let rss_mb = rss[&meta.pid];
+                            let pid = resolve_live_pid(&meta, &cmds, &rss);
+                            if pid > 1 && rss.contains_key(&pid) {
+                                let rss_mb = rss[&pid];
                                 if tx
                                     .send(Event::now(
                                         SourceKind::ClaudeHook,
@@ -166,7 +217,7 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
                                             role: None,
                                             model: None,
                                             slot: None,
-                                            pid: Some(meta.pid),
+                                            pid: Some(pid),
                                             resume_id: Some(meta.id),
                                         },
                                     ))
@@ -190,8 +241,8 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
                                 {
                                     return;
                                 }
-                                seen_live.insert(meta.pid, id);
-                            } else if meta.pid == 0
+                                seen_live.insert(pid, id);
+                            } else if pid == 0
                                 && !meta.entrypoint.is_empty()
                                 && tx
                                     .send(Event::now(
@@ -286,5 +337,40 @@ mod tests {
         assert_eq!(rss.get(&300), Some(&3)); // cycle-safe: 1 + 2 MB
         assert_eq!(rss.get(&301), Some(&3));
         assert_eq!(rss.get(&999), None);
+    }
+
+    #[test]
+    fn resolves_live_pid_from_ps_commands_when_missing() {
+        let ps = "\
+  100     1  4096 /bin/zsh -lic claude --resume sid-1
+  101     1  8192 /Users/u/Library/Application Support/Claude/claude-code/2.1.330/abc/claude --resume sid-1
+  102     1  6144 /opt/homebrew/bin/claude --cwd /Users/u/repo-two
+";
+        let rss = rss_by_pid(ps);
+        let cmds = parse_ps_commands(ps);
+
+        let by_sid = SessionMeta {
+            id: "sid-1".into(),
+            pid: 0,
+            entrypoint: "cli".into(),
+            cwd: Some("/Users/u/other".into()),
+        };
+        assert_eq!(resolve_live_pid(&by_sid, &cmds, &rss), 101);
+
+        let by_cwd = SessionMeta {
+            id: "sid-2".into(),
+            pid: 0,
+            entrypoint: "cli".into(),
+            cwd: Some("/Users/u/repo-two".into()),
+        };
+        assert_eq!(resolve_live_pid(&by_cwd, &cmds, &rss), 102);
+
+        let explicit = SessionMeta {
+            id: "sid-3".into(),
+            pid: 102,
+            entrypoint: "cli".into(),
+            cwd: None,
+        };
+        assert_eq!(resolve_live_pid(&explicit, &cmds, &rss), 102);
     }
 }

@@ -199,6 +199,11 @@ pub fn guard_icon_candidates(fx: i32, fy: i32) -> Vec<[i32; 4]> {
     vec![[fx - w / 2, fy - 52, w, h], [fx + 19, fy - 42, w, h], [fx - 19 - w, fy - 42, w, h], [fx + 19, fy - 54, w, h]]
 }
 
+/// Hit rect `[x, y, w, h]` for the Security Desk guard at feet `(fx, fy)`.
+pub fn guard_hit_rect(fx: i32, fy: i32) -> [i32; 4] {
+    [fx - 10, fy - 32, 20, 34]
+}
+
 /// Draw the guard's name tag in its resolved rect.
 pub fn draw_guard_tag(img: &mut RgbaImage, th: &Theme, rect: [i32; 4]) {
     let f = |c: u32| th.fx.apply(rgb(c));

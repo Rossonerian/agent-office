@@ -19,6 +19,29 @@ impl Default for ThemeMix {
     }
 }
 
+fn default_question_timeout() -> u64 {
+    120
+}
+
+/// `[credits]`: daily/monthly budget thresholds and optional provider usage command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreditsConfig {
+    pub daily_budget_usd: f64,
+    pub monthly_budget_usd: f64,
+    pub provider_cmd: Option<String>,
+}
+
+impl Default for CreditsConfig {
+    fn default() -> Self {
+        CreditsConfig {
+            daily_budget_usd: 20.0,
+            monthly_budget_usd: 200.0,
+            provider_cmd: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -39,6 +62,13 @@ pub struct Config {
     pub agy_route: String,
     /// 0 = approve/deny from the office disabled.
     pub permission_timeout_s: u64,
+    /// 0 = AskUserQuestion from the office disabled.
+    #[serde(default = "default_question_timeout")]
+    pub question_timeout_s: u64,
+    #[serde(default)]
+    pub hidden_agents: Vec<String>,
+    #[serde(default)]
+    pub credits: CreditsConfig,
     pub sidebar: bool,
     /// The office cat (ambient pet, not an agent).
     pub cat: CatConfig,
@@ -300,6 +330,9 @@ impl Default for Config {
             agy_models: agy,
             agy_route: dirs::home_dir().unwrap_or_default().join(".claude/bin/agy-route").to_string_lossy().into(),
             permission_timeout_s: 0,
+            question_timeout_s: default_question_timeout(),
+            hidden_agents: Vec::new(),
+            credits: CreditsConfig::default(),
             sidebar: true,
             cat: CatConfig::default(),
             ceo: CeoConfig::default(),
@@ -474,5 +507,38 @@ secondary_color = "#aabbcc"
         assert_eq!(back.sound, c.sound);
         assert_eq!(back.sounds, c.sounds);
         assert_eq!(back.ceo, c.ceo);
+    }
+
+    #[test]
+    fn hidden_agents_question_timeout_and_credits_defaults_and_parse() {
+        let d = Config::default();
+        assert!(d.hidden_agents.is_empty());
+        assert_eq!(d.question_timeout_s, 120);
+        assert!((d.credits.daily_budget_usd - 20.0).abs() < 1e-9);
+        assert!((d.credits.monthly_budget_usd - 200.0).abs() < 1e-9);
+        assert_eq!(d.credits.provider_cmd, None);
+
+        let partial: Config = toml::from_str("fps = 10\n").unwrap();
+        assert!(partial.hidden_agents.is_empty());
+        assert_eq!(partial.question_timeout_s, 120);
+        assert_eq!(partial.credits, CreditsConfig::default());
+
+        let custom: Config = toml::from_str(
+            r#"
+hidden_agents = ["agy-git", "Explore"]
+question_timeout_s = 60
+
+[credits]
+daily_budget_usd = 35.5
+monthly_budget_usd = 450.0
+provider_cmd = "claude-usage --json"
+"#,
+        )
+        .unwrap();
+        assert_eq!(custom.hidden_agents, vec!["agy-git", "Explore"]);
+        assert_eq!(custom.question_timeout_s, 60);
+        assert!((custom.credits.daily_budget_usd - 35.5).abs() < 1e-9);
+        assert!((custom.credits.monthly_budget_usd - 450.0).abs() < 1e-9);
+        assert_eq!(custom.credits.provider_cmd.as_deref(), Some("claude-usage --json"));
     }
 }

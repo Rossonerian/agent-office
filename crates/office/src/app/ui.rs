@@ -26,6 +26,15 @@ use ratatui_image::{
 pub const SIDEBAR_W: u16 = 42;
 const MAX_PX_W: u32 = 3840;
 const MAX_PX_H: u32 = 2400;
+const MAX_NON_KITTY_PX_W: u32 = 1920;
+const MAX_NON_KITTY_PX_H: u32 = 1080;
+
+fn max_px_for(proto: ProtocolType) -> (u32, u32) {
+    match proto {
+        ProtocolType::Kitty => (MAX_PX_W, MAX_PX_H),
+        _ => (MAX_NON_KITTY_PX_W, MAX_NON_KITTY_PX_H),
+    }
+}
 
 /// Adaptive sidebar width based on terminal body width.
 pub fn sidebar_width_for(body_width: u16) -> Option<u16> {
@@ -51,6 +60,19 @@ pub fn office_rect(area: Rect, sidebar: bool) -> Rect {
     body
 }
 
+#[derive(Default)]
+struct HalfblockCache {
+    area: Rect,
+    ox: u32,
+    oy: u32,
+    scale_bits: u32,
+    dims: (u32, u32),
+    logical: Vec<u8>,
+    cells: Vec<(Color, Color)>,
+    xmap: Vec<i32>,
+    ymap: Vec<i32>,
+}
+
 /// The office widget: a renderer (B) plus an image protocol picker. Either may be missing,
 /// in which case a text office is drawn instead.
 pub struct OfficeCtx {
@@ -69,6 +91,7 @@ pub struct OfficeCtx {
     scaled_scratch: image::RgbaImage,
     rgb_scratch: Vec<u8>,
     xmap: Vec<usize>,
+    hb_cache: HalfblockCache,
     /// Last renderer failure (shown in the text fallback).
     pub error: Option<String>,
     /// A frame was already prepared this tick (avoid composing twice).
@@ -95,6 +118,7 @@ impl OfficeCtx {
             scaled_scratch: image::RgbaImage::new(1, 1),
             rgb_scratch: Vec::new(),
             xmap: Vec::new(),
+            hb_cache: HalfblockCache::default(),
             error: None,
             prepared: false,
             last_walking: false,
@@ -103,7 +127,13 @@ impl OfficeCtx {
 
     pub fn font_px(&self) -> Option<(u16, u16)> {
         if self.view.is_some() {
-            self.picker.as_ref().map(|p| p.font_size())
+            self.picker.as_ref().map(|p| {
+                if p.protocol_type() == ProtocolType::Halfblocks && self.hb_cache.dims != (0, 0) {
+                    (1, 2)
+                } else {
+                    p.font_size()
+                }
+            })
         } else {
             None
         }
@@ -128,8 +158,9 @@ impl OfficeCtx {
         }
         let (fw, fh) = picker.font_size();
         let (fw, fh) = (fw.max(1) as u32, fh.max(1) as u32);
-        let px_w = (area.width as u32 * fw).min(MAX_PX_W);
-        let px_h = (area.height as u32 * fh).min(MAX_PX_H);
+        let (max_w, max_h) = max_px_for(proto_ty);
+        let px_w = (area.width as u32 * fw).min(max_w);
+        let px_h = (area.height as u32 * fh).min(max_h);
         let cells = Rect::new(area.x, area.y, (px_w / fw) as u16, (px_h / fh) as u16);
         let sel = app.selected.clone();
         view.set_hover(app.hover.clone());
@@ -303,6 +334,13 @@ pub fn popup_rect(area: Rect, app: &App, scene: &Scene) -> Option<Rect> {
             let rows = app.whiteboard.items.len().clamp(3, 14) as u16;
             Some(centered(area, 76, (rows + 7).clamp(10, max_h)))
         }
+        Popup::Question { questions, q_idx, .. } => {
+            let opts = questions.get(*q_idx).map(|q| q.options.len()).unwrap_or(1);
+            let rows = (opts + 8).clamp(12, 24) as u16;
+            Some(centered(area, 76, rows.min(max_h)))
+        }
+        Popup::Security { .. } => Some(centered(area, 82, 24.min(max_h))),
+        Popup::Credits => Some(centered(area, 70, 18.min(max_h))),
     }
 }
 
@@ -626,29 +664,72 @@ fn draw_footer(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_halfblocks_direct(buf: &mut ratatui::buffer::Buffer, area: Rect, lf: &render::LogicalFrame<'_>, fw: u32, fh: u32) {
-    let (lw, lh) = (lf.img.width() as i32, lf.img.height() as i32);
-    let raw = lf.img.as_raw();
-    let sample = |px: u32, py: u32| -> Color {
-        let lx = ((px as f32 - lf.ox as f32) / lf.scale).floor() as i32;
-        let ly = ((py as f32 - lf.oy as f32) / lf.scale).floor() as i32;
-        let c = if lx >= 0 && ly >= 0 && lx < lw && ly < lh {
-            let idx = (ly as usize * lw as usize + lx as usize) * 4;
-            [raw[idx], raw[idx + 1], raw[idx + 2]]
-        } else {
-            [lf.backdrop[0], lf.backdrop[1], lf.backdrop[2]]
+fn draw_halfblocks_cached(buf: &mut ratatui::buffer::Buffer, area: Rect, lf: &render::LogicalFrame<'_>, cache: &mut HalfblockCache) {
+    let dims = lf.img.dimensions();
+    let scale_bits = lf.scale.to_bits();
+    let expected_cells = area.width as usize * area.height as usize;
+    let cache_hit = cache.area == area
+        && cache.ox == lf.ox
+        && cache.oy == lf.oy
+        && cache.scale_bits == scale_bits
+        && cache.dims == dims
+        && cache.cells.len() == expected_cells
+        && cache.logical == *lf.img.as_raw();
+
+    if !cache_hit {
+        cache.area = area;
+        cache.ox = lf.ox;
+        cache.oy = lf.oy;
+        cache.scale_bits = scale_bits;
+        cache.dims = dims;
+        cache.logical.clear();
+        cache.logical.extend_from_slice(lf.img.as_raw());
+
+        let w = area.width as usize;
+        let h2 = area.height as usize * 2;
+        cache.xmap.resize(w, 0);
+        cache.ymap.resize(h2, 0);
+        let inv_scale = if lf.scale > 0.0 { 1.0 / lf.scale } else { 0.0 };
+        for (cx, slot) in cache.xmap.iter_mut().enumerate() {
+            *slot = ((cx as f32 - lf.ox as f32) * inv_scale).floor() as i32;
+        }
+        for (py, slot) in cache.ymap.iter_mut().enumerate() {
+            *slot = ((py as f32 - lf.oy as f32) * inv_scale).floor() as i32;
+        }
+
+        let (lw, lh) = (dims.0 as i32, dims.1 as i32);
+        let raw = lf.img.as_raw();
+        let bg_fallback = Color::Rgb(lf.backdrop[0], lf.backdrop[1], lf.backdrop[2]);
+        let sample = |lx: i32, ly: i32| -> Color {
+            if lx >= 0 && ly >= 0 && lx < lw && ly < lh {
+                let idx = (ly as usize * lw as usize + lx as usize) * 4;
+                Color::Rgb(raw[idx], raw[idx + 1], raw[idx + 2])
+            } else {
+                bg_fallback
+            }
         };
-        Color::Rgb(c[0], c[1], c[2])
-    };
+
+        cache.cells.clear();
+        cache.cells.reserve(expected_cells);
+        for cy in 0..area.height as usize {
+            let ly0 = cache.ymap[cy * 2];
+            let ly1 = cache.ymap[cy * 2 + 1];
+            for cx in 0..w {
+                let lx = cache.xmap[cx];
+                cache.cells.push((sample(lx, ly0), sample(lx, ly1)));
+            }
+        }
+    }
+
+    let w = area.width as usize;
     for cy in 0..area.height {
-        let py0 = cy as u32 * fh + fh / 4;
-        let py1 = cy as u32 * fh + (fh * 3) / 4;
+        let row_off = cy as usize * w;
         for cx in 0..area.width {
-            let px = cx as u32 * fw + fw / 2;
+            let (fg, bg) = cache.cells[row_off + cx as usize];
             if let Some(cell) = buf.cell_mut((area.left() + cx, area.top() + cy)) {
                 cell.set_symbol("▀");
-                cell.set_fg(sample(px, py0));
-                cell.set_bg(sample(px, py1));
+                cell.set_fg(fg);
+                cell.set_bg(bg);
             }
         }
     }
@@ -662,22 +743,24 @@ fn draw_office(f: &mut Frame, app: &App, scene: &Scene, office: &mut OfficeCtx, 
     if let (Some(v), Some(picker)) = (office.view.as_mut(), office.picker.as_ref()) {
         let proto_ty = picker.protocol_type();
         if proto_ty == ProtocolType::Halfblocks {
-            let (fw, fh) = picker.font_size();
-            let (fw, fh) = (fw.max(1) as u32, fh.max(1) as u32);
-            let px_w = (area.width as u32 * fw).min(MAX_PX_W);
-            let px_h = (area.height as u32 * fh).min(MAX_PX_H);
+            let px_w = area.width as u32;
+            let px_h = area.height as u32 * 2;
             let sel = app.selected.clone();
             v.set_hover(app.hover.clone());
             if let Some(lf) = v.compose_logical(scene, sel.as_ref(), px_w, px_h, now_ms) {
-                draw_halfblocks_direct(f.buffer_mut(), area, &lf, fw, fh);
+                draw_halfblocks_cached(f.buffer_mut(), area, &lf, &mut office.hb_cache);
                 office.last_walking = lf.is_walking;
                 office.error = None;
                 return;
             }
             // Fallback for FakeView in tests:
-            match guarded(|| v.compose(scene, sel.as_ref(), px_w, px_h, now_ms)) {
+            let (fw, fh) = picker.font_size();
+            let (fw, fh) = (fw.max(1) as u32, fh.max(1) as u32);
+            let fpx_w = (area.width as u32 * fw).min(MAX_NON_KITTY_PX_W);
+            let fpx_h = (area.height as u32 * fh).min(MAX_NON_KITTY_PX_H);
+            match guarded(|| v.compose(scene, sel.as_ref(), fpx_w, fpx_h, now_ms)) {
                 Ok(img) => {
-                    let cells = Rect::new(area.x, area.y, (px_w / fw) as u16, (px_h / fh) as u16);
+                    let cells = Rect::new(area.x, area.y, (fpx_w / fw) as u16, (fpx_h / fh) as u16);
                     let dynimg = image::DynamicImage::ImageRgba8(img);
                     if let Ok(proto) = picker.new_protocol(dynimg, cells, Resize::Fit(None)) {
                         office.error = None;
@@ -771,6 +854,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms:
             app.layout.agent_rows = Rect::default();
             app.layout.alert_rows = Rect::default();
             app.layout.alert_agent_ids.clear();
+            app.layout.unhide_rect = Rect::default();
             match other {
                 SideTab::Jobs => {
                     app.layout.free_ram_btn = Rect::default();
@@ -939,10 +1023,11 @@ fn draw_jobs(f: &mut Frame, app: &App, scene: &Scene, area: Rect, now_ms: u64) {
                 None => match &j.auto {
                     Some(aj) => {
                         let (step, total) = office_core::rosso::auto_phase_progress(&aj.flow, &aj.phase);
+                        let desc = j.stage_desc.unwrap_or("Running");
                         if total > 0 {
-                            format!("{step}/{total} {}", aj.phase)
+                            format!("{step}/{total} {} · {desc}", aj.phase)
                         } else {
-                            aj.phase.clone()
+                            format!("{} · {desc}", aj.phase)
                         }
                     }
                     None => format!("0/{} no stage yet", panels::STAGES.len()),
@@ -1283,11 +1368,14 @@ pub fn agent_cells(a: &Agent, depth: usize, now_ms: u64) -> [String; 6] {
 }
 
 fn draw_agents(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: u64) {
-    let rows = agent_rows(scene);
+    let all_rows = agent_rows(scene);
+    let rows: Vec<(String, usize)> = all_rows.into_iter().filter(|(id, _)| !app.is_hidden(id)).collect();
+    let hidden_count = app.hidden_agents.len();
+    let unhide_h: u16 = u16::from(hidden_count > 0);
     let inner_pre = Block::bordered().inner(area);
     let selected_ag = app.selected_agent(scene);
-    let inspector_h: u16 = inspector_height(inner_pre.height, selected_ag.is_some());
-    let table_h = inner_pre.height.saturating_sub(inspector_h);
+    let inspector_h: u16 = inspector_height(inner_pre.height.saturating_sub(unhide_h), selected_ag.is_some());
+    let table_h = inner_pre.height.saturating_sub(inspector_h + unhide_h);
     let cap = table_h.saturating_sub(1) as usize;
     let sel_idx = app.selected.as_ref().and_then(|s| rows.iter().position(|(id, _)| id == s)).unwrap_or(0);
     let offset = if cap > 0 && sel_idx >= cap { sel_idx + 1 - cap } else { 0 };
@@ -1305,10 +1393,11 @@ fn draw_agents(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: 
     if inner.height < 2 {
         app.layout.row_ids.clear();
         app.layout.agent_rows = Rect::default();
+        app.layout.unhide_rect = Rect::default();
         return;
     }
 
-    let table_area = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(inspector_h));
+    let table_area = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(inspector_h + unhide_h));
     let body = Rect::new(table_area.x, table_area.y + 1, table_area.width, table_area.height - 1);
     app.layout.agent_rows = body;
     app.layout.row_ids = visible.iter().map(|(id, _)| id.clone()).collect();
@@ -1362,8 +1451,21 @@ fn draw_agents(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: 
         f.render_widget(Table::new(trows, widths).header(header).column_spacing(1), table_area);
     }
 
+    if unhide_h > 0 {
+        let u_area = Rect::new(inner.x, inner.y + table_area.height, inner.width, 1);
+        app.layout.unhide_rect = u_area;
+        let label = format!(" Hidden ({hidden_count}) · [U] Unhide all ");
+        f.render_widget(
+            Paragraph::new(trunc(&label, inner.width as usize))
+                .style(Style::new().fg(Color::Yellow).bg(Color::Rgb(0x28, 0x2a, 0x36))),
+            u_area,
+        );
+    } else {
+        app.layout.unhide_rect = Rect::default();
+    }
+
     if let (true, Some(a)) = (inspector_h >= 2, selected_ag) {
-        let insp_area = Rect::new(inner.x, inner.y + table_area.height, inner.width, inspector_h);
+        let insp_area = Rect::new(inner.x, inner.y + table_area.height + unhide_h, inner.width, inspector_h);
         let w = inner.width as usize;
         let dispatch = office_core::rosso::dispatch_mode(scene, &a.id);
         let queue = scene.queue_tickets.get(&a.id);
@@ -2064,16 +2166,30 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
         }
         Popup::FreeRam { sel, targets, checked } => {
             let rows = targets.len().max(1) as u16;
-            let r = centered(area, 78, (rows + 7).clamp(8, max_h));
+            let r = centered(area, 82, (rows + 8).clamp(9, max_h));
             app.layout.popup = r;
             let inner = popup_frame_pal(f, r, " Free RAM — kill idle agents ".into(), pal);
             let total_mb: u32 = targets.iter().zip(checked.iter()).filter(|(_, c)| **c).map(|(t, _)| t.rss_mb).sum();
+            let all_mb: u32 = targets.iter().map(|t| t.rss_mb).sum();
             let checked_n = checked.iter().filter(|&&c| c).count();
-            let orphans = scene.router_extra.orphans;
+            let sessions_n = targets.iter().filter(|t| !t.is_orphan && !t.is_subagent).count();
+            let subs_n = targets.iter().filter(|t| !t.is_orphan && t.is_subagent).count();
+            let orphan_n = targets.iter().filter(|t| t.is_orphan).count() + scene.router_extra.orphans as usize;
+            let stale_n = scene
+                .agents
+                .values()
+                .filter(|a| {
+                    a.pid.is_none_or(|p| p <= 1)
+                        && matches!(a.state, office_core::AgentState::Idle | office_core::AgentState::Done | office_core::AgentState::Error)
+                        && !app.is_hidden(&a.id)
+                })
+                .count();
             let [hdr_a, list_a, hint_a] =
                 Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
             let w = inner.width as usize;
-            let summary = format!("Reclaimable: ~{total_mb} MB ({checked_n} selected) · or press r to reap {orphans} orphans");
+            let summary = format!(
+                "Reclaimable: ~{total_mb}/{all_mb} MB ({checked_n} sel) · {sessions_n} sess · {subs_n} sub · {orphan_n} orph · {stale_n} stale"
+            );
             f.render_widget(
                 Paragraph::new(trunc(&summary, w)).style(Style::new().fg(Color::LightCyan).bold()),
                 hdr_a,
@@ -2091,29 +2207,20 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
                     .map(|(i, t)| {
                         let chk = if *checked.get(i).unwrap_or(&false) { "[x]" } else { "[ ]" };
                         let mark = if i == *sel { "▶" } else { " " };
-                        let badge = if t.is_orphan {
-                            "orphan".to_string()
+                        let cat = if t.is_orphan {
+                            "Orphan"
+                        } else if t.is_subagent {
+                            "Subagent"
                         } else {
-                            scene
-                                .agents
-                                .get(&t.id)
-                                .and_then(|a| a.role.as_deref().filter(|r| !r.is_empty()).map(str::to_string).or_else(|| {
-                                    Some(match a.kind {
-                                        AgentKind::Claude => "claude".into(),
-                                        AgentKind::ClaudeSub => "sub".into(),
-                                        AgentKind::Agy => "agy".into(),
-                                        AgentKind::Other => "agent".into(),
-                                    })
-                                }))
-                                .unwrap_or_default()
+                            "Session"
                         };
                         let idle = fmt_elapsed_short(t.idle_ms);
                         let rss = if t.rss_mb > 0 { format!("~{} MB", t.rss_mb) } else { "-".into() };
-                        let label_w = w.saturating_sub(30).max(8);
+                        let label_w = w.saturating_sub(36).max(8);
                         let line_txt = format!(
-                            "{mark} {chk} {:<label_w$}  {:<10}  {:>4}  {:>7}",
+                            "{mark} {chk} {:<label_w$}  [{:<8}]  {:>4}  {:>7}",
                             trunc(&t.label, label_w),
-                            trunc(&badge, 10),
+                            cat,
                             idle,
                             rss
                         );
@@ -2128,7 +2235,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             };
             f.render_widget(Paragraph::new(list_lines), list_a);
             f.render_widget(
-                Paragraph::new(trunc(" Space toggle · a all · r reap orphans · Enter kill · Esc cancel ", w))
+                Paragraph::new(trunc(" Space toggle · a all · r reap · D clear stale · Enter kill · Esc ", w))
                     .style(Style::new().fg(Color::DarkGray)),
                 hint_a,
             );
@@ -2361,10 +2468,10 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
                             ("[ ] ", bg.fg(Color::DarkGray))
                         };
                         let (src, src_st) = match item.source {
-                            TaskSource::Wave => ("[W] ", bg.fg(Color::Cyan)),
+                            TaskSource::Wave => ("[auto] ", bg.fg(Color::Cyan)),
                             TaskSource::Manual => ("[M] ", bg.fg(Color::Yellow)),
                         };
-                        let title_budget = w.saturating_sub(10);
+                        let title_budget = w.saturating_sub(14);
                         let title_st = if is_sel {
                             bg.fg(Color::White).bold()
                         } else if item.done {
@@ -2384,9 +2491,10 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             f.render_widget(Paragraph::new(list_lines), list_a);
 
             if *adding {
+                let prompt_lbl = if app.whiteboard_editing.is_some() { " Edit task: " } else { " Add task: " };
                 let prompt = Line::from(vec![
-                    Span::styled(" Add task: ", Style::new().fg(Color::Yellow).bold()),
-                    Span::raw(trunc(&format!("{input}▌"), w.saturating_sub(11))),
+                    Span::styled(prompt_lbl, Style::new().fg(Color::Yellow).bold()),
+                    Span::raw(trunc(&format!("{input}▌"), w.saturating_sub(prompt_lbl.len()))),
                 ]);
                 f.render_widget(Paragraph::new(prompt), input_a);
             }
@@ -2394,10 +2502,242 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             let footer = if *adding {
                 " Enter save task · Esc cancel "
             } else {
-                " Space toggle · a add · d del · C clear done · w waves · Esc close "
+                " Space toggle · a add · e edit · d del · C clear · w waves · Esc "
             };
             f.render_widget(
                 Paragraph::new(trunc(footer, w)).style(Style::new().fg(Color::DarkGray)),
+                hint_a,
+            );
+        }
+        Popup::Question { label, questions, q_idx, sel, multi_checked, other_text, typing_other, .. } => {
+            let q = questions.get(*q_idx);
+            let opts = q.map(|q| q.options.len()).unwrap_or(0);
+            let r = centered(area, 76, ((opts + 10) as u16).clamp(12, max_h));
+            app.layout.popup = r;
+            let title = format!(" Question · {label} ({}/{}) ", q_idx + 1, questions.len().max(1));
+            f.render_widget(Clear, r);
+            let b = Block::bordered()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(Color::Yellow))
+                .title(Span::styled(title, Style::new().fg(Color::Yellow).bold()))
+                .style(Style::new().bg(pal.popup_bg));
+            let inner = b.inner(r);
+            f.render_widget(b, r);
+            let w = inner.width as usize;
+
+            let [q_a, list_a, hint_a] = Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+
+            if let Some(q) = q {
+                let mut q_lines = Vec::new();
+                if !q.header.is_empty() {
+                    q_lines.push(Line::from(Span::styled(
+                        format!("[{}]", q.header),
+                        Style::new().fg(pal.accent).bold(),
+                    )));
+                }
+                q_lines.push(Line::from(Span::styled(q.question.clone(), Style::new().bold())));
+                f.render_widget(Paragraph::new(q_lines).wrap(Wrap { trim: false }), q_a);
+
+                let mut lines: Vec<Line> = Vec::new();
+                for (i, opt) in q.options.iter().enumerate() {
+                    let is_sel = i == *sel;
+                    let mark = if is_sel { "▶" } else { " " };
+                    let box_str = if q.multi_select {
+                        if multi_checked.get(i).copied().unwrap_or(false) { "[x] " } else { "[ ] " }
+                    } else {
+                        ""
+                    };
+                    let st = if is_sel {
+                        Style::new().bg(pal.sel_bg).fg(Color::Yellow).bold()
+                    } else {
+                        Style::new()
+                    };
+                    let desc = if opt.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", opt.description)
+                    };
+                    let text = format!("{mark} {}. {box_str}{}{desc}", i + 1, opt.label);
+                    lines.push(Line::from(Span::styled(trunc(&text, w), st)));
+                }
+                let is_other = *sel == q.options.len();
+                let other_st = if is_other || *typing_other {
+                    Style::new().bg(pal.sel_bg).fg(Color::Yellow).bold()
+                } else {
+                    Style::new().fg(Color::Gray)
+                };
+                let cursor = if *typing_other { "▌" } else { "" };
+                let other_line = format!(
+                    "{} Other: {}{cursor}",
+                    if is_other { "▶" } else { " " },
+                    other_text
+                );
+                lines.push(Line::from(Span::styled(trunc(&other_line, w), other_st)));
+                f.render_widget(Paragraph::new(lines), list_a);
+            }
+
+            let footer = if *typing_other {
+                " Type reply · Enter submit · Esc back "
+            } else if q.is_some_and(|q| q.multi_select) {
+                " 1-9/Space toggle · Enter submit · o other · Esc cancel "
+            } else {
+                " 1-9 quick · Enter submit · o other · Esc cancel "
+            };
+            f.render_widget(
+                Paragraph::new(trunc(footer, w)).style(Style::new().fg(Color::DarkGray)),
+                hint_a,
+            );
+        }
+        Popup::Security { sel } => {
+            let r = centered(area, 82, 24.min(max_h));
+            app.layout.popup = r;
+            let inner = popup_frame_pal(f, r, " Security Desk — agy-guard ".into(), pal);
+            let w = inner.width as usize;
+            let [hdr_a, rules_a, list_a, hint_a] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+
+            let hdr = Line::from(vec![
+                Span::styled(format!("Allows: {}  ", scene.guard_allows), Style::new().fg(Color::Green).bold()),
+                Span::styled(format!("Denials: {}  ", scene.guard_denials), Style::new().fg(Color::LightRed).bold()),
+                Span::styled(format!("Recent events: {}", scene.guard_events.len()), Style::new().fg(Color::Gray)),
+            ]);
+            f.render_widget(Paragraph::new(hdr), hdr_a);
+
+            let mut rule_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            for ev in &scene.guard_events {
+                if ev.decision.eq_ignore_ascii_case("deny") && !ev.reason.is_empty() {
+                    *rule_counts.entry(ev.reason.as_str()).or_default() += 1;
+                }
+            }
+            let mut top_rules: Vec<(&str, usize)> = rule_counts.into_iter().collect();
+            top_rules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let mut rule_lines = vec![Line::from(Span::styled("Top blocked rules:", Style::new().fg(Color::Yellow).bold()))];
+            if top_rules.is_empty() {
+                rule_lines.push(Line::from(Span::styled("  None recorded.", Style::new().fg(Color::DarkGray))));
+            } else {
+                for (reason, cnt) in top_rules.into_iter().take(2) {
+                    rule_lines.push(Line::from(Span::styled(
+                        trunc(&format!("  {cnt}x  {reason}"), w),
+                        Style::new().fg(Color::LightRed),
+                    )));
+                }
+            }
+            f.render_widget(Paragraph::new(rule_lines), rules_a);
+
+            let evs: Vec<&office_core::model::GuardEvent> = scene.guard_events.iter().rev().collect();
+            let ev_lines: Vec<Line> = if evs.is_empty() {
+                vec![Line::from(Span::styled("  No guard events yet.", Style::new().fg(Color::DarkGray)))]
+            } else {
+                let cap = list_a.height as usize;
+                let clamped = (*sel).min(evs.len().saturating_sub(1));
+                let start = clamped.saturating_sub(cap.saturating_sub(1));
+                evs.iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(cap)
+                    .map(|(i, ev)| {
+                        let is_sel = i == clamped;
+                        let bg = if is_sel { Style::new().bg(pal.sel_bg) } else { Style::new() };
+                        let mark = if is_sel { "▶ " } else { "  " };
+                        let is_deny = ev.decision.eq_ignore_ascii_case("deny");
+                        let tag = if is_deny { "[DENY] " } else { "[ALLOW]" };
+                        let tag_col = if is_deny { Color::LightRed } else { Color::Green };
+                        let body = format!(" {} · {} — {}", ev.agent, ev.tool, ev.reason);
+                        Line::from(vec![
+                            Span::styled(mark, bg.fg(Color::Yellow).bold()),
+                            Span::styled(tag, bg.fg(tag_col).bold()),
+                            Span::styled(trunc(&body, w.saturating_sub(10)), bg),
+                        ])
+                    })
+                    .collect()
+            };
+            f.render_widget(Paragraph::new(ev_lines), list_a);
+            f.render_widget(
+                Paragraph::new(trunc(" ↑↓ select · Enter jump to agent · Esc close ", w)).style(Style::new().fg(Color::DarkGray)),
+                hint_a,
+            );
+        }
+        Popup::Credits => {
+            let r = centered(area, 70, 18.min(max_h));
+            app.layout.popup = r;
+            let inner = popup_frame_pal(f, r, " Credits & Quota ".into(), pal);
+            let w = inner.width as usize;
+            let [hdr_a, gauge_a, quota_a, models_a, hint_a] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+
+            let live_sum: f64 = scene.agents.values().map(|a| a.cost_usd).sum();
+            let spend = if scene.credits.today_cost_usd > 0.0 { scene.credits.today_cost_usd } else { live_sum };
+            let budget = if scene.credits.daily_budget_usd > 0.0 { scene.credits.daily_budget_usd } else { 20.0 };
+            let pct = ((spend / budget) * 100.0).clamp(0.0, 100.0) as u16;
+            f.render_widget(
+                Paragraph::new(trunc(&format!("Daily spend: ${spend:.2} / ${budget:.2} ({pct}%)"), w))
+                    .style(Style::new().fg(Color::LightCyan).bold()),
+                hdr_a,
+            );
+            let g_col = if pct >= 90 { Color::LightRed } else if pct >= 70 { Color::Yellow } else { Color::Green };
+            f.render_widget(
+                Gauge::default()
+                    .use_unicode(true)
+                    .percent(pct)
+                    .label(format!("${spend:.2} / ${budget:.2}"))
+                    .gauge_style(Style::new().fg(g_col).bg(Color::Rgb(0x22, 0x22, 0x22))),
+                gauge_a,
+            );
+
+            let mut q_lines = Vec::new();
+            let quota_str = if scene.credits.quota_exhausted {
+                "agy quota: EXHAUSTED"
+            } else {
+                "agy quota: OK"
+            };
+            let q_col = if scene.credits.quota_exhausted { Color::LightRed } else { Color::Green };
+            q_lines.push(Line::from(Span::styled(quota_str, Style::new().fg(q_col).bold())));
+            if let Some(note) = scene.credits.quota_note.as_deref() {
+                q_lines.push(Line::from(Span::styled(trunc(note, w), Style::new().fg(Color::Yellow))));
+            }
+            if let Some(hint) = scene.credits.reset_hint.as_deref() {
+                q_lines.push(Line::from(Span::styled(trunc(&format!("Reset: {hint}"), w), Style::new().fg(Color::Gray))));
+            }
+            f.render_widget(Paragraph::new(q_lines), quota_a);
+
+            let mut by_model: std::collections::BTreeMap<&str, (usize, f64)> = std::collections::BTreeMap::new();
+            for a in scene.agents.values() {
+                let m = a.model.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown");
+                let e = by_model.entry(m).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += a.cost_usd;
+            }
+            let mut m_lines = vec![Line::from(Span::styled("Per-model breakdown:", Style::new().bold()))];
+            if by_model.is_empty() {
+                m_lines.push(Line::from(Span::styled("  No active model costs.", Style::new().fg(Color::DarkGray))));
+            } else {
+                for (m, (cnt, cost)) in by_model {
+                    m_lines.push(Line::from(Span::styled(
+                        trunc(&format!("  {m:<28}  {cnt}x  ${cost:.2}"), w),
+                        Style::new().fg(Color::Gray),
+                    )));
+                }
+            }
+            f.render_widget(Paragraph::new(m_lines), models_a);
+            f.render_widget(
+                Paragraph::new(trunc(" Esc / Enter close ", w)).style(Style::new().fg(Color::DarkGray)),
                 hint_a,
             );
         }
@@ -2853,15 +3193,16 @@ mod tests {
             rss_mb: 320,
             idle_ms: 90_000,
             is_orphan: false,
+            is_subagent: false,
         }];
         scene.router_extra.orphans = 2;
         app.popup = Popup::FreeRam { sel: 0, targets, checked: vec![true] };
         let s = render(&mut app, &scene, &mut office, 120, 40);
         assert!(s.contains("Free RAM — kill idle agents"), "{s}");
-        assert!(s.contains("Reclaimable: ~320 MB (1 selected) · or press r to reap 2 orphans"), "{s}");
+        assert!(s.contains("Reclaimable: ~320/320 MB (1 sel) · 1 sess · 0 sub · 2 orph"), "{s}");
         assert!(s.contains("[x] agy-worker"), "{s}");
         assert!(s.contains("~320 MB"), "{s}");
-        assert!(s.contains("Space toggle · a all · r reap orphans · Enter kill · Esc cancel"), "{s}");
+        assert!(s.contains("Space toggle · a all · r reap · D clear stale · Enter kill · Esc"), "{s}");
 
         // Dispatch popup (new task & follow-up)
         app.popup = Popup::Dispatch {
@@ -2998,14 +3339,15 @@ mod tests {
             title: "council: Security Seat".into(),
             done: true,
             source: TaskSource::Wave,
+            user_toggled: false,
         });
         app.popup = Popup::Whiteboard { sel: 0, input: String::new(), adding: false };
         let s = render(&mut app, &scene, &mut office, 120, 40);
         assert!(s.contains("Whiteboard · 50% (1/2)"), "{s}");
         assert!(s.contains("[waves: on]"), "{s}");
         assert!(s.contains("[ ] [M] Ship release"), "{s}");
-        assert!(s.contains("[x] [W] council: Security Seat"), "{s}");
-        assert!(s.contains("Space toggle · a add · d del · C clear done · w waves · Esc close"), "{s}");
+        assert!(s.contains("[x] [auto] council: Security Seat"), "{s}");
+        assert!(s.contains("Space toggle · a add · e edit · d del · C clear · w waves · Esc"), "{s}");
 
         app.popup = Popup::Whiteboard { sel: 0, input: "New item".into(), adding: true };
         let s_add = render(&mut app, &scene, &mut office, 120, 40);

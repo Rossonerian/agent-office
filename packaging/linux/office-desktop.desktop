@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Agent Office
+Comment=Pixel-art desktop office for AI coding agents
+Exec=office-desktop
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=office-desktop

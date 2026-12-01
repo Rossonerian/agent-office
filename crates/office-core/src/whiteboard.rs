@@ -43,6 +43,9 @@ pub struct TaskItem {
     pub title: String,
     pub done: bool,
     pub source: TaskSource,
+    /// True when the user manually toggled this item (prevents wave sync from clobbering `done`).
+    #[serde(default)]
+    pub user_toggled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,14 +118,30 @@ impl Whiteboard {
             title: clean,
             done: false,
             source: TaskSource::Manual,
+            user_toggled: false,
         });
         true
+    }
+
+    /// Edit the title of item at `idx`. Returns `false` if out of bounds or empty after sanitization.
+    pub fn edit_title(&mut self, idx: usize, title: &str) -> bool {
+        let clean = sanitize_title(title);
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(item) = self.items.get_mut(idx) {
+            item.title = clean;
+            true
+        } else {
+            false
+        }
     }
 
     /// Toggle `done` state of item at `idx`.
     pub fn toggle(&mut self, idx: usize) -> bool {
         if let Some(item) = self.items.get_mut(idx) {
             item.done = !item.done;
+            item.user_toggled = true;
             true
         } else {
             false
@@ -156,6 +175,13 @@ impl Whiteboard {
             return false;
         }
 
+        let existing_toggles: std::collections::HashMap<&str, bool> = self
+            .items
+            .iter()
+            .filter(|i| i.source == TaskSource::Wave && i.user_toggled)
+            .map(|i| (i.id.as_str(), i.done))
+            .collect();
+
         let mut next: Vec<TaskItem> = self
             .items
             .iter()
@@ -178,11 +204,17 @@ impl Whiteboard {
                 if title.is_empty() {
                     continue;
                 }
+                let id = format!("w-{job_name}-{idx}");
+                let (done, user_toggled) = match existing_toggles.get(id.as_str()) {
+                    Some(&d) => (d, true),
+                    None => (is_done_status(&call.status), false),
+                };
                 next.push(TaskItem {
-                    id: format!("w-{job_name}-{idx}"),
+                    id,
                     title,
-                    done: is_done_status(&call.status),
+                    done,
                     source: TaskSource::Wave,
+                    user_toggled,
                 });
             }
         }
@@ -203,11 +235,17 @@ impl Whiteboard {
             if title.is_empty() {
                 continue;
             }
+            let id = format!("a-{}", aj.job);
+            let (done, user_toggled) = match existing_toggles.get(id.as_str()) {
+                Some(&d) => (d, true),
+                None => (is_done_status(&aj.status), false),
+            };
             next.push(TaskItem {
-                id: format!("a-{}", aj.job),
+                id,
                 title,
-                done: is_done_status(&aj.status),
+                done,
                 source: TaskSource::Wave,
+                user_toggled,
             });
         }
 
@@ -481,5 +519,46 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), original);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_from_scene_preserves_user_toggled_wave_items_and_edit_title_works() {
+        let mut wb = Whiteboard::default();
+        assert!(wb.add("First task"));
+        assert!(wb.edit_title(0, "  Updated\ntask  "));
+        assert_eq!(wb.items[0].title, "Updated task");
+        assert!(!wb.edit_title(0, "   \n\t  "));
+        assert!(!wb.edit_title(99, "Out of bounds"));
+
+        let mut scene = Scene::default();
+        scene.waves.insert(
+            "job1".into(),
+            WaveState {
+                job: "job1".into(),
+                plan: "plan".into(),
+                updated_ms: 100,
+                done: 0,
+                relay_inflight: 0,
+                pending: 1,
+                calls: vec![WaveCall {
+                    title: "Step 1".into(),
+                    status: "running".into(),
+                    verdict: None,
+                    relay: false,
+                }],
+            },
+        );
+        assert!(wb.sync_from_scene(&scene));
+        assert!(!wb.items[1].done);
+
+        // User manually toggles the wave item done.
+        assert!(wb.toggle(1));
+        assert!(wb.items[1].done);
+        assert!(wb.items[1].user_toggled);
+
+        // Subsequent sync_from_scene must NOT clobber the user's toggle!
+        assert!(!wb.sync_from_scene(&scene));
+        assert!(wb.items[1].done);
+        assert!(wb.items[1].user_toggled);
     }
 }

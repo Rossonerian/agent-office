@@ -1,6 +1,8 @@
 use crate::alerts::Detector;
 use crate::event::{Event, EventKind, SourceKind};
-use crate::model::{Agent, AgentId, AgentKind, AgentState, Alert, ReportKind, Scene};
+use crate::model::{
+    Agent, AgentId, AgentKind, AgentState, Alert, GuardEvent, PendingQuestion, ReportKind, Scene, MAX_GUARD_EVENTS,
+};
 use std::collections::BTreeMap;
 
 /// Walk-in animation length: Arriving -> Idle.
@@ -108,6 +110,7 @@ fn new_agent(id: &str, kind: AgentKind, parent: Option<AgentId>, at: u64) -> Age
         last_tool_ok: None,
         resume_id: None,
         pending_permission: None,
+        pending_question: None,
     }
 }
 
@@ -513,6 +516,8 @@ impl Reducer {
             | EventKind::Resources { id, .. }
             | EventKind::PermissionRequested { id, .. }
             | EventKind::PermissionResolved { id, .. }
+            | EventKind::QuestionRequested { id, .. }
+            | EventKind::QuestionResolved { id, .. }
             | EventKind::Verdict { id, .. }
             | EventKind::Failure { id, .. }
             | EventKind::Gone { id } => Some(id),
@@ -669,6 +674,7 @@ impl Reducer {
         for kid in kids {
             if let Some(a) = self.scene.agents.get_mut(&kid) {
                 a.pending_permission = None;
+                a.pending_question = None;
             }
             self.set_state(&kid, AgentState::Leaving, at);
         }
@@ -798,39 +804,54 @@ impl Reducer {
                 true
             }
             EventKind::State { id, state, activity } => {
-                let a = self.ensure(&id, at);
-                if let Some(act) = activity {
-                    a.activity = act;
+                if self.scene.agents.get(&id).is_some_and(|a| at < a.last_event_ms) {
+                    false
+                } else {
+                    let a = self.ensure(&id, at);
+                    if let Some(act) = activity {
+                        a.activity = act;
+                    }
+                    if matches!(state, AgentState::Idle | AgentState::Done | AgentState::Leaving) {
+                        a.pending_permission = None;
+                        a.pending_question = None;
+                    }
+                    self.set_state(&id, state, at);
+                    refresh_target = Some(id);
+                    true
                 }
-                if matches!(state, AgentState::Idle | AgentState::Done | AgentState::Leaving) {
-                    a.pending_permission = None;
-                }
-                self.set_state(&id, state, at);
-                refresh_target = Some(id);
-                true
             }
             EventKind::ToolStart { id, tool, summary } => {
-                let a = self.ensure(&id, at);
-                a.pending_permission = None;
-                a.tool_calls += 1;
-                a.current_tool = Some(tool.clone());
-                a.activity = if summary.is_empty() { tool.clone() } else { format!("{tool} {summary}") };
-                self.set_state(&id, state_for_tool(&tool), at);
-                refresh_target = Some(id);
-                true
+                if self.scene.agents.get(&id).is_some_and(|a| at < a.last_event_ms) {
+                    false
+                } else {
+                    let a = self.ensure(&id, at);
+                    a.pending_permission = None;
+                    a.pending_question = None;
+                    a.tool_calls += 1;
+                    a.current_tool = Some(tool.clone());
+                    a.activity = if summary.is_empty() { tool.clone() } else { format!("{tool} {summary}") };
+                    self.set_state(&id, state_for_tool(&tool), at);
+                    refresh_target = Some(id);
+                    true
+                }
             }
             EventKind::ToolEnd { id, tool, ok } => {
-                let a = self.ensure(&id, at);
-                if !ok {
-                    a.tool_failures += 1;
+                if self.scene.agents.get(&id).is_some_and(|a| at < a.last_event_ms) {
+                    false
+                } else {
+                    let a = self.ensure(&id, at);
+                    if !ok {
+                        a.tool_failures += 1;
+                    }
+                    a.current_tool = None;
+                    a.last_tool = Some(tool);
+                    a.last_tool_ok = Some(ok);
+                    a.pending_permission = None;
+                    a.pending_question = None;
+                    self.set_state(&id, AgentState::Thinking, at);
+                    refresh_target = Some(id);
+                    true
                 }
-                a.current_tool = None;
-                a.last_tool = Some(tool);
-                a.last_tool_ok = Some(ok);
-                a.pending_permission = None;
-                self.set_state(&id, AgentState::Thinking, at);
-                refresh_target = Some(id);
-                true
             }
             EventKind::Usage { id, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, cost_usd, context_pct, model } => {
                 // Usage carries running totals (not deltas).
@@ -900,9 +921,35 @@ impl Reducer {
                 }
                 _ => false,
             },
+            EventKind::QuestionRequested { id, request_id, questions } => {
+                let summary = questions
+                    .first()
+                    .map(|q| q.question.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "AskUserQuestion".into());
+                let a = self.ensure(&id, at);
+                a.pending_question = Some(PendingQuestion { request_id, questions });
+                a.activity = summary;
+                self.set_state(&id, AgentState::NeedsYou, at);
+                refresh_target = Some(id);
+                true
+            }
+            EventKind::QuestionResolved { id, request_id } => match self.scene.agents.get_mut(&id) {
+                Some(a) if a.pending_question.as_ref().is_some_and(|q| q.request_id == request_id) => {
+                    a.pending_question = None;
+                    a.last_event_ms = a.last_event_ms.max(at);
+                    if a.state == AgentState::NeedsYou {
+                        self.set_state(&id, AgentState::Thinking, at);
+                    }
+                    refresh_target = Some(id);
+                    true
+                }
+                _ => false,
+            },
             EventKind::Gone { id } => {
                 if let Some(a) = self.scene.agents.get_mut(&id) {
                     a.pending_permission = None;
+                    a.pending_question = None;
                     a.last_event_ms = a.last_event_ms.max(at);
                     self.set_state(&id, AgentState::Leaving, at);
                     self.cascade_leaving(&id, at);
@@ -924,10 +971,29 @@ impl Reducer {
                 changed
             }
             EventKind::GuardDecision { agent, tool, reason, deny } => {
-                if deny {
-                    self.guard_deny(at, agent, tool, reason);
+                self.scene.guard_events.push(GuardEvent {
+                    at_ms: at,
+                    agent: agent.clone(),
+                    tool: tool.clone(),
+                    decision: if deny { "deny".into() } else { "allow".into() },
+                    reason: reason.clone(),
+                });
+                if self.scene.guard_events.len() > MAX_GUARD_EVENTS {
+                    let excess = self.scene.guard_events.len() - MAX_GUARD_EVENTS;
+                    self.scene.guard_events.drain(..excess);
                 }
-                deny
+                if deny {
+                    self.scene.guard_denials = self.scene.guard_denials.saturating_add(1);
+                    self.guard_deny(at, agent, tool, reason);
+                } else {
+                    self.scene.guard_allows = self.scene.guard_allows.saturating_add(1);
+                }
+                true
+            }
+            EventKind::Credits(status) => {
+                let changed = self.scene.credits != status;
+                self.scene.credits = status;
+                changed
             }
             EventKind::Verdict { id, verdict } => self.set_verdict(&id, &verdict),
             EventKind::Failure { id, info } => {
@@ -998,6 +1064,11 @@ impl Reducer {
                 }
                 let changed = self.scene.auto_jobs != jobs;
                 self.scene.auto_jobs = jobs;
+                changed
+            }
+            EventKind::TeamSync(teams) => {
+                let changed = self.scene.teams != teams;
+                self.scene.teams = teams;
                 changed
             }
             EventKind::Handoff { from, to, kind, title, body, brief } => {
@@ -1142,6 +1213,15 @@ mod tests {
         assert_eq!(a.state, AgentState::Arriving);
         assert_eq!(a.started_ms, 1);
         assert_eq!(a.last_event_ms, 2);
+    }
+
+    #[test]
+    fn older_lifecycle_events_do_not_regress_agent_state() {
+        let mut r = Reducer::new();
+        r.apply(ev(10, seen("cc:a", None, None)));
+        r.apply(ev(20, EventKind::State { id: "cc:a".into(), state: AgentState::Done, activity: None }));
+        r.apply(ev(15, EventKind::ToolStart { id: "cc:a".into(), tool: "Bash".into(), summary: "old".into() }));
+        assert_eq!(r.scene().agents["cc:a"].state, AgentState::Done);
     }
 
     #[test]
@@ -1855,16 +1935,87 @@ mod tests {
         let mut r = Reducer::new();
         let d = |reason: &str, deny| EventKind::GuardDecision { agent: "agy-tester".into(), tool: "Bash".into(), reason: reason.into(), deny };
         assert!(r.apply(ev(100, d("not on allowlist", true))));
-        assert!(!r.apply(ev(101, d("ignored", false))));
+        assert!(r.apply(ev(101, d("on allowlist", false))));
         r.apply(ev(200, d("not on allowlist", true)));
         let g = &r.scene().guard;
         assert_eq!((g.deny_total, g.last_deny_ms, g.by_reason["not on allowlist"]), (2, 200, 2));
         assert_eq!(g.last_agent, "agy-tester");
+        assert_eq!(r.scene().guard_allows, 1);
+        assert_eq!(r.scene().guard_denials, 2);
+        assert_eq!(r.scene().guard_events.len(), 3);
+        assert_eq!(r.scene().guard_events[1].decision, "allow");
         for i in 0..100 {
             r.apply(ev(300 + i, d(&format!("reason {i}"), true)));
         }
         assert!(r.scene().guard.by_reason.len() <= crate::model::MAX_GUARD_REASONS);
         assert_eq!(r.scene().guard.deny_total, 102);
+        assert_eq!(r.scene().guard_denials, 102);
+        assert_eq!(r.scene().guard_allows, 1);
+        assert_eq!(r.scene().guard_events.len(), MAX_GUARD_EVENTS);
+        assert_eq!(r.scene().guard_events.last().unwrap().reason, "reason 99");
+    }
+
+    #[test]
+    fn question_flow_and_clearing() {
+        use crate::model::{QuestionOption, QuestionPrompt};
+
+        let mut r = Reducer::new();
+        r.apply(ev(0, seen("cc:a", None, None)));
+        let q = QuestionPrompt {
+            question: "Which DB?".into(),
+            header: "Database".into(),
+            options: vec![QuestionOption { label: "Postgres".into(), description: "SQL".into() }],
+            multi_select: false,
+        };
+        assert!(r.apply(ev(
+            1,
+            EventKind::QuestionRequested {
+                id: "cc:a".into(),
+                request_id: "q1".into(),
+                questions: vec![q.clone()],
+            }
+        )));
+        let a = &r.scene().agents["cc:a"];
+        assert_eq!(a.state, AgentState::NeedsYou);
+        assert_eq!(a.activity, "Which DB?");
+        assert_eq!(a.pending_question.as_ref().unwrap().request_id, "q1");
+
+        // Mismatched request_id is ignored
+        assert!(!r.apply(ev(2, EventKind::QuestionResolved { id: "cc:a".into(), request_id: "other".into() })));
+        assert!(r.scene().agents["cc:a"].pending_question.is_some());
+
+        // Matching request_id resolves and moves NeedsYou -> Thinking
+        assert!(r.apply(ev(3, EventKind::QuestionResolved { id: "cc:a".into(), request_id: "q1".into() })));
+        let a = &r.scene().agents["cc:a"];
+        assert!(a.pending_question.is_none());
+        assert_eq!(a.state, AgentState::Thinking);
+
+        // ToolStart and Gone also clear pending_question
+        r.apply(ev(4, EventKind::QuestionRequested { id: "cc:a".into(), request_id: "q2".into(), questions: vec![q.clone()] }));
+        r.apply(ev(5, EventKind::ToolStart { id: "cc:a".into(), tool: "Read".into(), summary: "f.rs".into() }));
+        assert!(r.scene().agents["cc:a"].pending_question.is_none());
+
+        r.apply(ev(6, EventKind::QuestionRequested { id: "cc:a".into(), request_id: "q3".into(), questions: vec![q] }));
+        r.apply(ev(7, EventKind::Gone { id: "cc:a".into() }));
+        assert!(r.scene().agents["cc:a"].pending_question.is_none());
+    }
+
+    #[test]
+    fn credits_status_updates_scene() {
+        use crate::model::CreditsStatus;
+
+        let mut r = Reducer::new();
+        let c = CreditsStatus {
+            today_cost_usd: 12.34,
+            daily_budget_usd: 20.0,
+            quota_exhausted: false,
+            quota_note: Some("ok".into()),
+            reset_hint: Some("resets 00:00".into()),
+            extra_label: None,
+        };
+        assert!(r.apply(ev(1, EventKind::Credits(c.clone()))));
+        assert!(!r.apply(ev(2, EventKind::Credits(c.clone()))));
+        assert_eq!(r.scene().credits, c);
     }
 
     #[test]
@@ -2111,5 +2262,44 @@ mod tests {
         for i in 4..20 {
             assert!(r.scene().auto_jobs.iter().any(|j| j.job == format!("run-{i:02}")));
         }
+    }
+
+    #[test]
+    fn team_sync_updates_scene_and_roundtrips() {
+        let mut r = Reducer::default();
+        let team = crate::model::SwarmTeam {
+            id: "team-1".into(),
+            title: "Core Swarm".into(),
+            backend: "antigravity".into(),
+            goal_title: Some("Ship 1.3.0".into()),
+            goal_line: Some("Core model + reducer".into()),
+            members: vec![crate::model::SwarmMember {
+                name: "worker-1".into(),
+                role: "worker".into(),
+                model: "gemini-4-hydrogen-low".into(),
+                state: "running".into(),
+                killed: false,
+                conversation_id: "conv-123".into(),
+                last_post: Some("Working on model.rs".into()),
+            }],
+            tasks_total: 4,
+            tasks_done: 2,
+            recent_messages: vec!["worker-1 started".into()],
+            updated_ms: 12_345,
+        };
+
+        let json = serde_json::to_string(&team).expect("serialize SwarmTeam");
+        let roundtripped: crate::model::SwarmTeam = serde_json::from_str(&json).expect("deserialize SwarmTeam");
+        assert_eq!(roundtripped, team);
+
+        assert!(r.apply(ev(1_000, EventKind::TeamSync(vec![team.clone()]))));
+        assert_eq!(r.scene().teams, vec![team.clone()]);
+
+        // Duplicate snapshot is a no-op
+        assert!(!r.apply(ev(1_001, EventKind::TeamSync(vec![team]))));
+
+        // Clearing teams updates scene
+        assert!(r.apply(ev(1_002, EventKind::TeamSync(Vec::new()))));
+        assert!(r.scene().teams.is_empty());
     }
 }

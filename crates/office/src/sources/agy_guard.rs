@@ -58,24 +58,32 @@ impl LineTail {
     }
 }
 
-/// One guard log line -> events (empty for allow decisions and junk).
+/// One guard log line -> events (deny emits Alert + GuardDecision; allow emits GuardDecision only).
 pub fn parse_line(line: &str, now: u64) -> Vec<EventKind> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return Vec::new() };
-    if v.get("decision").and_then(Value::as_str) != Some("deny") {
-        return Vec::new();
-    }
+    let decision = v.get("decision").and_then(Value::as_str);
+    let deny = match decision {
+        Some("deny") => true,
+        Some("allow") => false,
+        _ => return Vec::new(),
+    };
     let g = |k: &str, d: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(d).to_string();
-    let (agent, tool, reason) = (g("agent", "agent"), g("tool", "tool"), short(&g("reason", "denied"), 120));
-    vec![
-        EventKind::Alert(Alert {
-            at_ms: now,
-            level: AlertLevel::Warn,
-            agent: None,
-            code: "guard_deny".into(),
-            message: format!("Security Desk blocked {agent} {tool}: {reason}"),
-        }),
-        EventKind::GuardDecision { agent, tool, reason, deny: true },
-    ]
+    let default_reason = if deny { "denied" } else { "allowed" };
+    let (agent, tool, reason) = (g("agent", "agent"), g("tool", "tool"), short(&g("reason", default_reason), 120));
+    if deny {
+        vec![
+            EventKind::Alert(Alert {
+                at_ms: now,
+                level: AlertLevel::Warn,
+                agent: None,
+                code: "guard_deny".into(),
+                message: format!("Security Desk blocked {agent} {tool}: {reason}"),
+            }),
+            EventKind::GuardDecision { agent, tool, reason, deny: true },
+        ]
+    } else {
+        vec![EventKind::GuardDecision { agent, tool, reason, deny: false }]
+    }
 }
 
 pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
@@ -116,8 +124,20 @@ mod tests {
             k => panic!("{k:?}"),
         }
         assert!(matches!(&ks[1], EventKind::GuardDecision { agent, deny: true, .. } if agent == "agy-tester"));
-        assert!(parse_line(r#"{"decision":"allow","agent":"a","tool":"Bash"}"#, 1).is_empty());
         assert!(parse_line("not json", 1).is_empty());
+        assert!(parse_line(r#"{"decision":"other"}"#, 1).is_empty());
+    }
+
+    #[test]
+    fn allow_emits_guard_decision_without_alert() {
+        let allow = r#"{"ts":"2026-11-25T14:12:51.463Z","decision":"allow","reason":"read-only allowlist","agent":"agy-worker","tool":"Bash"}"#;
+        let ks = parse_line(allow, 5);
+        assert_eq!(ks.len(), 1);
+        assert!(matches!(
+            &ks[0],
+            EventKind::GuardDecision { agent, tool, reason, deny: false }
+            if agent == "agy-worker" && tool == "Bash" && reason == "read-only allowlist"
+        ));
     }
 
     #[test]

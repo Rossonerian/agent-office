@@ -125,6 +125,29 @@ pub struct JobRow {
     pub last_report: u64,
     pub wave: Option<office_core::WaveState>,
     pub auto: Option<AutoJob>,
+    pub stage_desc: Option<&'static str>,
+}
+
+/// Plain-English explanation of what a `rosso-auto` stage is doing.
+pub fn auto_stage_description(phase: &str) -> &'static str {
+    let p = phase.trim().to_ascii_lowercase();
+    if p.contains("propos") || p.contains("design") || p.contains("plan") {
+        "Proposal: Chief Architect designing"
+    } else if p.contains("critiq") || p.contains("review") || p.contains("council") {
+        "Critique: 4 seats reviewing"
+    } else if p.contains("decis") || p.contains("rul") || p.contains("arbit") {
+        "Decision: Chief Architect ruling"
+    } else if p.contains("exec") || p.contains("work") || p.contains("cod") || p.contains("impl") {
+        "Execute: workers coding"
+    } else if p.contains("inspect") || p.contains("test") || p.contains("verif") {
+        "Inspect: verifying & testing"
+    } else if p.contains("sign") || p.contains("done") || p.contains("approv") {
+        "Sign-off: final approval"
+    } else if p.contains("wait") || p.contains("input") || p.contains("block") {
+        "Waiting: needs user input"
+    } else {
+        "Running: automated pipeline"
+    }
 }
 
 fn auto_status(aj: &AutoJob) -> JobStatus {
@@ -211,6 +234,7 @@ pub fn jobs(scene: &Scene) -> Vec<JobRow> {
             last_report: last.id,
             wave: scene.waves.get(*name).cloned(),
             auto: None,
+            stage_desc: None,
         });
     }
     for (name, w) in &scene.waves {
@@ -233,6 +257,7 @@ pub fn jobs(scene: &Scene) -> Vec<JobRow> {
             last_report: 0,
             wave: Some(w.clone()),
             auto: None,
+            stage_desc: None,
         });
     }
     for row in &mut rows {
@@ -249,6 +274,7 @@ pub fn jobs(scene: &Scene) -> Vec<JobRow> {
                     .and_then(|s| Verdict::from_word(&s.trim().to_ascii_uppercase(), false));
             }
             row.last_ms = row.last_ms.max(aj.started_at);
+            row.stage_desc = Some(auto_stage_description(&aj.phase));
             row.auto = Some(aj.clone());
         }
     }
@@ -286,6 +312,7 @@ pub fn jobs(scene: &Scene) -> Vec<JobRow> {
             last_report: 0,
             wave: None,
             auto: Some(aj.clone()),
+            stage_desc: Some(auto_stage_description(&aj.phase)),
         });
     }
     rows.sort_by(|a, b| b.last_ms.cmp(&a.last_ms).then_with(|| a.name.cmp(&b.name)));

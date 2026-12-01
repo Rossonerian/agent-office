@@ -36,6 +36,8 @@ const PAPER: Col = rgb(0xfbfaf5);
 pub const CAT_ID: &str = "office:cat";
 pub const CEO_ID: &str = "office:ceo";
 pub const WHITEBOARD_ID: &str = "office:whiteboard";
+pub const CREDITS_ID: &str = "office:credits";
+pub const SECURITY_ID: &str = "office:security";
 
 pub fn kind_color(k: AgentKind) -> Col {
     match k {
@@ -100,6 +102,7 @@ pub struct Renderer {
     ceo_outfit: Option<ceo::CeoOutfit>,
     whiteboard: office_core::whiteboard::Whiteboard,
     hover: Option<AgentId>,
+    hidden_agents: std::collections::HashSet<String>,
     /// Interior mutability: the cat continues its walk across frames while themes are borrowed.
     cat_mem: std::cell::RefCell<cat::Memory>,
     /// Sessions visiting the boss for a plan approval: id -> (walk start, approval end).
@@ -175,11 +178,21 @@ impl Renderer {
             ceo_outfit,
             whiteboard: office_core::whiteboard::Whiteboard::default(),
             hover: None,
+            hidden_agents: cfg.hidden_agents.iter().cloned().collect(),
             cat_mem: Default::default(),
             visit_mem: Default::default(),
         };
         r.ensure_mix();
         r
+    }
+
+    /// Update the set of hidden agent IDs (hides their desks and any interns under them).
+    pub fn set_hidden_agents(&mut self, hidden: &[String]) {
+        let next: std::collections::HashSet<String> = hidden.iter().cloned().collect();
+        if self.hidden_agents != next {
+            self.hidden_agents = next;
+            self.cached_layout = None;
+        }
     }
 
     /// All available theme names (always includes "procedural").
@@ -328,6 +341,9 @@ impl Renderer {
         };
         feed_bytes(&[self.ceo_on() as u8, self.show.council_cabin as u8, self.show.fill_viewport as u8]);
         for a in scene.agents.values() {
+            if layout::is_hidden(scene, a, &self.hidden_agents) {
+                continue;
+            }
             feed_bytes(a.id.as_bytes());
             feed_bytes(&[a.kind as u8]);
             feed_bytes(a.parent.as_deref().unwrap_or("").as_bytes());
@@ -345,7 +361,7 @@ impl Renderer {
         let lay = match &self.cached_layout {
             Some((k, w, h, cached)) if *k == topo && *w == px_w && *h == px_h => cached.clone(),
             _ => {
-                let built = layout::build_with(
+                let built = layout::build_filtered(
                     scene,
                     px_w,
                     px_h,
@@ -354,6 +370,7 @@ impl Renderer {
                         council: self.show.council_cabin,
                         fill_viewport: self.show.fill_viewport,
                     },
+                    &self.hidden_agents,
                 );
                 self.cached_layout = Some((topo, px_w, px_h, built.clone()));
                 built
@@ -828,14 +845,13 @@ impl Renderer {
         let night = self.is_night(t);
         let mut hits: Vec<([i32; 4], AgentId)> = Vec::new();
 
-        // Back-wall whiteboard: always clickable; renders live task progress when items exist,
-        // otherwise falls back to ambient Kanban sticky-note dots.
+        // Back-wall whiteboard: always clickable; renders live task progress or a clean 0% / NO TASKS surface.
         let wb = decor_t.sprite("whiteboard");
         let wb_x = lay.w / 2 - wb.w() / 2;
         let wb_y = (WALL_H - wb.h()).max(2) / 2 + 2;
         let (wb_w, wb_h) = (wb.w(), wb.h());
         hits.push(([wb_x, wb_y, wb_w, wb_h], WHITEBOARD_ID.to_string()));
-        if !self.whiteboard.items.is_empty() && wb_w >= 20 && wb_h >= 16 {
+        if wb_w >= 20 && wb_h >= 16 {
             let fx = |c: Col| decor_t.fx.apply(c);
             let board_bg = fx(rgb(0xf7f8fa));
             let board_ink = fx(INK);
@@ -845,7 +861,7 @@ impl Renderer {
             // Clear the inner whiteboard writing surface so live progress/tasks read crisply.
             fill(img, wb_x + 1, wb_y + 1, wb_w - 2, (wb_h - 4).max(1), board_bg);
 
-            let pct = self.whiteboard.completion_pct();
+            let pct = if self.whiteboard.items.is_empty() { 0 } else { self.whiteboard.completion_pct() };
             let pct_label = format!("{pct}%");
             let lw = font::text_width(&pct_label);
             let label_x = wb_x + wb_w - 2 - lw;
@@ -864,45 +880,41 @@ impl Renderer {
                 fill(img, bar_x, bar_y, green_w, 3, fill_col);
             }
 
-            // Mini checkbox rows (✓ / □) below the progress bar.
-            let max_rows = ((wb_h - 11).max(0) / 3).min(3) as usize;
-            let max_line_w = (wb_w - 11).max(2);
-            for (i, item) in self.whiteboard.items.iter().take(max_rows).enumerate() {
-                let ry = wb_y + 8 + (i as i32) * 3;
-                let bx = wb_x + 3;
-                if item.done {
-                    // Crisp 3×3 green check mark
-                    put(img, bx, ry + 1, fill_col);
-                    put(img, bx + 1, ry + 2, fill_col);
-                    put(img, bx + 2, ry, fill_col);
-                    let line_w = ((item.title.chars().count() as i32).max(4)).min(max_line_w);
-                    fill(img, bx + 5, ry + 1, line_w, 1, muted_col);
-                } else {
-                    // Crisp 3×3 hollow checkbox □
-                    outline(img, bx, ry, 3, 3, board_ink);
-                    let line_w = ((item.title.chars().count() as i32).max(4)).min(max_line_w);
-                    fill(img, bx + 5, ry + 1, line_w, 1, board_ink);
+            if self.whiteboard.items.is_empty() {
+                let empty_lbl = if wb_w - 4 >= font::text_width("NO TASKS") { "NO TASKS" } else { "EMPTY" };
+                let ew = font::text_width(empty_lbl);
+                if wb_w - 4 >= ew {
+                    let ex = wb_x + (wb_w - ew) / 2;
+                    let ey = wb_y + 10.min(wb_h - 8);
+                    font::draw_text(img, ex, ey, empty_lbl, muted_col);
+                }
+            } else {
+                // Mini checkbox rows (✓ / □) below the progress bar.
+                let max_rows = ((wb_h - 11).max(0) / 3).min(3) as usize;
+                let max_line_w = (wb_w - 11).max(2);
+                for (i, item) in self.whiteboard.items.iter().take(max_rows).enumerate() {
+                    let ry = wb_y + 8 + (i as i32) * 3;
+                    let bx = wb_x + 3;
+                    if item.done {
+                        // Crisp 3×3 green check mark
+                        put(img, bx, ry + 1, fill_col);
+                        put(img, bx + 1, ry + 2, fill_col);
+                        put(img, bx + 2, ry, fill_col);
+                        let line_w = ((item.title.chars().count() as i32).max(4)).min(max_line_w);
+                        fill(img, bx + 5, ry + 1, line_w, 1, muted_col);
+                    } else {
+                        // Crisp 3×3 hollow checkbox □
+                        outline(img, bx, ry, 3, 3, board_ink);
+                        let line_w = ((item.title.chars().count() as i32).max(4)).min(max_line_w);
+                        fill(img, bx + 5, ry + 1, line_w, 1, board_ink);
+                    }
                 }
             }
-        } else if self.show.ambient && decor_t.fx.palette.is_empty() && wb_w >= 28 && !scene.agents.is_empty() {
-            let active_n = scene
-                .agents
-                .values()
-                .filter(|a| matches!(a.state, AgentState::Typing | AgentState::Reading | AgentState::Running | AgentState::Thinking | AgentState::Delegating))
-                .count()
-                .min(4);
-            let alert_n = scene.agents.values().filter(|a| matches!(a.state, AgentState::NeedsYou | AgentState::Error)).count().min(3);
-            let done_n = scene.agents.values().filter(|a| a.state == AgentState::Done).count().min(3);
-            for i in 0..active_n as i32 {
-                fill(img, wb_x + 4 + i * 3, wb_y + 16, 2, 2, rgb(0x5ea8ff));
-            }
-            for i in 0..alert_n as i32 {
-                fill(img, wb_x + 17 + i * 3, wb_y + 16, 2, 2, rgb(0xff5050));
-            }
-            for i in 0..done_n as i32 {
-                fill(img, wb_x + 27 + i * 2, wb_y + 16, 2, 2, rgb(0x4cc46a));
-            }
         }
+
+        // Back-wall Pixel Credit / Vault Meter (top-right, next to the CEO corner)
+        let cr_rect = draw_credits_meter(img, decor_t, scene, lay, selected, self.hover.as_deref(), t);
+        hits.push((cr_rect, CREDITS_ID.to_string()));
 
         // council round on the meeting-room wall screen
         if let Some(round) = office_core::rosso::council_round(scene) {
@@ -962,12 +974,19 @@ impl Renderer {
             )
         });
         let queue_pos: HashMap<&AgentId, usize> = queued.into_iter().enumerate().map(|(i, a)| (&a.id, i)).collect();
-        let trips: HashMap<&AgentId, BossTrip> =
-            scene.agents.values().filter_map(|a| self.boss_trip(a, scene, lay, t).map(|tr| (&a.id, tr))).collect();
+        let trips: HashMap<&AgentId, BossTrip> = scene
+            .agents
+            .values()
+            .filter(|a| !layout::is_hidden(scene, a, &self.hidden_agents))
+            .filter_map(|a| self.boss_trip(a, scene, lay, t).map(|tr| (&a.id, tr)))
+            .collect();
         let places: HashMap<&AgentId, Place> = scene
             .agents
             .values()
             .map(|a| {
+                if layout::is_hidden(scene, a, &self.hidden_agents) {
+                    return (&a.id, Place::Hidden);
+                }
                 let qi = queue_pos.get(&a.id).copied().unwrap_or(0);
                 let base = place_with(a, lay, t, qi, self.show.ambient);
                 let p = match trips.get(&a.id) {
@@ -1181,8 +1200,10 @@ impl Renderer {
         if self.show.ambient {
             let g = &scene.guard;
             let alert = g.last_deny_ms > 0 && t >= g.last_deny_ms && t - g.last_deny_ms < extras::GUARD_ALERT_MS;
-            extras::draw_guard(img, char_t, lay.door.0 + 24, lay.door.1, alert, t);
-            guard = Some((lay.door.0 + 24, lay.door.1, alert));
+            let (gx, gy) = (lay.door.0 + 24, lay.door.1);
+            extras::draw_guard(img, char_t, gx, gy, alert, t);
+            hits.push((extras::guard_hit_rect(gx, gy), SECURITY_ID.to_string()));
+            guard = Some((gx, gy, alert));
         }
 
         // the office cat: above the floor and furniture, below the labels
@@ -1200,13 +1221,14 @@ impl Renderer {
         }
 
         if self.show.ambient {
+            let strip_y = (WALL_H + 2).max(wb_y + wb_h + 2);
             let wave = office_core::rosso::latest_wave(scene);
             if let Some(aj) = office_core::rosso::latest_auto_job(scene).filter(|aj| aj.status == "running" || wave.is_none()) {
                 let t_sec = ((t % 1_000_000) as f32) / 1000.0;
-                let ar = extras::draw_auto_strip(img, furn_t, lay.w / 2, WALL_H + 2, aj, t_sec);
+                let ar = extras::draw_auto_strip(img, furn_t, lay.w / 2, strip_y, aj, t_sec);
                 reserved.push(ar);
             } else if let Some(w) = wave {
-                let wr = extras::draw_wave_strip(img, furn_t, lay.w / 2, WALL_H + 2, w, t);
+                let wr = extras::draw_wave_strip(img, furn_t, lay.w / 2, strip_y, w, t);
                 reserved.push(wr);
             }
         }
@@ -1835,6 +1857,87 @@ fn draw_courier(img: &mut RgbaImage, th: &Theme, seed: u64, fx: i32, fy: i32, ph
 /// Outdoor scene behind a back-wall window: sky (dusk-blue with stars at night), an optional
 /// `window_ground` strip, an optional far `window_view_far` (roofs) and the `window_view` sprite,
 /// all clipped to the glass rect, then a mullion. Night multiplies everything dark blue.
+/// Top-right back-wall Pixel Credit / Vault Meter (`CREDITS_ID` hit rect).
+/// Gold coin + remaining/spend bar (green <75%, amber 75-95%, pulsing red >=95% or quota_exhausted).
+fn draw_credits_meter(
+    img: &mut RgbaImage,
+    th: &Theme,
+    scene: &Scene,
+    lay: &Layout,
+    selected: Option<&AgentId>,
+    hover: Option<&str>,
+    t: u64,
+) -> [i32; 4] {
+    let fx = |c: Col| th.fx.apply(c);
+    let mw = 48;
+    let mh = 14;
+    let mx = (lay.w - mw - 6).max(4);
+    let my = 6;
+
+    let hl = selected == Some(&CREDITS_ID.to_string()) || hover == Some(CREDITS_ID);
+    let bg = fx(rgb(0x161922));
+    let border = if hl { fx(SELECT) } else { fx(rgb(0x3a4254)) };
+    let track = fx(rgb(0x282e3d));
+    fill(img, mx, my, mw, mh, bg);
+    outline(img, mx, my, mw, mh, border);
+
+    // 6x6 pixel gold coin on the left
+    let cx = mx + 2;
+    let cy = my + 4;
+    let gold = fx(rgb(0xf5c542));
+    let rim = fx(rgb(0xc88a1e));
+    let glint = fx(rgb(0xfff3b0));
+    fill(img, cx + 1, cy, 4, 6, rim);
+    fill(img, cx, cy + 1, 6, 4, rim);
+    fill(img, cx + 1, cy + 1, 4, 4, gold);
+    put(img, cx + 2, cy + 2, glint);
+    put(img, cx + 3, cy + 2, glint);
+
+    let c = &scene.credits;
+    let budget = c.daily_budget_usd.max(0.01);
+    let ratio = (c.today_cost_usd / budget).clamp(0.0, 1.0);
+    let pct = (ratio * 100.0).round() as u32;
+    let bar_col = if c.quota_exhausted || ratio >= 0.95 {
+        if (t / 400).is_multiple_of(2) {
+            fx(rgb(0xff4d4d))
+        } else {
+            fx(rgb(0x9e1b1b))
+        }
+    } else if ratio >= 0.75 {
+        fx(rgb(0xe5a93c))
+    } else {
+        fx(rgb(0x2fa05a))
+    };
+
+    let label = if c.quota_exhausted {
+        "QUOTA".to_string()
+    } else if c.today_cost_usd < 100.0 {
+        format!("${:.2}", c.today_cost_usd)
+    } else {
+        format!("{pct}%")
+    };
+    let text_col = if c.quota_exhausted || ratio >= 0.95 {
+        bar_col
+    } else {
+        fx(rgb(0xf4f1e8))
+    };
+    font::draw_text(img, mx + 10, my + 2, &label, text_col);
+
+    let bx = mx + 10;
+    let by = my + 9;
+    let bw = (mw - 13).max(4);
+    fill(img, bx, by, bw, 3, track);
+    let mut fill_w = ((bw as f64 * ratio).round() as i32).clamp(0, bw);
+    if ratio > 0.0 && fill_w == 0 {
+        fill_w = 1;
+    }
+    if fill_w > 0 {
+        fill(img, bx, by, fill_w, 3, bar_col);
+    }
+
+    [mx, my, mw, mh]
+}
+
 fn draw_window_view(img: &mut RgbaImage, th: &Theme, view: &theme::Sprite, glass: [i32; 4], night: bool, seed: i32) {
     let [gx, gy, gw, gh] = glass;
     if gw < 6 || gh < 6 {
@@ -3138,5 +3241,45 @@ mod tests {
         assert!(r.theme_errors().is_empty(), "reload_themes clears stale errors and reloads");
         let reloaded = r.compose(&s, None, 640, 360, now);
         assert_eq!(reloaded.dimensions(), (640, 360));
+    }
+
+    #[test]
+    fn hidden_agents_credits_security_and_empty_whiteboard_render() {
+        let now = 5_000_000;
+        let mut s = demo::demo_scene(now);
+        s.credits = office_core::model::CreditsStatus {
+            today_cost_usd: 10.0,
+            daily_budget_usd: 20.0,
+            quota_exhausted: false,
+            quota_note: None,
+            reset_hint: None,
+            extra_label: None,
+        };
+        let mut r = renderer("procedural");
+        let _img = r.compose(&s, None, 640, 360, now);
+
+        // Empty whiteboard renders 0% / NO TASKS surface (and is clickable)
+        let (wx, wy, ww, wh) = r.agent_rect(&WHITEBOARD_ID.to_string()).expect("whiteboard hit rect");
+        assert!(ww > 0 && wh > 0);
+        assert_eq!(r.hit_test(wx + ww / 2, wy + wh / 2).as_deref(), Some(WHITEBOARD_ID));
+
+        // CREDITS_ID hit rect on back wall
+        let (cx, cy, cw, ch) = r.agent_rect(&CREDITS_ID.to_string()).expect("credits hit rect");
+        assert!(cw > 0 && ch > 0);
+        assert_eq!(r.hit_test(cx + cw / 2, cy + ch / 2).as_deref(), Some(CREDITS_ID));
+
+        // SECURITY_ID hit rect on Security Desk guard
+        let (sx, sy, sw, sh) = r.agent_rect(&SECURITY_ID.to_string()).expect("security hit rect");
+        assert!(sw > 0 && sh > 0);
+        assert_eq!(r.hit_test(sx + sw / 2, sy + sh / 2).as_deref(), Some(SECURITY_ID));
+
+        // Hidden agents + their interns disappear from hit rects
+        assert!(r.agent_rect(&"cc:alpha".to_string()).is_some());
+        assert!(r.agent_rect(&"cc-sub:alpha/1".to_string()).is_some());
+        r.set_hidden_agents(&["cc:alpha".to_string()]);
+        let _img2 = r.compose(&s, None, 640, 360, now);
+        assert!(r.agent_rect(&"cc:alpha".to_string()).is_none());
+        assert!(r.agent_rect(&"cc-sub:alpha/1".to_string()).is_none());
+        assert!(r.agent_rect(&"cc:beta".to_string()).is_some());
     }
 }

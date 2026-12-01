@@ -1,0 +1,1175 @@
+//! Right-docked inspector panels built with `crate::components` and `crate::theme`.
+
+use crate::components::{
+    action_button, badge, card_frame, card_frame_styled, empty_state, metric_tile, search_bar,
+    section_header, status_pill, tab_strip,
+};
+use crate::theme;
+use crate::ui::{
+    parse_hex_color32, render_markdown_preview, AgentStatusFilter, DesktopState, DockTab,
+    ReportSourceFilter, ReportViewMode, UiAction,
+};
+use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
+use office::app::fmt;
+use office::app::panels as app_panels;
+use office::app::reader;
+use office::app::state::{idle_kill_candidates, report_list_for};
+use office_core::model::{Agent, AgentId, AgentState, AlertLevel, Report, ReportKind, Scene, SwarmTeam};
+use office_core::whiteboard::TaskSource;
+
+/// Returns the team title if `agent_id` matches a member of any active `SwarmTeam`.
+pub fn team_for_agent<'a>(scene: &'a Scene, agent_id: &str) -> Option<&'a str> {
+    for team in &scene.teams {
+        if team.members.iter().any(|m| {
+            (!m.conversation_id.is_empty() && agent_id.contains(&m.conversation_id))
+                || (!m.name.is_empty() && agent_id.ends_with(&m.name))
+        }) {
+            return Some(team.title.as_str());
+        }
+    }
+    None
+}
+
+/// Classify a report's origin for filtering (`Claude`, `Agy`, `Rosso`, `Teams`).
+pub fn report_source(scene: &Scene, r: &Report) -> ReportSourceFilter {
+    if scene.report_jobs.contains_key(&r.id) || r.from.starts_with("rosso:") {
+        return ReportSourceFilter::Rosso;
+    }
+    if r.from.starts_with("team:") || r.from_label.to_ascii_lowercase().contains("team") {
+        return ReportSourceFilter::Teams;
+    }
+    if r.from.starts_with("agy:") || r.from_label.to_ascii_lowercase().contains("agy") {
+        return ReportSourceFilter::Agy;
+    }
+    ReportSourceFilter::Claude
+}
+
+/// Filter reports by `inbox_only_boss`, `source_filter`, and case-insensitive search `query`.
+pub fn filter_reports<'a>(
+    scene: &'a Scene,
+    only_boss: bool,
+    source_filter: ReportSourceFilter,
+    query: &str,
+) -> Vec<&'a Report> {
+    let q = query.trim().to_ascii_lowercase();
+    report_list_for(scene, None, only_boss)
+        .into_iter()
+        .filter(|r| {
+            if source_filter != ReportSourceFilter::All && report_source(scene, r) != source_filter {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            r.title.to_ascii_lowercase().contains(&q)
+                || r.from_label.to_ascii_lowercase().contains(&q)
+                || r.body.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// A parsed markdown section for structured report rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportSection {
+    pub heading: String,
+    pub body: String,
+}
+
+/// Split markdown report content into structured sections (Summary, Changes, Checks, Risks, Next Steps, etc.).
+pub fn parse_structured_sections(content: &str) -> Vec<ReportSection> {
+    let mut sections: Vec<ReportSection> = Vec::new();
+    let mut current_heading = "Summary".to_string();
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            current_lines.push(line);
+            continue;
+        }
+        if !in_fence {
+            if let Some(h) = trimmed
+                .strip_prefix("### ")
+                .or_else(|| trimmed.strip_prefix("## "))
+                .or_else(|| trimmed.strip_prefix("# "))
+            {
+                let body = current_lines.join("\n").trim().to_string();
+                if !body.is_empty() {
+                    sections.push(ReportSection {
+                        heading: current_heading,
+                        body,
+                    });
+                }
+                current_heading = normalize_section_heading(h.trim());
+                current_lines.clear();
+                continue;
+            }
+        }
+        current_lines.push(line);
+    }
+
+    let tail = current_lines.join("\n").trim().to_string();
+    if !tail.is_empty() {
+        sections.push(ReportSection {
+            heading: current_heading,
+            body: tail,
+        });
+    }
+    sections
+}
+
+fn normalize_section_heading(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if low.contains("summary") || low.contains("overview") || low.contains("tl;dr") {
+        "Summary".into()
+    } else if low.contains("change") || low.contains("files") || low.contains("diff") {
+        "Changes".into()
+    } else if low.contains("check") || low.contains("test") || low.contains("verif") {
+        "Checks".into()
+    } else if low.contains("risk") || low.contains("warn") || low.contains("caveat") {
+        "Risks".into()
+    } else if low.contains("next") || low.contains("todo") || low.contains("follow") {
+        "Next Steps".into()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Right-docked Agents inspector panel.
+pub struct AgentsPanel;
+
+impl AgentsPanel {
+    pub fn draw(
+        ui: &mut egui::Ui,
+        state: &mut DesktopState,
+        scene: &Scene,
+        now_ms: u64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        // Router capacity & RAM bar.
+        let r = &scene.router;
+        card_frame(ui, None, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Router").strong().size(12.0).color(theme::TEXT_PRIMARY));
+                if let Some(free) = r.free_mb {
+                    ui.label(RichText::new(format!("{free} MB free")).monospace().size(11.0).color(theme::TEXT_SECONDARY));
+                }
+                if let Some(p) = r.pressure {
+                    let (plbl, pcol) = match p {
+                        v if v >= 4 => ("RAM CRIT", theme::STATUS_ERROR),
+                        v if v >= 2 => ("RAM WARN", theme::STATUS_WAITING),
+                        _ => ("RAM OK", theme::STATUS_WORKING),
+                    };
+                    status_pill(ui, plbl, pcol);
+                }
+                if r.queued > 0 {
+                    badge(ui, &format!("Q:{}", r.queued), theme::BG_ELEVATED, theme::STATUS_WAITING);
+                }
+            });
+
+            let max_slots = r.max_concurrent.or(r.capacity).unwrap_or(0);
+            if max_slots > 0 {
+                let frac = (r.busy_slots as f32 / max_slots as f32).clamp(0.0, 1.0);
+                let cap_note = r.capacity.map(|c| format!(" (cap {c})")).unwrap_or_default();
+                ui.add_space(theme::SPACE_XS);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("Slots {}/{max_slots}{cap_note}", r.busy_slots))
+                        .desired_height(15.0),
+                );
+            }
+
+            ui.add_space(theme::SPACE_XS);
+            ui.horizontal_wrapped(|ui| {
+                let cands = idle_kill_candidates(scene, now_ms);
+                let idle_count = cands.len();
+                let idle_mb: u32 = cands.iter().map(|c| c.rss_mb).sum();
+                let kill_lbl = if idle_mb > 0 {
+                    format!("Kill Idle ({idle_count} · ~{idle_mb} MB)")
+                } else {
+                    format!("Kill Idle ({idle_count})")
+                };
+                if ui.add_enabled(idle_count > 0, egui::Button::new(kill_lbl)).clicked() {
+                    actions.push(UiAction::KillIdleAgents);
+                }
+                let stale_ids: Vec<String> = scene
+                    .agents
+                    .values()
+                    .filter(|a| {
+                        a.pid.is_none_or(|p| p <= 1)
+                            && matches!(a.state, AgentState::Idle | AgentState::Done | AgentState::Error)
+                            && !state.hidden_agents.contains(&a.id)
+                    })
+                    .map(|a| a.id.clone())
+                    .collect();
+                if !stale_ids.is_empty() && ui.button(format!("Clear Stale ({})", stale_ids.len())).clicked() {
+                    let n = stale_ids.len();
+                    for id in stale_ids {
+                        if !state.hidden_agents.contains(&id) {
+                            state.hidden_agents.push(id);
+                        }
+                    }
+                    state.persist_now(now_ms);
+                    actions.push(UiAction::ApplyHiddenAgents);
+                    state.push_toast(AlertLevel::Info, format!("Cleared {n} stale desk(s)"), now_ms);
+                }
+                if scene.router_extra.orphans > 0
+                    && ui.button(format!("Reap Orphans ({})", scene.router_extra.orphans)).clicked()
+                {
+                    actions.push(UiAction::ReapOrphans);
+                }
+                if action_button(ui, "Dispatch…", theme::ACCENT_PRIMARY).clicked() {
+                    state.show_dispatch_modal = true;
+                }
+                if action_button(ui, "Free RAM…", theme::STATUS_WAITING).clicked() {
+                    state.show_free_ram_modal = true;
+                }
+            });
+        });
+
+        ui.add_space(theme::SPACE_SM);
+
+        // Search & status filter strip.
+        search_bar(ui, &mut state.agent_search, "Filter agents by name, role, activity…");
+        ui.add_space(theme::SPACE_XS);
+        let filter_items = [
+            (AgentStatusFilter::All, "All".to_string()),
+            (AgentStatusFilter::Working, "Working".to_string()),
+            (AgentStatusFilter::NeedsYou, "Needs You".to_string()),
+            (AgentStatusFilter::Done, "Done".to_string()),
+        ];
+        tab_strip(ui, &mut state.agent_status_filter, &filter_items);
+
+        ui.add_space(theme::SPACE_SM);
+
+        // Selected agent quick action strip.
+        if let Some(sel_id) = state.selected_agent.clone() {
+            if let Some(agent) = scene.agents.get(&sel_id) {
+                card_frame_styled(
+                    ui,
+                    None,
+                    theme::BG_SELECTED,
+                    Stroke::new(1.0_f32, theme::BORDER_SELECTED),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&agent.label)
+                                    .strong()
+                                    .color(theme::kind_badge_color(agent.kind)),
+                            );
+                            status_pill(ui, fmt::state_name(agent.state), theme::state_badge_color(agent.state));
+                        });
+                        if !agent.activity.is_empty() {
+                            ui.label(
+                                RichText::new(&agent.activity)
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        ui.add_space(theme::SPACE_XS);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(ref req_id) = agent.pending_permission {
+                                if action_button(ui, "Approve", theme::STATUS_WORKING).clicked() {
+                                    actions.push(UiAction::ApprovePermission {
+                                        id: agent.id.clone(),
+                                        request_id: req_id.clone(),
+                                    });
+                                }
+                                if action_button(ui, "Deny", theme::STATUS_ERROR).clicked() {
+                                    actions.push(UiAction::DenyPermission {
+                                        id: agent.id.clone(),
+                                        request_id: req_id.clone(),
+                                    });
+                                }
+                            }
+                            if agent.state == AgentState::NeedsYou
+                                && agent.pending_question.is_some()
+                                && action_button(ui, "Answer Modal…", theme::STATUS_WAITING).clicked()
+                            {
+                                state.question_modal_open = true;
+                            }
+                            if agent.resume_id.is_some() && ui.button("Resume").clicked() {
+                                actions.push(UiAction::ResumeAgent { id: agent.id.clone() });
+                            }
+                            if let Some(pid) = agent.pid.filter(|&p| p > 1) {
+                                if ui.button("Cancel").clicked() {
+                                    actions.push(UiAction::CancelAgent { id: agent.id.clone(), pid });
+                                }
+                            }
+                            if ui.button("Hide").clicked() {
+                                if !state.hidden_agents.contains(&agent.id) {
+                                    state.hidden_agents.push(agent.id.clone());
+                                    state.persist_now(now_ms);
+                                    actions.push(UiAction::ApplyHiddenAgents);
+                                }
+                                state.selected_agent = None;
+                            }
+                        });
+                    },
+                );
+                ui.add_space(theme::SPACE_SM);
+            }
+        }
+
+        // Live agent list (filtering out hidden desks + search/status filters).
+        let q = state.agent_search.trim().to_ascii_lowercase();
+        let rows: Vec<(AgentId, usize)> = fmt::agent_rows(scene)
+            .into_iter()
+            .filter(|(id, _)| !state.hidden_agents.contains(id))
+            .filter(|(id, _)| {
+                let Some(a) = scene.agents.get(id) else {
+                    return false;
+                };
+                let status_ok = match state.agent_status_filter {
+                    AgentStatusFilter::All => true,
+                    AgentStatusFilter::Working => app_panels::is_active(a.state),
+                    AgentStatusFilter::NeedsYou => a.state == AgentState::NeedsYou,
+                    AgentStatusFilter::Done => matches!(a.state, AgentState::Done | AgentState::Idle),
+                };
+                if !status_ok {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                a.label.to_ascii_lowercase().contains(&q)
+                    || a.activity.to_ascii_lowercase().contains(&q)
+                    || fmt::role_or_model(a).to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        if rows.is_empty() && state.hidden_agents.is_empty() {
+            let hint = if scene.agents.is_empty() {
+                "Run Claude Code / Antigravity or start with --demo."
+            } else {
+                "Try clearing the search or status filter."
+            };
+            empty_state(ui, "No matching agents", hint);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("agents_scroll")
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for (id, depth) in rows {
+                        let Some(agent) = scene.agents.get(&id) else {
+                            continue;
+                        };
+                        let is_sel = state.selected_agent.as_deref() == Some(id.as_str());
+                        let team_name = team_for_agent(scene, &agent.id);
+                        draw_agent_card(ui, agent, depth, is_sel, team_name, now_ms, &mut state.selected_agent, actions);
+                        ui.add_space(theme::SPACE_XS);
+                    }
+                });
+        }
+
+        if !state.hidden_agents.is_empty() {
+            ui.add_space(theme::SPACE_XS);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Hidden ({})", state.hidden_agents.len()))
+                        .size(11.5)
+                        .color(theme::STATUS_WAITING),
+                );
+                if ui.small_button("Unhide All").clicked() {
+                    state.hidden_agents.clear();
+                    state.persist_now(now_ms);
+                    actions.push(UiAction::ApplyHiddenAgents);
+                }
+            });
+        }
+
+        let job_rows = app_panels::jobs(scene);
+        if !job_rows.is_empty() {
+            ui.add_space(theme::SPACE_SM);
+            ui.separator();
+            section_header(ui, &format!("ROSSO Jobs ({})", job_rows.len()), None);
+            for j in job_rows.iter().take(6) {
+                ui.add_space(3.0);
+                card_frame(ui, None, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&j.name).strong().size(12.0));
+                        badge(ui, j.status.label(), theme::BG_ELEVATED, theme::STATUS_READING);
+                    });
+                    if let Some(desc) = j.stage_desc {
+                        ui.label(RichText::new(desc).size(11.0).color(theme::TEXT_SECONDARY));
+                    }
+                    ui.label(RichText::new(fmt::trunc(&j.title, 60)).size(11.0).color(theme::TEXT_MUTED));
+                    ui.horizontal(|ui| {
+                        if j.last_report > 0 && ui.small_button("View Report").clicked() {
+                            state.selected_report_id = Some(j.last_report);
+                            state.inbox_only_boss = false;
+                            state.active_tab = DockTab::Inbox;
+                        }
+                        if let Some(ref aj) = j.auto {
+                            if ui.small_button("Resume").clicked() {
+                                actions.push(UiAction::ResumeAuto(aj.job.clone()));
+                            }
+                            if ui.small_button("Abort").clicked() {
+                                actions.push(UiAction::AbortAuto(aj.job.clone()));
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_agent_card(
+    ui: &mut egui::Ui,
+    agent: &Agent,
+    depth: usize,
+    is_sel: bool,
+    team_name: Option<&str>,
+    now_ms: u64,
+    selected: &mut Option<AgentId>,
+    actions: &mut Vec<UiAction>,
+) {
+    let fill = if is_sel { theme::BG_SELECTED } else { theme::BG_CARD };
+    let stroke = if is_sel {
+        Stroke::new(1.2_f32, theme::BORDER_SELECTED)
+    } else if agent.state == AgentState::NeedsYou {
+        Stroke::new(1.2_f32, theme::STATUS_ERROR)
+    } else {
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+    };
+
+    let indent = (depth.min(4) as f32) * 10.0;
+    ui.horizontal(|ui| {
+        if indent > 0.0 {
+            ui.add_space(indent);
+        }
+        let resp = card_frame_styled(ui, None, fill, stroke, |ui| {
+            ui.horizontal(|ui| {
+                let badge_col = theme::state_badge_color(agent.state);
+                let name = fmt::tree_label(&agent.label, depth);
+                if ui
+                    .selectable_label(is_sel, RichText::new(name).strong().color(theme::kind_badge_color(agent.kind)))
+                    .clicked()
+                {
+                    *selected = Some(agent.id.clone());
+                }
+                if let Some(tname) = team_name {
+                    badge(ui, tname, theme::BG_ELEVATED, theme::STATUS_READING);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let elapsed = fmt::fmt_elapsed_short(now_ms.saturating_sub(agent.started_ms));
+                    ui.label(RichText::new(elapsed).monospace().size(11.0).color(theme::TEXT_MUTED));
+                    status_pill(ui, fmt::state_short(agent.state), badge_col);
+                });
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "${} · {} tok",
+                        fmt::fmt_cost_short(agent.cost_usd),
+                        fmt::fmt_tokens(agent.tokens_shown())
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                if let Some(rss) = agent.rss_mb {
+                    ui.label(RichText::new(format!("{rss} MB")).monospace().size(11.0).color(theme::TEXT_MUTED));
+                }
+                let rm = fmt::role_or_model(agent);
+                if rm != "-" {
+                    ui.label(RichText::new(rm).size(11.0).color(theme::TEXT_MUTED));
+                }
+            });
+
+            if let Some(ctx_pct) = agent.context_pct {
+                let frac = (ctx_pct / 100.0).clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("Context {ctx_pct:.0}%"))
+                        .desired_height(13.0),
+                );
+            }
+
+            if !agent.activity.is_empty() {
+                ui.label(
+                    RichText::new(fmt::trunc(&agent.activity, 64))
+                        .size(11.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            }
+
+            if let Some(ref req_id) = agent.pending_permission {
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "✓ Approve", theme::STATUS_WORKING).clicked() {
+                        actions.push(UiAction::ApprovePermission {
+                            id: agent.id.clone(),
+                            request_id: req_id.clone(),
+                        });
+                    }
+                    if action_button(ui, "✕ Deny", theme::STATUS_ERROR).clicked() {
+                        actions.push(UiAction::DenyPermission {
+                            id: agent.id.clone(),
+                            request_id: req_id.clone(),
+                        });
+                    }
+                });
+            }
+        })
+        .response;
+        if resp.clicked() {
+            *selected = Some(agent.id.clone());
+        }
+    });
+}
+
+/// Right-docked Teams inspector panel (`DockTab::Teams`).
+pub struct TeamsPanel;
+
+impl TeamsPanel {
+    pub fn draw(ui: &mut egui::Ui, scene: &Scene, now_ms: u64) {
+        section_header(ui, "Swarm Teams", Some("Active Antigravity & multi-agent teams"));
+        ui.add_space(theme::SPACE_SM);
+
+        if scene.teams.is_empty() {
+            empty_state(
+                ui,
+                "No active teams",
+                "Teams appear here when an Antigravity swarm or team session is running.",
+            );
+            return;
+        }
+
+        let total_members: usize = scene.teams.iter().map(|t| t.members.len()).sum();
+        let total_done: usize = scene.teams.iter().map(|t| t.tasks_done).sum();
+        let total_tasks: usize = scene.teams.iter().map(|t| t.tasks_total).sum();
+
+        ui.horizontal_wrapped(|ui| {
+            metric_tile(ui, "Teams", &scene.teams.len().to_string(), theme::ACCENT_PRIMARY);
+            metric_tile(ui, "Members", &total_members.to_string(), theme::STATUS_READING);
+            metric_tile(ui, "Tasks", &format!("{total_done}/{total_tasks}"), theme::STATUS_WORKING);
+        });
+        ui.add_space(theme::SPACE_SM);
+
+        egui::ScrollArea::vertical().id_salt("teams_scroll").show(ui, |ui| {
+            for team in &scene.teams {
+                draw_team_card(ui, team, now_ms);
+                ui.add_space(theme::SPACE_SM);
+            }
+        });
+    }
+}
+
+fn draw_team_card(ui: &mut egui::Ui, team: &SwarmTeam, now_ms: u64) {
+    card_frame(ui, None, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&team.title).strong().size(13.0).color(theme::TEXT_PRIMARY));
+            if !team.backend.is_empty() {
+                badge(ui, &team.backend, theme::BG_ELEVATED, theme::STATUS_READING);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ago = fmt::fmt_ago(now_ms, team.updated_ms);
+                ui.label(RichText::new(ago).monospace().size(10.5).color(theme::TEXT_MUTED));
+            });
+        });
+
+        if let Some(ref gtitle) = team.goal_title {
+            ui.label(RichText::new(gtitle).strong().size(11.5).color(theme::ACCENT_PRIMARY));
+        }
+        if let Some(ref gline) = team.goal_line {
+            ui.label(RichText::new(gline).size(11.0).color(theme::TEXT_SECONDARY));
+        }
+
+        if team.tasks_total > 0 {
+            ui.add_space(theme::SPACE_XS);
+            let frac = (team.tasks_done as f32 / team.tasks_total as f32).clamp(0.0, 1.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .text(format!("Tasks {}/{}", team.tasks_done, team.tasks_total))
+                    .desired_height(14.0),
+            );
+        }
+
+        if !team.members.is_empty() {
+            ui.add_space(theme::SPACE_SM);
+            ui.label(RichText::new("Members").strong().size(11.5).color(theme::TEXT_MUTED));
+            for m in &team.members {
+                ui.add_space(2.0);
+                card_frame_styled(
+                    ui,
+                    None,
+                    theme::BG_ELEVATED,
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&m.name).strong().size(11.5).color(theme::TEXT_PRIMARY));
+                            if !m.role.is_empty() {
+                                badge(ui, &m.role, theme::BG_CARD, theme::TEXT_SECONDARY);
+                            }
+                            if m.killed {
+                                badge(ui, "KILLED", Color32::from_rgb(78, 26, 28), theme::STATUS_ERROR);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let st_col = if m.killed {
+                                    theme::STATUS_ERROR
+                                } else if m.state.eq_ignore_ascii_case("working")
+                                    || m.state.eq_ignore_ascii_case("running")
+                                {
+                                    theme::STATUS_WORKING
+                                } else {
+                                    theme::STATUS_MUTED
+                                };
+                                status_pill(ui, &m.state, st_col);
+                            });
+                        });
+                        if !m.model.is_empty() {
+                            ui.label(RichText::new(&m.model).monospace().size(10.5).color(theme::TEXT_MUTED));
+                        }
+                        if let Some(ref post) = m.last_post {
+                            if !post.is_empty() {
+                                ui.label(RichText::new(fmt::trunc(post, 80)).size(11.0).color(theme::TEXT_SECONDARY));
+                            }
+                        }
+                    },
+                );
+            }
+        }
+
+        if !team.recent_messages.is_empty() {
+            ui.add_space(theme::SPACE_SM);
+            ui.label(RichText::new("Recent Board Messages").strong().size(11.5).color(theme::TEXT_MUTED));
+            for msg in team.recent_messages.iter().rev().take(5) {
+                ui.label(RichText::new(format!("• {}", fmt::trunc(msg, 110))).size(11.0).color(theme::TEXT_SECONDARY));
+            }
+        }
+    });
+}
+
+/// Right-docked Boss Inbox, Structured Reports & Alerts panel (`DockTab::Inbox`).
+pub struct ReportsPanel;
+
+impl ReportsPanel {
+    pub fn draw(ui: &mut egui::Ui, state: &mut DesktopState, scene: &Scene, now_ms: u64) {
+        ui.horizontal(|ui| {
+            section_header(ui, "Boss Inbox & Reports", None);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut state.inbox_only_boss, false, "All");
+                ui.selectable_value(&mut state.inbox_only_boss, true, "Boss Only");
+            });
+        });
+
+        ui.add_space(theme::SPACE_XS);
+        search_bar(ui, &mut state.report_search, "Search reports…");
+        ui.add_space(theme::SPACE_XS);
+
+        let src_items = [
+            (ReportSourceFilter::All, "All".to_string()),
+            (ReportSourceFilter::Claude, "Claude".to_string()),
+            (ReportSourceFilter::Agy, "Agy".to_string()),
+            (ReportSourceFilter::Rosso, "Rosso".to_string()),
+            (ReportSourceFilter::Teams, "Teams".to_string()),
+        ];
+        tab_strip(ui, &mut state.report_source_filter, &src_items);
+        ui.add_space(theme::SPACE_XS);
+
+        let reports = filter_reports(
+            scene,
+            state.inbox_only_boss,
+            state.report_source_filter,
+            &state.report_search,
+        );
+
+        if reports.is_empty() {
+            empty_state(
+                ui,
+                "No matching reports",
+                "Reports from agents, ROSSO jobs, and teams appear here.",
+            );
+        } else {
+            if state
+                .selected_report_id
+                .is_none_or(|id| !reports.iter().any(|r| r.id == id))
+            {
+                state.selected_report_id = Some(reports[0].id);
+            }
+
+            egui::ScrollArea::vertical()
+                .id_salt("inbox_list_scroll")
+                .max_height(145.0)
+                .show(ui, |ui| {
+                    for r in &reports {
+                        let is_sel = state.selected_report_id == Some(r.id);
+                        let kind_tag = match r.kind {
+                            ReportKind::Result => "RESULT",
+                            ReportKind::Report => "REPORT",
+                            ReportKind::Task => "TASK",
+                        };
+                        let ago = fmt::fmt_ago(now_ms, r.at_ms);
+                        let label = format!("[{kind_tag}] {} · {} ({ago})", r.from_label, fmt::trunc(&r.title, 28));
+                        if ui.selectable_label(is_sel, label).clicked() {
+                            state.selected_report_id = Some(r.id);
+                        }
+                    }
+                });
+
+            ui.add_space(theme::SPACE_XS);
+            if let Some(sel_id) = state.selected_report_id {
+                if let Some(report) = reports.iter().find(|r| r.id == sel_id) {
+                    let src = report_source(scene, report);
+                    let mut toast_msg: Option<String> = None;
+
+                    card_frame(ui, None, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&report.title).strong().size(13.0).color(theme::TEXT_PRIMARY));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                badge(ui, src.label(), theme::BG_ELEVATED, theme::ACCENT_PRIMARY);
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!("From {} → {}", report.from_label, report.to_label))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(theme::SPACE_XS);
+
+                        ui.horizontal_wrapped(|ui| {
+                            let view_items = [
+                                (ReportViewMode::Structured, "Structured".to_string()),
+                                (ReportViewMode::Summary, "Summary".to_string()),
+                                (ReportViewMode::Brief, "Brief".to_string()),
+                                (ReportViewMode::Full, "Full".to_string()),
+                                (ReportViewMode::Raw, "Raw".to_string()),
+                            ];
+                            tab_strip(ui, &mut state.report_view_mode, &view_items);
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Copy Markdown").clicked() {
+                                let md = format!("# {}\n\n{}", report.title, report.body);
+                                ui.ctx().copy_text(md);
+                                toast_msg = Some("Copied report markdown to clipboard".into());
+                            }
+                            if ui.small_button("Export .md…").clicked() {
+                                let default_name = format!("report-{}.md", report.id);
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Export Report as Markdown")
+                                    .set_file_name(&default_name)
+                                    .add_filter("Markdown", &["md"])
+                                    .save_file()
+                                {
+                                    let md = format!("# {}\n\nFrom: {}\nTo: {}\n\n{}\n", report.title, report.from_label, report.to_label, report.body);
+                                    match std::fs::write(&path, md) {
+                                        Ok(()) => toast_msg = Some(format!("Exported to {}", path.display())),
+                                        Err(e) => toast_msg = Some(format!("Export failed: {e}")),
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("inbox_preview_scroll")
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                let parsed = reader::parse_body(&report.body);
+                                match state.report_view_mode {
+                                    ReportViewMode::Structured => {
+                                        if !parsed.fields.is_empty() {
+                                            card_frame_styled(
+                                                ui,
+                                                Some("Metadata"),
+                                                theme::BG_ELEVATED,
+                                                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                                |ui| {
+                                                    for (k, v) in &parsed.fields {
+                                                        ui.label(
+                                                            RichText::new(format!("{k}: {v}"))
+                                                                .size(11.0)
+                                                                .color(theme::ACCENT_PRIMARY),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                            ui.add_space(theme::SPACE_XS);
+                                        }
+                                        let sections = parse_structured_sections(&parsed.content);
+                                        if sections.is_empty() {
+                                            render_markdown_preview(ui, &parsed.content);
+                                        } else {
+                                            for sec in sections {
+                                                card_frame_styled(
+                                                    ui,
+                                                    Some(&sec.heading),
+                                                    theme::BG_ELEVATED,
+                                                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                                    |ui| {
+                                                        render_markdown_preview(ui, &sec.body);
+                                                    },
+                                                );
+                                                ui.add_space(theme::SPACE_XS);
+                                            }
+                                        }
+                                    }
+                                    ReportViewMode::Summary => {
+                                        let sum = reader::summary_of(&report.body);
+                                        render_markdown_preview(ui, &sum);
+                                    }
+                                    ReportViewMode::Brief => {
+                                        for (k, v) in &parsed.fields {
+                                            ui.label(
+                                                RichText::new(format!("{k}: {v}"))
+                                                    .size(11.0)
+                                                    .color(theme::ACCENT_PRIMARY),
+                                            );
+                                        }
+                                        render_markdown_preview(ui, &parsed.content);
+                                    }
+                                    ReportViewMode::Full => {
+                                        render_markdown_preview(ui, &parsed.content);
+                                    }
+                                    ReportViewMode::Raw => {
+                                        ui.label(RichText::new(&report.body).monospace().size(11.0));
+                                    }
+                                }
+                            });
+                    });
+
+                    if let Some(msg) = toast_msg {
+                        state.push_toast(AlertLevel::Info, msg, now_ms);
+                    }
+                }
+            }
+        }
+
+        ui.add_space(theme::SPACE_MD);
+        ui.separator();
+
+        // Section 2: Active Alerts
+        let alerts = state.visible_alerts(scene);
+        ui.horizontal(|ui| {
+            section_header(ui, &format!("Alerts ({})", alerts.len()), None);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!alerts.is_empty(), egui::Button::new("Clear")).clicked() {
+                    state.clear_alerts(now_ms);
+                }
+            });
+        });
+
+        if alerts.is_empty() {
+            ui.label(RichText::new("No active alerts.").italics().color(theme::TEXT_MUTED));
+        } else {
+            egui::ScrollArea::vertical().id_salt("alerts_scroll").show(ui, |ui| {
+                for a in alerts {
+                    let col = theme::alert_color(a.level);
+                    let ago = fmt::fmt_ago(now_ms, a.at_ms);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(fmt::level_tag(a.level)).strong().size(11.0).color(col));
+                        ui.label(RichText::new(format!("[{ago}]")).monospace().size(11.0).color(theme::TEXT_MUTED));
+                        ui.label(RichText::new(&a.message).size(11.5));
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// Right-docked Whiteboard panel (`DockTab::Whiteboard`).
+pub struct WhiteboardPanel;
+
+impl WhiteboardPanel {
+    pub fn draw(
+        ui: &mut egui::Ui,
+        state: &mut DesktopState,
+        scene: &Scene,
+        now_ms: u64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let (done, total) = state.whiteboard.counts();
+        let pct = state.whiteboard.completion_pct();
+        let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+
+        section_header(ui, "Office Whiteboard", Some("Synced to the back-wall pixel whiteboard"));
+        ui.add_space(theme::SPACE_XS);
+        ui.add(
+            egui::ProgressBar::new(frac)
+                .text(format!("{pct}% ({done}/{total})"))
+                .desired_height(18.0),
+        );
+        ui.add_space(theme::SPACE_SM);
+
+        let mut wb_changed = false;
+        ui.horizontal(|ui| {
+            let mut sync_waves = state.whiteboard.sync_waves;
+            if ui.checkbox(&mut sync_waves, "Sync ROSSO waves").changed()
+                && state.wb_set_sync_waves(sync_waves, scene, now_ms)
+            {
+                wb_changed = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let has_done_manual = state
+                    .whiteboard
+                    .items
+                    .iter()
+                    .any(|i| i.done && i.source == TaskSource::Manual);
+                if ui.add_enabled(has_done_manual, egui::Button::new("Clear Done")).clicked() {
+                    let removed = state.wb_clear_done(now_ms);
+                    if removed > 0 {
+                        wb_changed = true;
+                        state.push_toast(AlertLevel::Info, format!("Cleared {removed} done task(s)"), now_ms);
+                    }
+                }
+            });
+        });
+
+        ui.add_space(theme::SPACE_SM);
+
+        ui.horizontal(|ui| {
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut state.wb_new_title)
+                    .hint_text("Add a whiteboard task…")
+                    .desired_width(ui.available_width() - 56.0),
+            );
+            let submit = (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || ui.button("Add").clicked();
+            if submit && state.wb_add(now_ms) {
+                wb_changed = true;
+            }
+        });
+
+        ui.separator();
+
+        let mut toggle_idx = None;
+        let mut remove_idx = None;
+        let mut save_edit: Option<(usize, String)> = None;
+        if state.whiteboard.items.is_empty() {
+            empty_state(
+                ui,
+                "No tasks yet",
+                "Add one above to draw it on the back-wall whiteboard.",
+            );
+        } else {
+            egui::ScrollArea::vertical().id_salt("whiteboard_scroll").show(ui, |ui| {
+                for (idx, item) in state.whiteboard.items.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let mut checked = item.done;
+                        if ui.checkbox(&mut checked, "").changed() {
+                            toggle_idx = Some(idx);
+                        }
+                        if state.wb_edit_idx == Some(idx) {
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut state.wb_edit_title)
+                                    .desired_width(ui.available_width() - 90.0),
+                            );
+                            if (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                || ui.small_button("Save").clicked()
+                            {
+                                save_edit = Some((idx, state.wb_edit_title.clone()));
+                                state.wb_edit_idx = None;
+                            }
+                            if ui.small_button("Esc").clicked() {
+                                state.wb_edit_idx = None;
+                            }
+                        } else {
+                            let text = if item.done {
+                                RichText::new(&item.title).strikethrough().color(theme::TEXT_MUTED)
+                            } else {
+                                RichText::new(&item.title).color(theme::TEXT_PRIMARY)
+                            };
+                            ui.label(text);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").on_hover_text("Delete task").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                                if item.source == TaskSource::Manual
+                                    && ui.small_button("✎").on_hover_text("Edit title").clicked()
+                                {
+                                    state.wb_edit_idx = Some(idx);
+                                    state.wb_edit_title = item.title.clone();
+                                }
+                                if item.source == TaskSource::Wave {
+                                    badge(ui, "auto", theme::BG_ELEVATED, theme::STATUS_READING);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        }
+
+        if let Some((idx, new_title)) = save_edit {
+            if state.whiteboard.edit_title(idx, &new_title) {
+                state.save_whiteboard(now_ms);
+                wb_changed = true;
+            }
+        }
+        if let Some(i) = toggle_idx {
+            if state.wb_toggle(i, now_ms) {
+                wb_changed = true;
+            }
+        }
+        if let Some(i) = remove_idx {
+            if state.wb_remove(i, now_ms) {
+                wb_changed = true;
+            }
+        }
+        if wb_changed {
+            actions.push(UiAction::SyncWhiteboardToRenderer);
+        }
+    }
+}
+
+/// Right-docked CEO Outfit, Theme Presets & Preferences panel (`DockTab::CeoOutfit`).
+pub struct CeoOutfitPanel;
+
+impl CeoOutfitPanel {
+    pub fn draw(
+        ui: &mut egui::Ui,
+        state: &mut DesktopState,
+        now_ms: u64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        egui::ScrollArea::vertical().id_salt("ceo_outfit_scroll").show(ui, |ui| {
+            card_frame(ui, None, |ui| {
+                ui.horizontal(|ui| {
+                    section_header(ui, "CEO Outfit & Colors", None);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Refresh").clicked() {
+                            actions.push(UiAction::RefreshOutfits);
+                        }
+                    });
+                });
+                ui.add_space(theme::SPACE_XS);
+
+                ui.label("Installed Outfit Pack:");
+                let current_text = state
+                    .outfit_draft_name
+                    .as_deref()
+                    .unwrap_or("(procedural)")
+                    .to_string();
+                egui::ComboBox::from_id_salt("ceo_outfit_combo")
+                    .selected_text(&current_text)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(state.outfit_draft_name.is_none(), "(procedural)")
+                            .clicked()
+                        {
+                            state.outfit_draft_name = None;
+                        }
+                        for name in &state.available_outfits {
+                            let is_sel = state.outfit_draft_name.as_deref() == Some(name.as_str());
+                            if ui.selectable_label(is_sel, name).clicked() {
+                                state.outfit_draft_name = Some(name.clone());
+                            }
+                        }
+                    });
+
+                ui.add_space(theme::SPACE_SM);
+                ui.label("Overlay Mode:");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut state.outfit_draft_full, false, "Torso (keep procedural head)");
+                    ui.radio_value(&mut state.outfit_draft_full, true, "Full sprite");
+                });
+
+                ui.add_space(theme::SPACE_SM);
+                ui.label("Optional Color Overrides (#rrggbb):");
+                ui.horizontal(|ui| {
+                    ui.label("Primary:    ");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.outfit_draft_primary)
+                            .hint_text("#d0202a")
+                            .desired_width(110.0),
+                    );
+                    if let Some(c) = parse_hex_color32(&state.outfit_draft_primary) {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 3.0, c);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Secondary:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.outfit_draft_secondary)
+                            .hint_text("#18181b")
+                            .desired_width(110.0),
+                    );
+                    if let Some(c) = parse_hex_color32(&state.outfit_draft_secondary) {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 3.0, c);
+                    }
+                });
+
+                if let Some(ref err) = state.outfit_error {
+                    ui.add_space(theme::SPACE_XS);
+                    ui.label(RichText::new(err).color(theme::STATUS_ERROR).size(11.5));
+                }
+
+                ui.add_space(theme::SPACE_SM);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "Apply & Save", theme::STATUS_WORKING).clicked() {
+                        match state.apply_outfit_draft(now_ms) {
+                            Ok(act) => actions.push(act),
+                            Err(e) => state.outfit_error = Some(e),
+                        }
+                    }
+                    if ui.button("Reset Colors").clicked() {
+                        state.outfit_draft_primary.clear();
+                        state.outfit_draft_secondary.clear();
+                        state.outfit_error = None;
+                    }
+                });
+            });
+
+            ui.add_space(theme::SPACE_SM);
+
+            card_frame(ui, Some("Theme Presets"), |ui| {
+                let current_label = state.active_theme_label().to_string();
+                let mut picked: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for name in &state.available_themes {
+                        if ui.selectable_label(current_label == *name, name).clicked() {
+                            picked = Some(name.clone());
+                        }
+                    }
+                });
+                if let Some(name) = picked {
+                    actions.extend(state.select_theme_preset(&name, now_ms));
+                }
+            });
+
+            ui.add_space(theme::SPACE_SM);
+
+            card_frame(ui, Some("Audio & Display"), |ui| {
+                let mut snd = state.sound;
+                if ui.checkbox(&mut snd, "Sound effects").changed() {
+                    state.sound = snd;
+                    state.persist_now(now_ms);
+                    actions.push(UiAction::ToggleSound(snd));
+                }
+                let mut notif = state.notifications;
+                if ui.checkbox(&mut notif, "Desktop notifications").changed() {
+                    state.notifications = notif;
+                    state.persist_now(now_ms);
+                    actions.push(UiAction::ToggleNotifications(notif));
+                }
+
+                ui.separator();
+                let mut show_changed = false;
+                show_changed |= ui.checkbox(&mut state.show.names, "Show agent names").changed();
+                show_changed |= ui.checkbox(&mut state.show.bubbles, "Show speech bubbles").changed();
+                show_changed |= ui.checkbox(&mut state.show.cat, "Show office cat").changed();
+                show_changed |= ui.checkbox(&mut state.show.scanlines, "CRT scanlines").changed();
+                if show_changed {
+                    state.persist_now(now_ms);
+                    actions.push(UiAction::ApplyShow);
+                }
+            });
+
+            ui.add_space(theme::SPACE_SM);
+            ui.label(
+                RichText::new("Tip: Drag a PNG or outfit folder onto the window (or use Import…) to install new CEO outfits.")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    }
+}

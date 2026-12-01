@@ -21,14 +21,16 @@ Every Claude Code session gets a color-coded desk pod; its subagents and `agy` /
 
 ## Features
 
-- **Live Agent Floorplan** — Each Claude Code session gets its own floor zone and desk pod, while subagents and `agy` / `agy-route` calls appear at intern desks. Poses and status icons show typing, reading, running, thinking, done, and waiting-on-you states in real time, complete with postmen delivering hand-offs, boss visits, a glass council cabin, and the wandering office cat.
-- **Native Desktop App & Terminal TUI** — Launch the standalone native GUI window (`office desktop` / `office-desktop`, built with `eframe`/`egui`) on macOS, Linux, and Windows, or run directly inside your terminal (`office` / `office_mode`) with Kitty Graphics, Sixel/iTerm2, or 24-bit half-blocks.
-- **Interactive Control** — Approve or deny live `PermissionRequest` prompts (`a` / `d` / `A`), dispatch new tasks or follow-up replies (`p` / `f` to `agy`, `claude`, or `rosso-auto`), resume sessions in a terminal (`o`), and read structured hand-off reports or Boss Inbox messages (`r` / `i`) with Summary/Full/Brief/Raw views, clipboard copy, and Markdown export.
+- **Live Agent Floorplan & Desk Hiding** — Each Claude Code session gets its own floor zone and desk pod, while subagents, `agy` / `agy-route` calls, and Antigravity native team/swarm members (`~/.gemini/antigravity/brain/*/.system_generated/swarm/`) appear at intern desks. Poses and status icons show typing, reading, running, thinking, done, and waiting-on-you states in real time, complete with postmen delivering hand-offs, boss visits, a glass council cabin, and the wandering office cat. Hide noisy or finished desks (`H`) and unhide them anytime (`U`).
+- **Native Desktop App & Terminal TUI** — Launch the standalone native GUI window (`office desktop` / `office-desktop`, built with `eframe`/`egui`) with a modular docked UI (`Agents` & Teams, `Whiteboard`, `CEO Outfit` & Themes, `Inbox` / Reports, `Security Desk` & `Credits & Quota` modals, and interactive `AskUserQuestion` prompts) on macOS, Linux, and Windows—or run directly inside your terminal (`office` / `office_mode`) with Kitty Graphics, Sixel/iTerm2, or 24-bit half-blocks.
+- **Interactive Control & In-Office Replies** — Approve or deny live `PermissionRequest` prompts (`a` / `d` / `A`), answer `AskUserQuestion` prompts directly from the office, dispatch new tasks or follow-up replies (`p` / `f` to `agy`, `claude`, or `rosso-auto`), and resume sessions in a terminal (`o`).
+- **Upgraded Structured Report System** — Inspect hand-off reports and Boss Inbox messages (`r` / `i`) across four reader views (`Summary`, `Full`, `Brief`, `Raw`) with structured sections, search/filter, command-free summaries, clipboard copy (`y`), Markdown export (`w`), and jump-to-sender (`g`).
+- **ROSSO `auto` Pipeline, Security Desk & Credits Vault** — Monitor `rosso-auto` jobs and waves in the `Jobs` tab (`2`, with `R` resume / `X` abort), inspect `agy-guard` allow/deny totals and blocked commands in the **Security Desk** (`Space` → `S` or `S`), and track local spend vs. budget in the **Credits & Quota** meter (`Space` → `$` or `$`).
 - **Whiteboard Progress & Checklist** — Press `b` or click the wall whiteboard directly to manage manual checklist items alongside automatic ROSSO wave sync (`w`). Progress renders live on the pixel-art whiteboard and persists to `~/.config/agent-office/whiteboard.json`.
 - **Cross-Platform Sound Feedback** — Toggle rate-limited chimes (`m`) across macOS (`afplay` with system `.aiff` or synth mode), Linux (`paplay`, `pw-play`, `aplay`, `canberra-gtk-play`), and Windows (Win32 `PlaySoundW`), backed by built-in pure-Rust WAV synthesis and optional custom WAV slots.
-- **Custom Asset & CEO Outfit Import** — Import custom theme packs, individual sprite overrides, CEO outfits (`torso` or `full` mode), and WAV sound slots via `office import` or by dragging and dropping files onto the native desktop window; switch CEO outfits live from `Space` → `O`.
-- **Observability & Resource Hygiene** — Four sidebar tabs (`1` Agents, `2` Jobs, `3` Activity, `4` Stats) track per-session cost, token usage, context, router slots/RAM pressure, and 30-minute cost/activity sparklines. Clean up memory with the Free RAM idle-agent killer (`K`), orphan `agy` reaper (`Space` → `R`), and brain directory pruner (`Space` → `B`).
-- **Strictly Local** — Zero telemetry, no accounts, and no network calls. Events stay on your machine via a local IPC socket (`$TMPDIR/agent-office-<uid>/office.sock`) with atomic config writes and symlink-safe asset validation.
+- **Custom Asset & CEO Outfit Import** — Import custom theme packs, individual sprite overrides, CEO outfits (`torso` or `full` mode), and WAV sound slots via `office import` or by dragging and dropping files onto the native desktop window; switch CEO outfits live from `Space` → `O` or the desktop `CEO Outfit` tab.
+- **Observability & Resource Hygiene** — Four sidebar tabs (`1` Agents, `2` Jobs, `3` Activity, `4` Stats) track per-session cost, token usage, context, router slots/RAM pressure, and 30-minute cost/activity sparklines. Reclaim memory with the **Free RAM** idle-agent killer (`K` / `D`), orphan `agy` reaper (`Space` → `R`), and brain directory pruner (`Space` → `B`).
+- **Cross-Platform Packaging & Strictly Local** — Packaged with a native macOS `Agent Office.app` bundle, Linux `office-desktop.desktop` XDG entry, and Windows `office-desktop.exe` (+ `Launch Agent Office.cmd` & Start Menu shortcut). Zero telemetry, no accounts, and no network calls—events stay local via `$TMPDIR/agent-office-<uid>/office.sock` with atomic config writes and symlink-safe asset validation.
 
 ---
 
@@ -76,7 +78,7 @@ System-wide install (`/usr/local/bin` and `/usr/local/share/office_mode/assets`)
 curl -fsSL https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.sh | sudo sh
 ```
 
-Both verify SHA-256 against `SHA256SUMS.txt` and install `office`, `office_mode`, `office-hook`, and `office-desktop`.
+Both verify SHA-256 against `SHA256SUMS.txt` and install `office`, `office_mode`, `office-hook`, and `office-desktop`, along with `Agent Office.app` (`~/Applications` or `/Applications` on macOS) or `office-desktop.desktop` (`~/.local/share/applications` or `/usr/local/share/applications` on Linux).
 
 ### Install Script (Windows PowerShell)
 
@@ -84,7 +86,7 @@ Both verify SHA-256 against `SHA256SUMS.txt` and install `office`, `office_mode`
 irm https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.ps1 | iex
 ```
 
-Installs `office.exe`, `office_mode.cmd`, `office-hook.exe`, `office-desktop.exe`, and bundled `assets\` into `%LOCALAPPDATA%\office_mode`, verifies SHA-256, and adds the directory to your User `PATH`.
+Installs `office.exe`, `office_mode.cmd`, `office-hook.exe`, `office-desktop.exe`, `Launch Agent Office.cmd`, and bundled `assets\` into `%LOCALAPPDATA%\office_mode`, verifies SHA-256, adds the directory to your User `PATH`, and creates an **Agent Office** Start Menu shortcut when run interactively.
 
 ### Build from Source (Cargo)
 
@@ -162,11 +164,13 @@ For the terminal TUI (`office` / `office_mode`), rendering adapts automatically 
 
 | Key | Action |
 |---|---|
-| `Space` | Open the Command Center quick-actions palette (`p`, `f`, `K`, `R`, `A`, `i`, `o`, `B`, `b`, `O`) |
+| `Space` | Open the Command Center quick-actions palette (`p`, `f`, `K`, `R`, `A`, `i`, `o`, `B`, `b`, `S`, `$`, `O`) |
 | `p` | Dispatch a new task (`agy` roles, `agy-cli`, `claude`, `claude-win`, `rosso-auto:council`, `rosso-auto:simple`) |
-| `f` | Send a follow-up / reply to the selected agent (also works inside a report view) |
+| `f` | Send a follow-up / reply to the selected agent (also works inside a report view and on waiting questions) |
 | `a` / `d` | Approve / deny pending `PermissionRequest` for the selected agent |
 | `A` | Approve all pending permissions (asks `y`/`n`) |
+| `H` / `U` | Hide selected agent desk / unhide all hidden desks |
+| `S` / `$` | Open Security Desk (`agy-guard` allows/denials) / Credits & Quota meter |
 | `o` | Resume selected session (copies command to clipboard; opens terminal on macOS) |
 | `R` / `X` *(Jobs tab)* | Resume / abort the selected `rosso-auto` job (`X` asks `y`/`n`) |
 

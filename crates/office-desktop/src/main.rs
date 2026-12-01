@@ -1,5 +1,9 @@
 //! Native cross-platform pixel-art desktop app for Agent Office (`eframe`/`egui`).
 
+mod components;
+mod modals;
+mod panels;
+mod theme;
 mod ui;
 
 use eframe::egui;
@@ -67,6 +71,7 @@ struct DesktopApp {
     texture: Option<egui::TextureHandle>,
     quit_flag: Arc<AtomicBool>,
     fps: u32,
+    agy_route_bin: String,
     last_avail_points: (f32, f32),
     last_frame_view: (u32, u32, f32),
     last_sweep_ms: u64,
@@ -89,6 +94,7 @@ impl DesktopApp {
         renderer.set_show(&cfg.show);
         renderer.set_ceo(&cfg.ceo);
         renderer.set_whiteboard(&whiteboard);
+        renderer.set_hidden_agents(&cfg.hidden_agents);
 
         let discovered_themes = renderer.themes();
         let discovered_outfits = office_core::assets::list_outfits();
@@ -148,6 +154,7 @@ impl DesktopApp {
             texture: None,
             quit_flag,
             fps: cfg.fps.clamp(1, 60),
+            agy_route_bin: cfg.agy_route.clone(),
             last_avail_points: (900.0, 660.0),
             last_frame_view: (0, 0, 1.0),
             last_sweep_ms: now_ms,
@@ -234,6 +241,24 @@ impl DesktopApp {
             UiAction::DenyPermission { id, request_id } => {
                 self.resolve_permission(&id, &request_id, false, now_ms);
             }
+            UiAction::ResolveQuestion { id, request_id, answers } => {
+                if self.state.demo {
+                    let _ = self.tx.send(Event::now(
+                        SourceKind::Demo,
+                        EventKind::QuestionResolved { id: id.clone(), request_id },
+                    ));
+                    let _ = self.tx.send(Event::now(
+                        SourceKind::Demo,
+                        EventKind::State { id, state: AgentState::Thinking, activity: Some("answered question".into()) },
+                    ));
+                    self.state.push_toast(AlertLevel::Info, "(demo) Answered question", now_ms);
+                } else {
+                    match office::sources::control::resolve_question(&request_id, &answers) {
+                        Ok(()) => self.state.push_toast(AlertLevel::Info, "Answered question", now_ms),
+                        Err(e) => self.state.push_banner(AlertLevel::Warn, format!("Question reply failed: {e}")),
+                    }
+                }
+            }
             UiAction::CancelAgent { id, pid } => {
                 if self.state.demo {
                     let _ = self.tx.send(Event::now(
@@ -278,6 +303,8 @@ impl DesktopApp {
                     return;
                 }
                 let mut stopped = 0usize;
+                let mut freed_mb = 0u32;
+                let mut errs: Vec<String> = Vec::new();
                 for t in targets {
                     if self.state.demo {
                         let _ = self.tx.send(Event::now(
@@ -290,12 +317,49 @@ impl DesktopApp {
                         ));
                         let _ = self.tx.send(Event::now(SourceKind::Demo, EventKind::Gone { id: t.id }));
                         stopped += 1;
-                    } else if office::sources::control::kill_agent_pid(t.pid).is_ok() {
-                        stopped += 1;
+                        freed_mb = freed_mb.saturating_add(t.rss_mb);
+                    } else {
+                        match office::sources::control::kill_agent_pid(t.pid) {
+                            Ok(()) => {
+                                stopped += 1;
+                                freed_mb = freed_mb.saturating_add(t.rss_mb);
+                            }
+                            Err(e) => errs.push(format!("pid {}: {e}", t.pid)),
+                        }
                     }
                 }
-                self.state
-                    .push_toast(AlertLevel::Info, format!("Stopped {stopped} idle agent(s)"), now_ms);
+                if errs.is_empty() {
+                    self.state
+                        .push_toast(AlertLevel::Info, format!("Stopped {stopped} idle agent(s) (~{freed_mb} MB freed)"), now_ms);
+                } else {
+                    self.state.push_banner(
+                        AlertLevel::Warn,
+                        format!("Stopped {stopped} (~{freed_mb} MB); {} failed: {}", errs.len(), errs[0]),
+                    );
+                }
+            }
+            UiAction::ApplyHiddenAgents => {
+                self.renderer.set_hidden_agents(&self.state.hidden_agents);
+            }
+            UiAction::ResumeAuto(job) => {
+                if self.state.demo {
+                    self.state.push_toast(AlertLevel::Info, format!("(demo) Resumed {job}"), now_ms);
+                } else {
+                    match office::sources::control::resume_rosso_auto(&job) {
+                        Ok(msg) => self.state.push_toast(AlertLevel::Info, msg, now_ms),
+                        Err(e) => self.state.push_banner(AlertLevel::Warn, format!("Resume failed: {e}")),
+                    }
+                }
+            }
+            UiAction::AbortAuto(job) => {
+                if self.state.demo {
+                    self.state.push_toast(AlertLevel::Info, format!("(demo) Aborted {job}"), now_ms);
+                } else {
+                    match office::sources::control::abort_rosso_auto(&job) {
+                        Ok(msg) => self.state.push_toast(AlertLevel::Info, msg, now_ms),
+                        Err(e) => self.state.push_banner(AlertLevel::Warn, format!("Abort failed: {e}")),
+                    }
+                }
             }
             UiAction::ReapOrphans => {
                 if self.state.demo {
@@ -308,6 +372,34 @@ impl DesktopApp {
                         Err(e) => self.state.push_banner(AlertLevel::Warn, format!("Reap orphans failed: {e}")),
                     }
                 }
+            }
+            UiAction::PruneAgyBrain => {
+                if self.state.demo {
+                    self.state.push_toast(AlertLevel::Info, "(demo) Pruned agy brain", now_ms);
+                } else {
+                    match office::sources::control::prune_agy_brain(&self.agy_route_bin) {
+                        Ok(msg) => self.state.push_toast(AlertLevel::Info, msg, now_ms),
+                        Err(e) => self.state.push_banner(AlertLevel::Warn, format!("Prune failed: {e}")),
+                    }
+                }
+            }
+            UiAction::DispatchTask { target, cwd, prompt } => {
+                if self.state.demo {
+                    self.state.push_toast(
+                        AlertLevel::Info,
+                        format!("(demo) Dispatched to {target}: {prompt}"),
+                        now_ms,
+                    );
+                } else {
+                    let cwd_val = if cwd.is_empty() { "." } else { cwd.as_str() };
+                    match office::sources::control::dispatch_task(&target, cwd_val, &prompt, &self.agy_route_bin) {
+                        Ok(msg) => self.state.push_toast(AlertLevel::Info, msg, now_ms),
+                        Err(e) => self.state.push_banner(AlertLevel::Warn, format!("Dispatch failed: {e}")),
+                    }
+                }
+            }
+            UiAction::ApplyShow => {
+                self.renderer.set_show(&self.state.show);
             }
             UiAction::ApplyThemeMix => {
                 self.renderer.set_mix(&self.state.mix);

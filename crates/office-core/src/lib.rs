@@ -15,6 +15,6 @@ pub mod whiteboard;
 pub use event::{Event, EventKind, SourceKind};
 pub use model::{
     Agent, AgentId, AgentState, Alert, AlertLevel, AutoJob, DispatchMode, FailureInfo, GuardStats, QueueTicket, Report,
-    ReportKind, RouterExtra, RouterStatus, Scene, WaveCall, WaveState,
+    ReportKind, RouterExtra, RouterStatus, Scene, SwarmMember, SwarmTeam, WaveCall, WaveState,
 };
 pub use reducer::Reducer;
