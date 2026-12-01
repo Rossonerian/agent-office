@@ -1,30 +1,30 @@
 class OfficeMode < Formula
   desc "Pixel-art terminal office for your AI coding agents"
-  homepage "https://github.com/Rossonerian/office_mode"
-  version "1.2.1"
+  homepage "https://github.com/Rossonerian/agent-office"
+  version "1.3.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/Rossonerian/office_mode/releases/download/v#{version}/office_mode-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "faca35a1b07cd1ac7f471ae536106ed8232d4e3be0b9b7c8e89d25a62db2187b"
+      url "https://github.com/Rossonerian/agent-office/releases/download/v#{version}/office_mode-v#{version}-aarch64-apple-darwin.tar.gz"
+      sha256 "8287d09825a42d5003bf556c261ffba8c7cf73d057460edd55c13b5741b10385"
     end
 
     on_intel do
-      url "https://github.com/Rossonerian/office_mode/releases/download/v#{version}/office_mode-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "71aa0603b576301fd6bc000a2ee8493cb0297b4aa8bd78f4e5997f69d5168698"
+      url "https://github.com/Rossonerian/agent-office/releases/download/v#{version}/office_mode-v#{version}-x86_64-apple-darwin.tar.gz"
+      sha256 "4719949c8bddfc3229fde9a2f360d752e7d0ec2034cafa8bdf10b994acb95699"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/Rossonerian/office_mode/releases/download/v#{version}/office_mode-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "e1c62058d5c64f8bfb1b3da2efa1b72b50239a36654f720ef424f95c804d160d"
+      url "https://github.com/Rossonerian/agent-office/releases/download/v#{version}/office_mode-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "a7fe87ffd35f556277a39043d14d5b9cfec2f0fa0c9efc49db7ea7c23d79ea80"
     end
 
     on_intel do
-      url "https://github.com/Rossonerian/office_mode/releases/download/v#{version}/office_mode-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "b3c9125742fe663bf178795fee9ac51cbfb07ad02e7919c14cf2a2369a52e463"
+      url "https://github.com/Rossonerian/agent-office/releases/download/v#{version}/office_mode-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "2f163eac20faa28bf0e5dc7714d46fb3a2334c066e79eb18e60425dcb9e9d123"
     end
   end
 

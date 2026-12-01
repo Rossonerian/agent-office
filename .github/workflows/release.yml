@@ -49,13 +49,18 @@ jobs:
 
       - name: Determine tag
         id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          VERSION="$(awk '/^\[workspace.package\]/{in_package=1; next} /^\[/{in_package=0} in_package && /^version = /{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          if [[ -z "$VERSION" || "$TAG" != "v$VERSION" ]]; then
+            echo "::error::Release tag '$TAG' must match workspace version 'v$VERSION'."
+            exit 1
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Install Linux aarch64 cross-linker
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -137,18 +142,20 @@ jobs:
 
   release:
     needs: build
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Determine tag
         id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v4
         with:
@@ -167,11 +174,34 @@ jobs:
         run: |
           cp RELEASE_NOTES.md release-notes.md
 
+      - name: Require Homebrew tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "::error::Configure the HOMEBREW_TAP_TOKEN repository secret with write access to Rossonerian/homebrew-tap."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Rossonerian/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Update Homebrew formula
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          python3 scripts/update_homebrew_formula.py "$TAG" artifacts/SHA256SUMS.txt homebrew-tap/Formula/office_mode.rb
+          git -C homebrew-tap diff --check
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt --clobber
             gh release edit "$TAG" --title "office_mode $TAG" --notes-file release-notes.md
@@ -179,4 +209,16 @@ jobs:
             gh release create "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt \
               --title "office_mode $TAG" \
               --notes-file release-notes.md
+          fi
+
+      - name: Commit and publish Homebrew formula
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          git -C homebrew-tap config user.name "github-actions[bot]"
+          git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C homebrew-tap add Formula/office_mode.rb
+          if ! git -C homebrew-tap diff --cached --quiet; then
+            git -C homebrew-tap commit -m "chore: update office_mode to ${TAG#v}"
+            git -C homebrew-tap push origin HEAD:main
           fi
