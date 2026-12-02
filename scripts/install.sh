@@ -1,8 +1,8 @@
 #!/bin/sh
 # Installer for office_mode (supports sudo system-wide install and user-local install)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.sh | sudo sh
-#   curl -fsSL https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh | sh
 # Options:
 #   --version <tag>   Install a specific release tag (e.g. v1.0.0)
 #   --prefix <dir>    Install into <dir>/bin and <dir>/share/office_mode
@@ -11,7 +11,7 @@
 
 set -eu
 
-REPO="Rossonerian/office_mode"
+REPO="Rossonerian/agent-office"
 VERSION="${VERSION:-}"
 PREFIX="${PREFIX:-}"
 UNINSTALL=0

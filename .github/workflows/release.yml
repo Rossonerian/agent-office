@@ -127,8 +127,7 @@ jobs:
           "@echo off`r`nstart `"`" `"%~dp0office-desktop.exe`" %*`r`n" | Out-File -FilePath "$Stage\Launch Agent Office.cmd" -Encoding ascii
           Compress-Archive -Path "$Stage\*" -DestinationPath "dist\$Archive" -Force
           $Hash = (Get-FileHash -Path "dist\$Archive" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$Hash  $Archive" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii -NoNewline
-          "`n" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii -Append
+          "$Hash  $Archive" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii
 
       - uses: actions/upload-artifact@v4
         with:
@@ -159,13 +158,68 @@ jobs:
       - name: Build SHA256SUMS.txt
         run: |
           cd artifacts
-          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          awk 'NF' *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Build Scoop manifest
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          win_name = f"office_mode-{tag}-x86_64-pc-windows-msvc.zip"
+          sums = {}
+          for line in Path("artifacts/SHA256SUMS.txt").read_text().splitlines():
+              if line.strip():
+                  digest, fname = line.split(maxsplit=1)
+                  sums[fname.strip()] = digest
+          win_hash = sums.get(win_name)
+          if not win_hash:
+              raise SystemExit(f"Missing Windows SHA-256 for {win_name}")
+          data = json.loads(Path("packaging/scoop/office_mode.json").read_text())
+          data["version"] = ver
+          data["homepage"] = "https://github.com/Rossonerian/agent-office"
+          data["architecture"]["64bit"]["url"] = (
+              f"https://github.com/Rossonerian/agent-office/releases/download/{tag}/{win_name}"
+          )
+          data["architecture"]["64bit"]["hash"] = win_hash
+          data["autoupdate"]["architecture"]["64bit"]["url"] = (
+              "https://github.com/Rossonerian/agent-office/releases/download/v$version/office_mode-v$version-x86_64-pc-windows-msvc.zip"
+          )
+          Path("artifacts/office_mode.json").write_text(json.dumps(data, indent=2) + "\n")
+          PY
 
       - name: Create Release Notes
         shell: bash
         run: |
           cp RELEASE_NOTES.md release-notes.md
+
+      - name: Require Homebrew tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "::error::Configure the HOMEBREW_TAP_TOKEN repository secret with write access to Rossonerian/homebrew-tap."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Rossonerian/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Update Homebrew formula
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          python3 scripts/update_homebrew_formula.py "$TAG" artifacts/SHA256SUMS.txt homebrew-tap/Formula/office_mode.rb
+          git -C homebrew-tap diff --check
 
       - name: Publish GitHub Release
         env:
@@ -173,10 +227,22 @@ jobs:
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt artifacts/office_mode.json --clobber
             gh release edit "$TAG" --title "office_mode $TAG" --notes-file release-notes.md
           else
-            gh release create "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt \
+            gh release create "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt artifacts/office_mode.json \
               --title "office_mode $TAG" \
               --notes-file release-notes.md
+          fi
+
+      - name: Commit and publish Homebrew formula
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          git -C homebrew-tap config user.name "github-actions[bot]"
+          git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C homebrew-tap add Formula/office_mode.rb
+          if ! git -C homebrew-tap diff --cached --quiet; then
+            git -C homebrew-tap commit -m "chore: update office_mode to ${TAG#v}"
+            git -C homebrew-tap push origin HEAD:main
           fi

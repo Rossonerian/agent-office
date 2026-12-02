@@ -1,8 +1,8 @@
-# office_mode v1.3.3 Release Notes
+# office_mode v1.3.2 Release Notes
 
 Pixel-art native desktop & terminal office for your AI coding agents (**Claude Code** & **Antigravity**).
 
-## What's New in v1.3.3
+## What's New in v1.3.2
 
 - **Cross-Platform Desktop Packaging:**
   - **macOS:** Release archives now bundle `Agent Office.app` (`Contents/MacOS/office-desktop`, `Info.plist`, `Resources/assets`), installed automatically to `~/Applications/` (or `/Applications/` with `sudo`) by `install.sh`.
@@ -30,18 +30,18 @@ brew install Rossonerian/tap/office_mode
 
 ### macOS / Linux (`sudo` system install)
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh | sudo sh
 ```
 (Omit `sudo` to install into `~/.local/bin`, `~/.local/share/applications/`, and `~/Applications/` instead.)
 
 ### Windows (PowerShell)
 ```powershell
-irm https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.ps1 | iex
 ```
 
 ### Windows (Scoop)
 ```powershell
-scoop install https://raw.githubusercontent.com/Rossonerian/office_mode/main/packaging/scoop/office_mode.json
+scoop install https://raw.githubusercontent.com/Rossonerian/agent-office/main/packaging/scoop/office_mode.json
 ```
 
 ## Quickstart

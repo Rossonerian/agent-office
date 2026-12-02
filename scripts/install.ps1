@@ -1,6 +1,6 @@
 # Windows PowerShell installer for office_mode
 # Usage:
-#   irm https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.ps1 | iex
 # Or with parameters:
 #   .\install.ps1 -Version v1.0.0
 #   .\install.ps1 -Uninstall
@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo = "Rossonerian/office_mode"
+$Repo = "Rossonerian/agent-office"
 $Target = "x86_64-pc-windows-msvc"
 $StartMenuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "Agent Office.lnk"
 

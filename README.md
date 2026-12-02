@@ -2,8 +2,8 @@
 
 A pixel-art **native desktop app** (`office-desktop`) and **terminal office** (`office` / `office_mode`) for your AI coding agents ([**Claude Code**](https://docs.anthropic.com/en/docs/claude-code) and **Antigravity**).
 
-[![Latest Release](https://img.shields.io/github/v/release/Rossonerian/office_mode?label=release&style=flat-square)](https://github.com/Rossonerian/office_mode/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/Rossonerian/office_mode/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Rossonerian/office_mode/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Rossonerian/agent-office?label=release&style=flat-square)](https://github.com/Rossonerian/agent-office/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Rossonerian/agent-office/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Rossonerian/agent-office/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms: macOS | Linux | Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey?style=flat-square)](#install)
 
@@ -61,7 +61,7 @@ brew install Rossonerian/tap/office_mode
 ### Scoop (Windows)
 
 ```powershell
-scoop install https://raw.githubusercontent.com/Rossonerian/office_mode/main/packaging/scoop/office_mode.json
+scoop install https://raw.githubusercontent.com/Rossonerian/agent-office/main/packaging/scoop/office_mode.json
 ```
 
 ### Install Script (macOS & Linux)
@@ -69,13 +69,13 @@ scoop install https://raw.githubusercontent.com/Rossonerian/office_mode/main/pac
 User-local install (`~/.local/bin` and `~/.local/share/office_mode/assets`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh | sh
 ```
 
 System-wide install (`/usr/local/bin` and `/usr/local/share/office_mode/assets`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh | sudo sh
 ```
 
 Both verify SHA-256 against `SHA256SUMS.txt` and install `office`, `office_mode`, `office-hook`, and `office-desktop`, along with `Agent Office.app` (`~/Applications` or `/Applications` on macOS) or `office-desktop.desktop` (`~/.local/share/applications` or `/usr/local/share/applications` on Linux).
@@ -83,7 +83,7 @@ Both verify SHA-256 against `SHA256SUMS.txt` and install `office`, `office_mode`
 ### Install Script (Windows PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.ps1 | iex
 ```
 
 Installs `office.exe`, `office_mode.cmd`, `office-hook.exe`, `office-desktop.exe`, `Launch Agent Office.cmd`, and bundled `assets\` into `%LOCALAPPDATA%\office_mode`, verifies SHA-256, adds the directory to your User `PATH`, and creates an **Agent Office** Start Menu shortcut when run interactively.
@@ -287,7 +287,7 @@ scoop uninstall office_mode
 
 ```sh
 office install-hooks --uninstall
-curl -fsSL https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh | sh -s -- --uninstall
 ```
 
 *(Add `sudo` before `sh` if installed system-wide.)*
@@ -296,7 +296,7 @@ curl -fsSL https://raw.githubusercontent.com/Rossonerian/office_mode/main/script
 
 ```powershell
 office install-hooks --uninstall
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Rossonerian/office_mode/main/scripts/install.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.ps1))) -Uninstall
 ```
 
 ### Cargo
