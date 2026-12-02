@@ -431,7 +431,9 @@ pub fn session_costs(scene: &Scene, n: usize) -> Vec<(String, f64)> {
     };
     let mut by_root: BTreeMap<AgentId, f64> = BTreeMap::new();
     for a in scene.agents.values() {
-        *by_root.entry(root_of(&a.id)).or_default() += a.cost_usd;
+        if let Some(cost) = a.cost_usd {
+            *by_root.entry(root_of(&a.id)).or_default() += cost;
+        }
     }
     let mut v: Vec<(String, f64)> = by_root
         .into_iter()

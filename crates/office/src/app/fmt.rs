@@ -77,6 +77,14 @@ pub fn fmt_cost_short(usd: f64) -> String {
     }
 }
 
+pub fn fmt_cost_optional(usd: Option<f64>) -> String {
+    usd.map(fmt_cost).unwrap_or_else(|| "unknown".into())
+}
+
+pub fn fmt_cost_short_optional(usd: Option<f64>) -> String {
+    usd.map(fmt_cost_short).unwrap_or_else(|| "n/a".into())
+}
+
 /// Height of the Selected Agent Inspector strip based on inner sidebar height.
 pub fn inspector_height(inner_h: u16, has_selected: bool) -> u16 {
     if !has_selected || inner_h < 6 {
@@ -353,6 +361,13 @@ mod tests {
         assert_eq!(fmt_cost_short(12.34), "12.3");
         assert_eq!(fmt_cost_short(123.4), "123");
         assert_eq!(fmt_cost(1.5), "$1.50");
+    }
+
+    #[test]
+    fn unknown_cost_is_not_formatted_as_zero() {
+        assert_eq!(fmt_cost_optional(None), "unknown");
+        assert_eq!(fmt_cost_short_optional(None), "n/a");
+        assert_eq!(fmt_cost_optional(Some(1.5)), "$1.50");
     }
 
     #[test]

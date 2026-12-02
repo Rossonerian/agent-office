@@ -625,7 +625,7 @@ fn decode_antigravity(p: &Value, hook_event: Option<&str>, _request_id: Option<S
                             tokens_out: to,
                             tokens_cache_read: cr,
                             tokens_cache_write: 0,
-                            cost_usd: 0.0,
+                            cost_usd: None,
                             context_pct: None,
                             model: um,
                         },
@@ -641,7 +641,7 @@ fn decode_antigravity(p: &Value, hook_event: Option<&str>, _request_id: Option<S
                     at,
                     src,
                     EventKind::Handoff {
-                        from: id,
+                        from: id.clone(),
                         to: None,
                         kind: ReportKind::Result,
                         title: reports::title_of(&body, 60),
@@ -650,6 +650,7 @@ fn decode_antigravity(p: &Value, hook_event: Option<&str>, _request_id: Option<S
                     },
                 ));
             }
+            out.push(ev(at, src, EventKind::Gone { id }));
         }
         "SessionEnd" => out.push(ev(at, src, EventKind::Gone { id })),
         _ => {}
@@ -805,6 +806,77 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_stop_and_session_end_retire_separate_agents_on_shared_workspace() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut reducer = office_core::Reducer::new();
+        let route_agent = |at_ms, id: &str, pid: u32| Event {
+            at_ms,
+            source: SourceKind::AgyRouter,
+            kind: EventKind::AgentSeen {
+                id: id.into(),
+                kind: AgentKind::Agy,
+                label: Some("worker".into()),
+                parent: None,
+                cwd: Some(cwd.clone()),
+                role: Some("worker".into()),
+                model: Some("gemini".into()),
+                slot: Some(1),
+                pid: Some(pid),
+                resume_id: None,
+            },
+        };
+        reducer.apply(route_agent(1, "agy:42", 42));
+        reducer.apply(route_agent(2, "agy:43", 43));
+        reducer.apply(Event { at_ms: 2, source: SourceKind::AgyRouter, kind: EventKind::State {
+            id: "agy:42".into(),
+            state: AgentState::Thinking,
+            activity: None,
+        }});
+
+        let tool = serde_json::json!({
+            "source": "antigravity",
+            "hook_event": "PreToolUse",
+            "payload": {
+                "conversationId": "conv-123",
+                "workspacePaths": [cwd.clone()],
+                "toolCall": { "name": "Read", "args": { "path": "/work/my-proj/main.rs" } }
+            }
+        }).to_string();
+        for event in decode_line(&tool, 3) {
+            reducer.apply(event);
+        }
+        // Both routed calls share the cwd; the hook has no verified router process id.
+        let line = serde_json::json!({
+            "source": "antigravity",
+            "hook_event": "Stop",
+            "payload": { "conversationId": "conv-123", "workspacePaths": [cwd.clone()] }
+        }).to_string();
+        for event in decode_line(&line, 4) {
+            reducer.apply(event);
+        }
+
+        let session_end = serde_json::json!({
+            "source": "antigravity",
+            "hook_event": "SessionEnd",
+            "payload": { "conversationId": "conv-456", "workspacePaths": [cwd] }
+        }).to_string();
+        for event in decode_line(&session_end, 5) {
+            reducer.apply(event);
+        }
+
+        assert_eq!(reducer.scene().agents.len(), 4);
+        assert_eq!(reducer.scene().agents["ag:conv-123"].tool_calls, 1);
+        assert_eq!(reducer.scene().agents["ag:conv-123"].state, AgentState::Leaving);
+        assert_eq!(reducer.scene().agents["agy:42"].state, AgentState::Thinking);
+        assert_eq!(reducer.scene().agents["ag:conv-456"].state, AgentState::Leaving);
+        for id in ["agy:42", "agy:43"] {
+            reducer.apply(Event { at_ms: 6, source: SourceKind::AgyRouter, kind: EventKind::Gone { id: id.into() } });
+        }
+        reducer.sweep(6 + office_core::reducer::LEAVE_MS + 1);
+        assert!(reducer.scene().agents.is_empty());
+    }
+
+    #[test]
     fn decodes_antigravity_camel_case_events() {
         // PreInvocation with conversationId, workspacePaths, lastUserInput, modelName
         let pre_inv = r#"{"source":"antigravity","hook_event":"PreInvocation","payload":{"conversationId":"conv-123","workspacePaths":["/work/my-proj"],"lastUserInput":"fix the login bug","modelName":"gemini-4-neon-high"}}"#;
@@ -861,9 +933,11 @@ mod tests {
         })
         .to_string();
         let evs = decode_line(&stop, 14);
-        assert_eq!(kinds(&evs), vec!["AgentSeen", "State", "Usage", "Handoff"]);
+        assert_eq!(kinds(&evs), vec!["AgentSeen", "State", "Usage", "Handoff", "Gone"]);
         assert!(matches!(&evs[0].kind, EventKind::AgentSeen { model: None, .. }));
         assert!(matches!(&evs[1].kind, EventKind::State { state: AgentState::Idle, .. }));
+        let usage = serde_json::to_value(&evs[2].kind).unwrap();
+        assert_eq!(usage["Usage"]["cost_usd"], Value::Null);
         assert!(matches!(
             &evs[2].kind,
             EventKind::Usage { id, tokens_in: 100, tokens_out: 40, tokens_cache_read: 500, model: Some(m), .. }

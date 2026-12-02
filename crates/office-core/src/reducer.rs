@@ -100,7 +100,7 @@ fn new_agent(id: &str, kind: AgentKind, parent: Option<AgentId>, at: u64) -> Age
         tokens_out: 0,
         tokens_cache_read: 0,
         tokens_cache_write: 0,
-        cost_usd: 0.0,
+        cost_usd: Some(0.0),
         context_pct: None,
         rss_mb: None,
         tool_calls: 0,
@@ -159,8 +159,6 @@ pub struct Reducer {
     retired: BTreeMap<AgentId, u64>,
     /// cwd -> canonical cwd, so `fs::canonicalize` never runs repeatedly on the hot path.
     canon_cache: std::cell::RefCell<BTreeMap<String, String>>,
-    /// Standalone `ag:<sid>` ids folded into a live `agy:<pid>` (later events are redirected).
-    aliases: BTreeMap<AgentId, AgentId>,
     /// Parent and label of recently removed agents (a late report still finds its recipient).
     gone_info: BTreeMap<AgentId, (Option<AgentId>, String)>,
     next_report_id: u64,
@@ -181,7 +179,6 @@ fn cap_text(s: String, n: usize) -> String {
 }
 
 const MAX_CANON_CACHE: usize = 256;
-const MAX_ALIASES: usize = 256;
 
 impl Reducer {
     fn label_of(&self, id: &str) -> String {
@@ -490,54 +487,6 @@ impl Reducer {
         pc.starts_with(pcanon) || pcanon.starts_with(pc)
     }
 
-    /// Redirect events for a folded `ag:<sid>` to its `agy:<pid>`; fold a late-arriving `ag:<sid>`
-    /// into a unique live `agy:<pid>` with the same cwd.
-    fn remap(&mut self, kind: &mut EventKind) {
-        let late_ag = match &*kind {
-            EventKind::AgentSeen { id, cwd: Some(cwd), .. } if id.starts_with("ag:") && !self.aliases.contains_key(id.as_str()) => {
-                Some((id.clone(), self.canon(cwd)))
-            }
-            _ => None,
-        };
-        if let Some((ag_id, canon)) = late_ag {
-            if let Some(target) = self.unique_live_by_cwd("agy:", None, &canon) {
-                if self.aliases.len() >= MAX_ALIASES {
-                    self.aliases.pop_first();
-                }
-                self.aliases.insert(ag_id, target);
-            }
-        }
-        let id_ref: Option<&mut AgentId> = match kind {
-            EventKind::AgentSeen { id, .. }
-            | EventKind::State { id, .. }
-            | EventKind::ToolStart { id, .. }
-            | EventKind::ToolEnd { id, .. }
-            | EventKind::Usage { id, .. }
-            | EventKind::Resources { id, .. }
-            | EventKind::PermissionRequested { id, .. }
-            | EventKind::PermissionResolved { id, .. }
-            | EventKind::QuestionRequested { id, .. }
-            | EventKind::QuestionResolved { id, .. }
-            | EventKind::Verdict { id, .. }
-            | EventKind::Failure { id, .. }
-            | EventKind::Gone { id } => Some(id),
-            _ => None,
-        };
-        let Some(id) = id_ref else { return };
-        let Some(target) = self.aliases.get(id.as_str()).cloned() else { return };
-        let Some(t) = self.scene.agents.get(&target) else {
-            self.aliases.remove(id.as_str());
-            return;
-        };
-        let target_kind = t.kind;
-        *id = target;
-        if let EventKind::AgentSeen { kind: k, label, parent, .. } = kind {
-            *k = target_kind;
-            *label = None;
-            *parent = None;
-        }
-    }
-
     pub fn new() -> Self {
         Self::default()
     }
@@ -567,7 +516,7 @@ impl Reducer {
         let (mut t, mut c) = (self.retired_tokens, self.retired_cost);
         for a in self.scene.agents.values() {
             t += a.tokens_shown();
-            c += a.cost_usd;
+            c += a.cost_usd.unwrap_or_default();
         }
         self.scene.total_tokens = t;
         self.scene.total_cost_usd = c;
@@ -682,8 +631,7 @@ impl Reducer {
     }
 
     /// Apply one event. Returns true if the scene changed.
-    pub fn apply(&mut self, mut ev: Event) -> bool {
-        self.remap(&mut ev.kind);
+    pub fn apply(&mut self, ev: Event) -> bool {
         let at = ev.at_ms;
         self.scene.now_ms = self.scene.now_ms.max(at);
         let alerts = self.detector.observe(&ev, &self.scene);
@@ -700,19 +648,10 @@ impl Reducer {
                     self.retired.remove(&id);
                 }
 
-                // agy:<pid> reconciliation with standalone ag:<sid> and parent inference
-                let mut merged_ag: Option<Agent> = None;
+                // Router calls and Antigravity hook sessions have no verified shared identity.
                 let mut inferred_parent = parent;
                 if let (true, Some(raw_cwd)) = (id.starts_with("agy:"), cwd.as_ref()) {
                     let canon = self.canon(raw_cwd);
-                    if let Some(ag_id) = self.unique_live_by_cwd("ag:", None, &canon) {
-                        self.leaving_since.remove(&ag_id);
-                        merged_ag = self.scene.agents.remove(&ag_id);
-                        if self.aliases.len() >= MAX_ALIASES {
-                            self.aliases.pop_first();
-                        }
-                        self.aliases.insert(ag_id, id.clone());
-                    }
                     if inferred_parent.is_none() {
                         inferred_parent = self
                             .relay_sub_for(&id, role.as_deref(), &canon)
@@ -728,7 +667,6 @@ impl Reducer {
                 let revive = self.scene.agents.get(&id).map(|a| a.state == AgentState::Leaving).unwrap_or(false);
 
                 let effective_parent = inferred_parent
-                    .or_else(|| merged_ag.as_ref().and_then(|m| m.parent.clone()))
                     .or_else(|| self.scene.agents.get(&id).and_then(|a| a.parent.clone()));
                 let disambiguated_label = if kind == AgentKind::ClaudeSub {
                     label.map(|l| self.disambiguate_sub_label(&id, effective_parent.as_deref(), &l))
@@ -739,32 +677,6 @@ impl Reducer {
                 let a = self.scene.agents.get_mut(&id).expect("present");
                 a.kind = kind;
                 a.last_event_ms = a.last_event_ms.max(at);
-                if let Some(m) = merged_ag {
-                    a.started_ms = a.started_ms.min(m.started_ms);
-                    a.tokens_in += m.tokens_in;
-                    a.tokens_out += m.tokens_out;
-                    a.tokens_cache_read += m.tokens_cache_read;
-                    a.tokens_cache_write += m.tokens_cache_write;
-                    a.cost_usd += m.cost_usd;
-                    if a.context_pct.is_none() {
-                        a.context_pct = m.context_pct;
-                    }
-                    a.tool_calls += m.tool_calls;
-                    a.tool_failures += m.tool_failures;
-                    if a.activity.is_empty() {
-                        a.activity = m.activity;
-                    }
-                    if a.current_tool.is_none() {
-                        a.current_tool = m.current_tool;
-                    }
-                    if a.last_tool.is_none() {
-                        a.last_tool = m.last_tool;
-                        a.last_tool_ok = m.last_tool_ok;
-                    }
-                    if a.state == AgentState::Arriving {
-                        a.state = m.state;
-                    }
-                }
                 if let Some(v) = disambiguated_label {
                     a.label = v;
                 }
@@ -1145,7 +1057,7 @@ impl Reducer {
             }
             if let Some(a) = self.scene.agents.remove(&id) {
                 self.retired_tokens += a.tokens_shown();
-                self.retired_cost += a.cost_usd;
+                self.retired_cost += a.cost_usd.unwrap_or_default();
             }
             self.cascade_leaving(&id, now_ms);
             self.scene.verdicts.remove(&id);
@@ -1272,7 +1184,7 @@ mod tests {
             tokens_out: o,
             tokens_cache_read: 1_000_000,
             tokens_cache_write: 0,
-            cost_usd: c,
+            cost_usd: Some(c),
             context_pct: Some(10.0),
             model: None,
         };
@@ -1288,6 +1200,52 @@ mod tests {
         assert!(!r.scene().agents.contains_key("cc:a"));
         assert_eq!(r.scene().total_tokens, 270);
         assert!((r.scene().total_cost_usd - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unknown_usage_cost_is_not_added_to_cost_totals() {
+        let mut r = Reducer::new();
+        r.apply(ev(1, seen("cc:known", None, None)));
+        r.apply(ev(1, EventKind::AgentSeen {
+            id: "ag:unknown".into(),
+            kind: AgentKind::Other,
+            label: Some("ag·project".into()),
+            parent: None,
+            cwd: None,
+            role: None,
+            model: Some("gemini".into()),
+            slot: None,
+            pid: None,
+            resume_id: Some("unknown".into()),
+        }));
+        r.apply(ev(2, EventKind::Usage {
+            id: "cc:known".into(),
+            tokens_in: 10,
+            tokens_out: 2,
+            tokens_cache_read: 0,
+            tokens_cache_write: 0,
+            cost_usd: Some(0.75),
+            context_pct: None,
+            model: None,
+        }));
+        r.apply(Event {
+            at_ms: 3,
+            source: SourceKind::AgyHook,
+            kind: EventKind::Usage {
+                id: "ag:unknown".into(),
+                tokens_in: 20,
+                tokens_out: 3,
+                tokens_cache_read: 0,
+                tokens_cache_write: 0,
+                cost_usd: None,
+                context_pct: None,
+                model: Some("gemini".into()),
+            },
+        });
+
+        assert_eq!(r.scene().agents["ag:unknown"].cost_usd, None);
+        assert_eq!(r.scene().total_tokens, 35);
+        assert!((r.scene().total_cost_usd - 0.75).abs() < 1e-9);
     }
 
     #[test]
@@ -1388,7 +1346,7 @@ mod tests {
                 tokens_out: 1,
                 tokens_cache_read: 0,
                 tokens_cache_write: 0,
-                cost_usd: c,
+                cost_usd: Some(c),
                 context_pct: None,
                 model: None,
             }));
@@ -1481,7 +1439,7 @@ mod tests {
             tokens_out: 50,
             tokens_cache_read: 0,
             tokens_cache_write: 0,
-            cost_usd: 0.1,
+            cost_usd: Some(0.1),
             context_pct: None,
             model: None,
         })));
@@ -1526,7 +1484,7 @@ mod tests {
                 tokens_out: 5,
                 tokens_cache_read: 0,
                 tokens_cache_write: 0,
-                cost_usd: 0.01,
+                cost_usd: Some(0.01),
                 context_pct: None,
                 model: None,
             },
@@ -1601,7 +1559,7 @@ mod tests {
             tokens_out: 5,
             tokens_cache_read: 0,
             tokens_cache_write: 0,
-            cost_usd: 0.01,
+            cost_usd: Some(0.01),
             context_pct: None,
             model: None,
         }));
@@ -1663,7 +1621,7 @@ mod tests {
     }
 
     #[test]
-    fn ag_reconciles_into_agy_and_infers_parent() {
+    fn ag_hook_keeps_separate_identity_from_agy_and_infers_parent() {
         let mut r = Reducer::new();
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         r.apply(ev(0, seen("cc:p1", Some("p1"), Some(&cwd))));
@@ -1692,14 +1650,15 @@ mod tests {
             pid: Some(999),
             resume_id: None,
         }));
-        assert!(!r.scene().agents.contains_key("ag:sess1"));
+        let hook = &r.scene().agents["ag:sess1"];
+        assert_eq!(hook.tool_calls, 1);
         let agy = &r.scene().agents["agy:999"];
         assert_eq!(agy.parent.as_deref(), Some("cc:p1"));
-        assert_eq!(agy.tool_calls, 1);
+        assert_eq!(agy.tool_calls, 0);
     }
 
     #[test]
-    fn late_ag_hook_folds_into_existing_agy() {
+    fn late_ag_hook_keeps_separate_identity_from_existing_agy() {
         let mut r = Reducer::new();
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let agy = |id: &str, kind: AgentKind| EventKind::AgentSeen {
@@ -1717,9 +1676,9 @@ mod tests {
         r.apply(ev(0, agy("agy:7", AgentKind::Agy)));
         r.apply(ev(10, agy("ag:late", AgentKind::Other)));
         r.apply(ev(20, EventKind::ToolStart { id: "ag:late".into(), tool: "Read".into(), summary: "x".into() }));
-        assert!(!r.scene().agents.contains_key("ag:late"));
+        assert_eq!(r.scene().agents["ag:late"].tool_calls, 1);
         assert_eq!(r.scene().agents["agy:7"].kind, AgentKind::Agy);
-        assert_eq!(r.scene().agents["agy:7"].tool_calls, 1);
+        assert_eq!(r.scene().agents["agy:7"].tool_calls, 0);
     }
 
     #[test]

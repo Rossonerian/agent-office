@@ -65,7 +65,7 @@ pub struct Agent {
     /// Input tokens written to the prompt cache.
     #[serde(default)]
     pub tokens_cache_write: u64,
-    pub cost_usd: f64,
+    pub cost_usd: Option<f64>,
     pub context_pct: Option<f32>,
     pub rss_mb: Option<u32>,
     pub tool_calls: u32,
