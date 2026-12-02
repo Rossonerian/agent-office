@@ -214,7 +214,7 @@ impl Tailer {
                     tokens_out: t.tokens_out,
                     tokens_cache_read: t.tokens_cache_read,
                     tokens_cache_write: t.tokens_cache_write,
-                    cost_usd: t.cost,
+                    cost_usd: Some(t.cost),
                     context_pct: t.context_pct,
                     model: t.model.clone(),
                 }));
@@ -576,7 +576,9 @@ mod tests {
         assert!(!seen.iter().any(|s| s.ends_with("/ab")));
         let usage = |evs: &[Event], who: &str| {
             evs.iter().find_map(|e| match &e.kind {
-                EventKind::Usage { id, tokens_in, tokens_out, cost_usd, .. } if id == who => Some((*tokens_in, *tokens_out, *cost_usd)),
+                EventKind::Usage { id, tokens_in, tokens_out, cost_usd: Some(cost_usd), .. } if id == who => {
+                    Some((*tokens_in, *tokens_out, *cost_usd))
+                }
                 _ => None,
             })
         };

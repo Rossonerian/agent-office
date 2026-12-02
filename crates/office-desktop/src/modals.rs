@@ -506,7 +506,7 @@ impl CreditsModal {
             .resizable(true)
             .default_width(420.0)
             .show(ctx, |ui| {
-                let live_sum: f64 = scene.agents.values().map(|a| a.cost_usd).sum();
+                let live_sum: f64 = scene.agents.values().filter_map(|a| a.cost_usd).sum();
                 let spend = if scene.credits.today_cost_usd > 0.0 {
                     scene.credits.today_cost_usd
                 } else {
@@ -539,19 +539,30 @@ impl CreditsModal {
                 }
                 ui.separator();
                 card_frame(ui, Some("Per-model breakdown"), |ui| {
-                    let mut by_model: std::collections::BTreeMap<&str, (usize, f64)> =
+                    let mut by_model: std::collections::BTreeMap<&str, (usize, f64, bool)> =
                         std::collections::BTreeMap::new();
                     for a in scene.agents.values() {
                         let m = a.model.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown");
-                        let e = by_model.entry(m).or_insert((0, 0.0));
+                        let e = by_model.entry(m).or_insert((0, 0.0, false));
                         e.0 += 1;
-                        e.1 += a.cost_usd;
+                        if let Some(cost) = a.cost_usd {
+                            e.1 += cost;
+                        } else {
+                            e.2 = true;
+                        }
                     }
                     if by_model.is_empty() {
                         ui.label(RichText::new("No active model sessions.").italics().color(theme::TEXT_MUTED));
                     } else {
-                        for (m, (cnt, cost)) in by_model {
-                            ui.label(format!("  {m} ({cnt}x): ${cost:.2}"));
+                        for (m, (cnt, cost, has_unknown)) in by_model {
+                            let cost = if has_unknown && cost == 0.0 {
+                                "unknown".to_string()
+                            } else if has_unknown {
+                                format!("${cost:.2} + unknown")
+                            } else {
+                                format!("${cost:.2}")
+                            };
+                            ui.label(format!("  {m} ({cnt}x): {cost}"));
                         }
                     }
                 });

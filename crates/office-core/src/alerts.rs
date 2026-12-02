@@ -120,7 +120,7 @@ impl Detector {
                     ));
                 }
             }
-            EventKind::Usage { id, cost_usd, .. } => {
+            EventKind::Usage { id, cost_usd: Some(cost_usd), .. } => {
                 // fire once per multiple crossed: $50, $100, $150, …
                 let step = self.cost_alert_usd;
                 let level = if step > 0.0 && cost_usd.is_finite() { (*cost_usd / step).floor() as u64 } else { 0 };

@@ -548,6 +548,7 @@ fn draw_header(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
     let tag = theme_tag(&app.mix);
     let pal = ui_palette(app);
     let badge_st = Style::new().bold().fg(pal.badge_fg).bg(pal.accent);
+    let known_cost = fmt_cost(scene.total_cost_usd);
     let mut spans = if area.width >= 105 {
         vec![
             Span::styled(" ROSSO · agent office ", badge_st),
@@ -557,7 +558,7 @@ fn draw_header(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
             Span::styled(format!("subs {s}"), Style::new().fg(kind_color(AgentKind::ClaudeSub))),
             Span::raw(" · "),
             Span::styled(format!("agy {g}"), Style::new().fg(kind_color(AgentKind::Agy))),
-            Span::raw(format!(")  │ tokens {} (excl. cache reads)  │ {}", fmt_tokens(scene.total_tokens), fmt_cost(scene.total_cost_usd))),
+            Span::raw(format!(")  │ tokens {} (excl. cache reads)  │ known cost {known_cost}", fmt_tokens(scene.total_tokens))),
             Span::styled(format!("  │ [{tag}]"), Style::new().fg(Color::DarkGray)),
         ]
     } else {
@@ -569,7 +570,7 @@ fn draw_header(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
             Span::styled(format!("{s}s"), Style::new().fg(kind_color(AgentKind::ClaudeSub))),
             Span::raw("/"),
             Span::styled(format!("{g}g"), Style::new().fg(kind_color(AgentKind::Agy))),
-            Span::raw(format!(") │ {} │ {}", fmt_tokens(scene.total_tokens), fmt_cost(scene.total_cost_usd))),
+            Span::raw(format!(") │ {} │ known cost {known_cost}", fmt_tokens(scene.total_tokens))),
             Span::styled(format!(" [{tag}]"), Style::new().fg(Color::DarkGray)),
         ]
     };
@@ -618,7 +619,7 @@ pub fn status_strip(app: &App, scene: &Scene) -> Vec<Span<'static>> {
         Span::styled(" · ", dim),
         Span::styled(format!("✉ {unread}"), Style::new().fg(if unread > 0 { Color::Yellow } else { Color::DarkGray }).bold()),
         Span::styled(" · ", dim),
-        Span::styled(fmt_cost(scene.total_cost_usd), Style::new().fg(Color::Gray)),
+        Span::styled(format!("known cost {}", fmt_cost(scene.total_cost_usd)), Style::new().fg(Color::Gray)),
         Span::styled(" · ", dim),
         Span::styled(router, Style::new().fg(rc)),
     ]
@@ -1293,7 +1294,7 @@ fn draw_stats(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: u
             _ => "  collecting…".into(),
         };
         let [l, sp] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(a);
-        f.render_widget(Paragraph::new(trunc(&format!("cost 30m  now {}{delta}", fmt_cost(scene.total_cost_usd)), w)).style(Style::new().fg(Color::Gray)), l);
+        f.render_widget(Paragraph::new(trunc(&format!("known cost 30m  now {}{delta}", fmt_cost(scene.total_cost_usd)), w)).style(Style::new().fg(Color::Gray)), l);
         f.render_widget(Sparkline::default().data(&series).style(Style::new().fg(Color::Yellow)), sp);
     }
     if has_active {
@@ -1363,7 +1364,7 @@ pub fn agent_cells(a: &Agent, depth: usize, now_ms: u64) -> [String; 6] {
         state_short(a.state).to_string(),
         fmt_elapsed_short(now_ms.saturating_sub(a.started_ms)),
         fmt_tokens(a.tokens_shown()),
-        fmt_cost_short(a.cost_usd),
+        fmt_cost_short_optional(a.cost_usd),
     ]
 }
 
@@ -1803,7 +1804,7 @@ pub fn detail_lines(app: &App, a: &Agent, scene: &Scene, now_ms: u64) -> Vec<Lin
                 fmt_tokens(a.tokens_out)
             ),
         ),
-        kv("cost", fmt_cost(a.cost_usd)),
+        kv("cost", fmt_cost_optional(a.cost_usd)),
         kv(
             "context",
             a.context_pct.map(|p| format!("[{}] {p:.0}%", ctx_bar(p, 10))).unwrap_or_else(|| "-".into()),
@@ -2682,7 +2683,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             ])
             .areas(inner);
 
-            let live_sum: f64 = scene.agents.values().map(|a| a.cost_usd).sum();
+            let live_sum: f64 = scene.agents.values().filter_map(|a| a.cost_usd).sum();
             let spend = if scene.credits.today_cost_usd > 0.0 { scene.credits.today_cost_usd } else { live_sum };
             let budget = if scene.credits.daily_budget_usd > 0.0 { scene.credits.daily_budget_usd } else { 20.0 };
             let pct = ((spend / budget) * 100.0).clamp(0.0, 100.0) as u16;
@@ -2722,7 +2723,9 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
                 let m = a.model.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown");
                 let e = by_model.entry(m).or_insert((0, 0.0));
                 e.0 += 1;
-                e.1 += a.cost_usd;
+                if let Some(cost) = a.cost_usd {
+                    e.1 += cost;
+                }
             }
             let mut m_lines = vec![Line::from(Span::styled("Per-model breakdown:", Style::new().bold()))];
             if by_model.is_empty() {
@@ -2940,6 +2943,22 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_cost_is_labeled_as_known_subtotal() {
+        let (mut app, mut scene) = test_app();
+        scene.total_cost_usd = 0.0;
+        for agent in scene.agents.values_mut() {
+            agent.cost_usd = None;
+        }
+        let mut office = OfficeCtx::new(None, None);
+        let s = render(&mut app, &scene, &mut office, 140, 40);
+        assert!(s.contains("known cost $0.00"), "{s}");
+
+        app.side_tab = SideTab::Stats;
+        let s = render(&mut app, &scene, &mut office, 140, 40);
+        assert!(s.contains("known cost 30m") && s.contains("now $0.00"), "{s}");
+    }
+
+    #[test]
     fn jobs_and_activity_tabs_render() {
         let (mut app, mut scene) = test_app();
         for (id, at, title, from, to) in [
@@ -2972,8 +2991,8 @@ mod tests {
     fn header_status_strip_shows_when_wide() {
         let (mut app, scene) = test_app();
         let mut office = OfficeCtx::new(None, None);
-        let s = render(&mut app, &scene, &mut office, 180, 30);
-        assert!(s.contains("● 3 active · ✉ 0 · $1.23 · router 2/3"), "{s}");
+        let s = render(&mut app, &scene, &mut office, 220, 30);
+        assert!(s.contains("● 3 active · ✉ 0 · known cost $1.23 · router 2/3"), "{s}");
         let s = render(&mut app, &scene, &mut office, 120, 30);
         assert!(!s.contains("router 2/3"), "too narrow for the strip:\n{s}");
     }

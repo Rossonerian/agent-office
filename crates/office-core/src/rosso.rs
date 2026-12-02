@@ -252,7 +252,7 @@ mod tests {
             tokens_out: 0,
             tokens_cache_read: 0,
             tokens_cache_write: 0,
-            cost_usd: 0.0,
+            cost_usd: Some(0.0),
             context_pct: None,
             rss_mb: None,
             tool_calls: 0,

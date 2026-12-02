@@ -768,7 +768,7 @@ pub mod testutil {
             tokens_out: 0,
             tokens_cache_read: 0,
             tokens_cache_write: 0,
-            cost_usd: 0.0,
+            cost_usd: Some(0.0),
             context_pct: None,
             rss_mb: None,
             tool_calls: 0,
@@ -798,7 +798,7 @@ pub mod testutil {
         dice.activity = "Read src/main.rs".into();
         dice.tokens_in = 9_000;
         dice.tokens_out = 1_000;
-        dice.cost_usd = 1.0;
+        dice.cost_usd = Some(1.0);
         let mut sub = agent("cc-sub:dice/1", AgentKind::ClaudeSub, Some("cc:dice"));
         sub.label = "Explore".into();
         sub.role = Some("Explore".into());
@@ -821,7 +821,7 @@ pub mod testutil {
         agy.started_ms = 50_000;
         agy.state = AgentState::Typing;
         agy.tokens_in = 5_100;
-        agy.cost_usd = 0.23;
+        agy.cost_usd = Some(0.23);
         let mut s = scene_with(vec![dice, sub, office, agy]);
         s.total_tokens = 15_100;
         s.total_cost_usd = 1.23;

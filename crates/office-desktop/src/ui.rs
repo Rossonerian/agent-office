@@ -1100,7 +1100,7 @@ fn draw_top_toolbar(
                     let cost = fmt::fmt_cost(scene.total_cost_usd);
                     let tokens = fmt::fmt_tokens(scene.total_tokens);
                     ui.label(
-                        RichText::new(format!("{} agents · {} tok · {}", scene.agents.len(), tokens, cost))
+                        RichText::new(format!("{} agents · {} tok · known cost {}", scene.agents.len(), tokens, cost))
                             .monospace()
                             .size(12.0)
                             .color(theme::TEXT_SECONDARY),
@@ -1115,7 +1115,7 @@ fn draw_top_toolbar(
                     let spend = if scene.credits.today_cost_usd > 0.0 {
                         scene.credits.today_cost_usd
                     } else {
-                        scene.agents.values().map(|a| a.cost_usd).sum()
+                        scene.agents.values().filter_map(|a| a.cost_usd).sum()
                     };
                     let quota_col = if scene.credits.quota_exhausted {
                         theme::STATUS_ERROR

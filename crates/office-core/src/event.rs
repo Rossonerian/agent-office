@@ -56,7 +56,7 @@ pub enum EventKind {
         tokens_cache_read: u64,
         #[serde(default)]
         tokens_cache_write: u64,
-        cost_usd: f64,
+        cost_usd: Option<f64>,
         context_pct: Option<f32>,
         #[serde(default)]
         model: Option<String>,

@@ -466,7 +466,7 @@ fn draw_agent_card(
                 ui.label(
                     RichText::new(format!(
                         "${} · {} tok",
-                        fmt::fmt_cost_short(agent.cost_usd),
+                        fmt::fmt_cost_short_optional(agent.cost_usd),
                         fmt::fmt_tokens(agent.tokens_shown())
                     ))
                     .monospace()
