@@ -199,7 +199,7 @@ pub enum Popup {
     /// One hand-off in full (brief + report); Esc goes back to the list.
     ReportView { id: u64, only: Option<AgentId>, inbox: bool },
     /// Free RAM dialog: multi-select idle/done agents and orphans to stop.
-    FreeRam { sel: usize, targets: Vec<IdleTarget>, checked: Vec<bool> },
+    FreeRam { sel: usize, targets: Vec<IdleTarget>, checked: Vec<bool>, search: String, searching: bool },
     /// Dispatch a new task or follow-up prompt to a session.
     Dispatch { field: usize, target_idx: usize, cwd: String, prompt: String, followup: Option<(AgentId, String)> },
     /// Command palette / quick actions menu.
@@ -548,7 +548,7 @@ impl App {
                     self.popup = Popup::None;
                 }
             }
-            Popup::FreeRam { sel, targets, checked } => {
+            Popup::FreeRam { sel, targets, checked, .. } => {
                 let mut keep_targets = Vec::with_capacity(targets.len());
                 let mut keep_checked = Vec::with_capacity(targets.len());
                 for (i, t) in targets.drain(..).enumerate() {
@@ -922,7 +922,7 @@ impl App {
             self.popup = Popup::None;
             self.toast("no idle killable agents", AlertLevel::Info, now_ms);
         } else {
-            self.popup = Popup::FreeRam { sel: 0, targets, checked };
+            self.popup = Popup::FreeRam { sel: 0, targets, checked, search: String::new(), searching: false };
         }
     }
 
@@ -1301,28 +1301,116 @@ impl App {
                 }
                 return Outcome::Continue;
             }
-            Popup::FreeRam { mut sel, targets, mut checked } => {
+            Popup::FreeRam { mut sel, mut targets, mut checked, mut search, mut searching } => {
+                let q = search.trim().to_ascii_lowercase();
+                let filtered_indices: Vec<usize> = targets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        q.is_empty()
+                            || t.label.to_ascii_lowercase().contains(&q)
+                            || t.id.to_ascii_lowercase().contains(&q)
+                            || t.pid.to_string().contains(&q)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if searching {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter => {
+                            searching = false;
+                            self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                        }
+                        KeyCode::Backspace => {
+                            search.pop();
+                            sel = 0;
+                            self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                        }
+                        KeyCode::Char(c) => {
+                            search.push(c);
+                            sel = 0;
+                            self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                        }
+                        _ => {
+                            self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                        }
+                    }
+                    return Outcome::Continue;
+                }
+
                 match key.code {
+                    KeyCode::Char('/') => {
+                        searching = true;
+                        self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                    }
                     KeyCode::Up | KeyCode::Char('k') => {
                         sel = sel.saturating_sub(1);
-                        self.popup = Popup::FreeRam { sel, targets, checked };
+                        self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if !targets.is_empty() {
-                            sel = (sel + 1).min(targets.len() - 1);
+                        if !filtered_indices.is_empty() {
+                            sel = (sel + 1).min(filtered_indices.len() - 1);
                         }
-                        self.popup = Popup::FreeRam { sel, targets, checked };
+                        self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
                     }
                     KeyCode::Char(' ') => {
-                        if sel < checked.len() {
-                            checked[sel] = !checked[sel];
+                        if let Some(&real_i) = filtered_indices.get(sel) {
+                            if real_i < checked.len() {
+                                checked[real_i] = !checked[real_i];
+                            }
                         }
-                        self.popup = Popup::FreeRam { sel, targets, checked };
+                        self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
                     }
                     KeyCode::Char('a') => {
-                        let all_on = checked.iter().any(|&c| !c);
-                        checked.fill(all_on);
-                        self.popup = Popup::FreeRam { sel, targets, checked };
+                        let all_on = filtered_indices.iter().any(|&i| !checked.get(i).copied().unwrap_or(false));
+                        for &i in &filtered_indices {
+                            if i < checked.len() {
+                                checked[i] = all_on;
+                            }
+                        }
+                        self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(&real_i) = filtered_indices.get(sel) {
+                            let t = targets[real_i].clone();
+                            let mut killed = false;
+                            if let Some(a) = scene.agents.get(&t.id) {
+                                let still_idle = matches!(a.state, AgentState::Idle | AgentState::Done);
+                                let has_active_child = scene.agents.values().any(|child| {
+                                    child.parent.as_deref() == Some(a.id.as_str())
+                                        && !matches!(child.state, AgentState::Idle | AgentState::Done | AgentState::Leaving)
+                                });
+                                if a.pid != Some(t.pid) || !still_idle || has_active_child {
+                                    self.toast(format!("pid {} ({}) no longer idle", t.pid, a.label), AlertLevel::Warn, now_ms);
+                                } else {
+                                    match ctl.kill_agent(a, t.pid) {
+                                        Ok(()) => {
+                                            killed = true;
+                                            self.toast(
+                                                format!("killed {} (~{} MB)", t.label, t.rss_mb),
+                                                AlertLevel::Info,
+                                                now_ms,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.toast(format!("kill pid {} failed: {e}", t.pid), AlertLevel::Critical, now_ms);
+                                        }
+                                    }
+                                }
+                            }
+                            if killed {
+                                targets.remove(real_i);
+                                if real_i < checked.len() {
+                                    checked.remove(real_i);
+                                }
+                                sel = sel.min(filtered_indices.len().saturating_sub(2));
+                            }
+                        }
+                        if targets.is_empty() {
+                            self.popup = Popup::None;
+                        } else {
+                            self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                        }
                     }
                     KeyCode::Char('r') => {
                         self.popup = Popup::None;
@@ -1398,8 +1486,19 @@ impl App {
                             self.toast("none selected", AlertLevel::Info, now_ms);
                         }
                     }
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('K') => self.popup = Popup::None,
-                    _ => {}
+                    KeyCode::Esc => {
+                        if !search.is_empty() {
+                            search.clear();
+                            sel = 0;
+                            self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                        } else {
+                            self.popup = Popup::None;
+                        }
+                    }
+                    KeyCode::Char('q') | KeyCode::Char('K') => self.popup = Popup::None,
+                    _ => {
+                        self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
+                    }
                 }
                 return Outcome::Continue;
             }

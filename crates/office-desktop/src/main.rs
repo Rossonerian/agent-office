@@ -179,6 +179,47 @@ impl DesktopApp {
         }
     }
 
+    fn kill_idle_targets(&mut self, targets: Vec<(String, u32, u32)>, now_ms: u64) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut stopped = 0usize;
+        let mut freed_mb = 0u32;
+        let mut errs: Vec<String> = Vec::new();
+        for (id, pid, rss_mb) in targets {
+            if self.state.demo {
+                let _ = self.tx.send(Event::now(
+                    SourceKind::Demo,
+                    EventKind::State {
+                        id: id.clone(),
+                        state: AgentState::Leaving,
+                        activity: Some("stopped by you".into()),
+                    },
+                ));
+                let _ = self.tx.send(Event::now(SourceKind::Demo, EventKind::Gone { id }));
+                stopped += 1;
+                freed_mb = freed_mb.saturating_add(rss_mb);
+            } else {
+                match office::sources::control::kill_agent_pid(pid) {
+                    Ok(()) => {
+                        stopped += 1;
+                        freed_mb = freed_mb.saturating_add(rss_mb);
+                    }
+                    Err(e) => errs.push(format!("pid {pid}: {e}")),
+                }
+            }
+        }
+        if errs.is_empty() {
+            self.state
+                .push_toast(AlertLevel::Info, format!("Stopped {stopped} idle agent(s) (~{freed_mb} MB freed)"), now_ms);
+        } else {
+            self.state.push_banner(
+                AlertLevel::Warn,
+                format!("Stopped {stopped} (~{freed_mb} MB); {} failed: {}", errs.len(), errs[0]),
+            );
+        }
+    }
+
     fn observe_scene_events(&mut self, now_ms: u64) {
         let (needs_you_hit, newest_boss, newest_crit) = {
             let scene = self.reducer.scene();
@@ -280,6 +321,13 @@ impl DesktopApp {
                     }
                 }
             }
+            UiAction::DismissAgent { id } => {
+                let _ = self.tx.send(Event::now(SourceKind::Demo, EventKind::Gone { id: id.clone() }));
+                if self.state.selected_agent.as_deref() == Some(id.as_str()) {
+                    self.state.selected_agent = None;
+                }
+                self.state.push_toast(AlertLevel::Info, format!("Dismissed idle agent {id}"), now_ms);
+            }
             UiAction::ResumeAgent { id } => {
                 let Some(agent) = self.reducer.scene().agents.get(&id).cloned() else {
                     return;
@@ -298,45 +346,14 @@ impl DesktopApp {
                 }
             }
             UiAction::KillIdleAgents => {
-                let targets = idle_kill_candidates(self.reducer.scene(), now_ms);
-                if targets.is_empty() {
-                    return;
-                }
-                let mut stopped = 0usize;
-                let mut freed_mb = 0u32;
-                let mut errs: Vec<String> = Vec::new();
-                for t in targets {
-                    if self.state.demo {
-                        let _ = self.tx.send(Event::now(
-                            SourceKind::Demo,
-                            EventKind::State {
-                                id: t.id.clone(),
-                                state: AgentState::Leaving,
-                                activity: Some("stopped by you".into()),
-                            },
-                        ));
-                        let _ = self.tx.send(Event::now(SourceKind::Demo, EventKind::Gone { id: t.id }));
-                        stopped += 1;
-                        freed_mb = freed_mb.saturating_add(t.rss_mb);
-                    } else {
-                        match office::sources::control::kill_agent_pid(t.pid) {
-                            Ok(()) => {
-                                stopped += 1;
-                                freed_mb = freed_mb.saturating_add(t.rss_mb);
-                            }
-                            Err(e) => errs.push(format!("pid {}: {e}", t.pid)),
-                        }
-                    }
-                }
-                if errs.is_empty() {
-                    self.state
-                        .push_toast(AlertLevel::Info, format!("Stopped {stopped} idle agent(s) (~{freed_mb} MB freed)"), now_ms);
-                } else {
-                    self.state.push_banner(
-                        AlertLevel::Warn,
-                        format!("Stopped {stopped} (~{freed_mb} MB); {} failed: {}", errs.len(), errs[0]),
-                    );
-                }
+                let targets: Vec<(String, u32, u32)> = idle_kill_candidates(self.reducer.scene(), now_ms)
+                    .into_iter()
+                    .map(|t| (t.id, t.pid, t.rss_mb))
+                    .collect();
+                self.kill_idle_targets(targets, now_ms);
+            }
+            UiAction::KillSelectedIdle(targets) => {
+                self.kill_idle_targets(targets, now_ms);
             }
             UiAction::ApplyHiddenAgents => {
                 self.renderer.set_hidden_agents(&self.state.hidden_agents);

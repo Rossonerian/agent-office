@@ -294,9 +294,19 @@ impl AgentsPanel {
                                 actions.push(UiAction::ResumeAgent { id: agent.id.clone() });
                             }
                             if let Some(pid) = agent.pid.filter(|&p| p > 1) {
-                                if ui.button("Cancel").clicked() {
+                                let is_idle = matches!(agent.state, AgentState::Idle | AgentState::Done | AgentState::Error);
+                                let clicked = if is_idle {
+                                    action_button(ui, "Kill Switch", theme::STATUS_ERROR).clicked()
+                                } else {
+                                    ui.button("Cancel").clicked()
+                                };
+                                if clicked {
                                     actions.push(UiAction::CancelAgent { id: agent.id.clone(), pid });
                                 }
+                            } else if matches!(agent.state, AgentState::Idle | AgentState::Done | AgentState::Error)
+                                && action_button(ui, "Dismiss", theme::STATUS_WAITING).clicked()
+                            {
+                                actions.push(UiAction::DismissAgent { id: agent.id.clone() });
                             }
                             if ui.button("Hide").clicked() {
                                 if !state.hidden_agents.contains(&agent.id) {

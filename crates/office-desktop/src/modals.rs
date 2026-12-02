@@ -1,7 +1,7 @@
 //! Modal dialog components (`ImportModal`, `QuestionModal`, `DispatchModal`,
 //! `SecurityModal`, `CreditsModal`, `FreeRamModal`).
 
-use crate::components::{action_button, badge, card_frame, empty_state, metric_tile, status_pill};
+use crate::components::{action_button, badge, card_frame, empty_state, metric_tile, search_bar, status_pill};
 use crate::theme;
 use crate::ui::{check_import_overwrite, persist_sounds_config, DesktopState, ImportKind, UiAction};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
@@ -595,23 +595,102 @@ impl FreeRamModal {
                 });
                 ui.add_space(theme::SPACE_SM);
 
+                search_bar(ui, &mut state.free_ram_search, "Find idle agent by name, id, or pid…");
+                ui.add_space(theme::SPACE_XS);
+
+                let q = state.free_ram_search.trim().to_ascii_lowercase();
+                let filtered: Vec<_> = cands
+                    .iter()
+                    .filter(|c| {
+                        if q.is_empty() {
+                            return true;
+                        }
+                        let label_match = scene
+                            .agents
+                            .get(&c.id)
+                            .is_some_and(|a| a.label.to_ascii_lowercase().contains(&q));
+                        label_match
+                            || c.id.to_ascii_lowercase().contains(&q)
+                            || c.pid.to_string().contains(&q)
+                    })
+                    .collect();
+
                 if cands.is_empty() {
                     empty_state(ui, "No idle kill candidates", "Active or recent agents are kept running.");
+                } else if filtered.is_empty() {
+                    empty_state(ui, "No matching idle agents", "Clear the search filter to see all candidates.");
                 } else {
-                    card_frame(ui, Some("Idle Agents"), |ui| {
-                        for c in &cands {
-                            ui.label(format!("• {} (pid {}, ~{} MB)", c.id, c.pid, c.rss_mb));
-                        }
+                    card_frame(ui, Some("Idle Agent Kill Switch"), |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Select All").clicked() {
+                                for c in &filtered {
+                                    state.free_ram_deselected.remove(&c.id);
+                                }
+                            }
+                            if ui.small_button("Select None").clicked() {
+                                for c in &filtered {
+                                    state.free_ram_deselected.insert(c.id.clone());
+                                }
+                            }
+                        });
+                        ui.add_space(theme::SPACE_XS);
+                        egui::ScrollArea::vertical()
+                            .id_salt("free_ram_idle_scroll")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for c in &filtered {
+                                    let mut checked = !state.free_ram_deselected.contains(&c.id);
+                                    let display_name = scene
+                                        .agents
+                                        .get(&c.id)
+                                        .map(|a| a.label.as_str())
+                                        .unwrap_or(c.id.as_str());
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                state.free_ram_deselected.remove(&c.id);
+                                            } else {
+                                                state.free_ram_deselected.insert(c.id.clone());
+                                            }
+                                        }
+                                        ui.label(RichText::new(display_name).strong().size(12.0));
+                                        ui.label(
+                                            RichText::new(format!("pid {} · ~{} MB", c.pid, c.rss_mb))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if action_button(ui, "Kill Switch", theme::STATUS_ERROR).clicked() {
+                                                actions.push(UiAction::KillSelectedIdle(vec![(
+                                                    c.id.clone(),
+                                                    c.pid,
+                                                    c.rss_mb,
+                                                )]));
+                                            }
+                                        });
+                                    });
+                                }
+                            });
                     });
                 }
+
+                let selected_targets: Vec<(String, u32, u32)> = filtered
+                    .iter()
+                    .filter(|c| !state.free_ram_deselected.contains(&c.id))
+                    .map(|c| (c.id.clone(), c.pid, c.rss_mb))
+                    .collect();
 
                 ui.add_space(theme::SPACE_SM);
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(!cands.is_empty(), egui::Button::new(format!("Kill Idle ({})", cands.len())))
+                        .add_enabled(
+                            !selected_targets.is_empty(),
+                            egui::Button::new(format!("Kill Selected ({})", selected_targets.len())),
+                        )
                         .clicked()
                     {
-                        actions.push(UiAction::KillIdleAgents);
+                        actions.push(UiAction::KillSelectedIdle(selected_targets));
                     }
                     if ui
                         .add_enabled(orphans > 0, egui::Button::new(format!("Reap Orphans ({orphans})")))

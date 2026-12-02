@@ -2164,11 +2164,22 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             lines.push(Line::from(Span::styled("↑↓ layer  ←→ theme  esc save & close", Style::new().fg(Color::DarkGray))));
             f.render_widget(Paragraph::new(lines), inner);
         }
-        Popup::FreeRam { sel, targets, checked } => {
-            let rows = targets.len().max(1) as u16;
-            let r = centered(area, 82, (rows + 8).clamp(9, max_h));
+        Popup::FreeRam { sel, targets, checked, search, searching } => {
+            let q = search.trim().to_ascii_lowercase();
+            let filtered: Vec<(usize, &crate::app::state::IdleTarget)> = targets
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    q.is_empty()
+                        || t.label.to_ascii_lowercase().contains(&q)
+                        || t.id.to_ascii_lowercase().contains(&q)
+                        || t.pid.to_string().contains(&q)
+                })
+                .collect();
+            let rows = filtered.len().max(1) as u16;
+            let r = centered(area, 86, (rows + 9).clamp(10, max_h));
             app.layout.popup = r;
-            let inner = popup_frame_pal(f, r, " Free RAM — kill idle agents ".into(), pal);
+            let inner = popup_frame_pal(f, r, " Free RAM — Idle Agent Kill Switch ".into(), pal);
             let total_mb: u32 = targets.iter().zip(checked.iter()).filter(|(_, c)| **c).map(|(t, _)| t.rss_mb).sum();
             let all_mb: u32 = targets.iter().map(|t| t.rss_mb).sum();
             let checked_n = checked.iter().filter(|&&c| c).count();
@@ -2184,8 +2195,13 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
                         && !app.is_hidden(&a.id)
                 })
                 .count();
-            let [hdr_a, list_a, hint_a] =
-                Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            let [hdr_a, search_a, list_a, hint_a] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
             let w = inner.width as usize;
             let summary = format!(
                 "Reclaimable: ~{total_mb}/{all_mb} MB ({checked_n} sel) · {sessions_n} sess · {subs_n} sub · {orphan_n} orph · {stale_n} stale"
@@ -2194,19 +2210,35 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
                 Paragraph::new(trunc(&summary, w)).style(Style::new().fg(Color::LightCyan).bold()),
                 hdr_a,
             );
+            let search_line = if *searching {
+                format!("Filter: {search}_")
+            } else if !search.is_empty() {
+                format!("Filter: {search}  (press / to edit, Esc to clear)")
+            } else {
+                "Press / to find an idle agent by name, id, or pid".into()
+            };
+            let search_style = if *searching {
+                Style::new().fg(Color::Yellow)
+            } else {
+                Style::new().fg(Color::DarkGray)
+            };
+            f.render_widget(Paragraph::new(trunc(&search_line, w)).style(search_style), search_a);
             let list_lines: Vec<Line> = if targets.is_empty() {
                 vec![Line::from(Span::styled("  No idle agents with live PIDs.", Style::new().fg(Color::DarkGray)))]
+            } else if filtered.is_empty() {
+                vec![Line::from(Span::styled("  No idle agents match the filter.", Style::new().fg(Color::DarkGray)))]
             } else {
                 let cap = list_a.height as usize;
-                let start = sel.saturating_sub(cap.saturating_sub(1));
-                targets
+                let clamped_sel = (*sel).min(filtered.len().saturating_sub(1));
+                let start = clamped_sel.saturating_sub(cap.saturating_sub(1));
+                filtered
                     .iter()
                     .enumerate()
                     .skip(start)
                     .take(cap)
-                    .map(|(i, t)| {
-                        let chk = if *checked.get(i).unwrap_or(&false) { "[x]" } else { "[ ]" };
-                        let mark = if i == *sel { "▶" } else { " " };
+                    .map(|(vis_i, (real_i, t))| {
+                        let chk = if *checked.get(*real_i).unwrap_or(&false) { "[x]" } else { "[ ]" };
+                        let mark = if vis_i == clamped_sel { "▶" } else { " " };
                         let cat = if t.is_orphan {
                             "Orphan"
                         } else if t.is_subagent {
@@ -2224,7 +2256,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
                             idle,
                             rss
                         );
-                        let st = if i == *sel {
+                        let st = if vis_i == clamped_sel {
                             Style::new().bg(Color::Rgb(0x2a, 0x30, 0x40)).fg(Color::Yellow).bold()
                         } else {
                             Style::new()
@@ -2235,7 +2267,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             };
             f.render_widget(Paragraph::new(list_lines), list_a);
             f.render_widget(
-                Paragraph::new(trunc(" Space toggle · a all · r reap · D clear stale · Enter kill · Esc ", w))
+                Paragraph::new(trunc(" / find · x kill · Space toggle · a all · r reap · D stale · Enter kill · Esc ", w))
                     .style(Style::new().fg(Color::DarkGray)),
                 hint_a,
             );
@@ -3196,13 +3228,13 @@ mod tests {
             is_subagent: false,
         }];
         scene.router_extra.orphans = 2;
-        app.popup = Popup::FreeRam { sel: 0, targets, checked: vec![true] };
+        app.popup = Popup::FreeRam { sel: 0, targets, checked: vec![true], search: String::new(), searching: false };
         let s = render(&mut app, &scene, &mut office, 120, 40);
-        assert!(s.contains("Free RAM — kill idle agents"), "{s}");
+        assert!(s.contains("Free RAM — Idle Agent Kill Switch"), "{s}");
         assert!(s.contains("Reclaimable: ~320/320 MB (1 sel) · 1 sess · 0 sub · 2 orph"), "{s}");
         assert!(s.contains("[x] agy-worker"), "{s}");
         assert!(s.contains("~320 MB"), "{s}");
-        assert!(s.contains("Space toggle · a all · r reap · D clear stale · Enter kill · Esc"), "{s}");
+        assert!(s.contains("/ find · x kill · Space toggle · a all · r reap · D stale · Enter kill · Esc"), "{s}");
 
         // Dispatch popup (new task & follow-up)
         app.popup = Popup::Dispatch {

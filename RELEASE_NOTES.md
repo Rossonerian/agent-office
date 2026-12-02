@@ -1,8 +1,8 @@
-# office_mode v1.3.0 Release Notes
+# office_mode v1.3.3 Release Notes
 
 Pixel-art native desktop & terminal office for your AI coding agents (**Claude Code** & **Antigravity**).
 
-## What's New in v1.3.0
+## What's New in v1.3.3
 
 - **Cross-Platform Desktop Packaging:**
   - **macOS:** Release archives now bundle `Agent Office.app` (`Contents/MacOS/office-desktop`, `Info.plist`, `Resources/assets`), installed automatically to `~/Applications/` (or `/Applications/` with `sudo`) by `install.sh`.
