@@ -417,6 +417,7 @@ pub struct DesktopState {
     // Hidden desks & Question prompt state
     pub hidden_agents: Vec<String>,
     pub question_agent: Option<AgentId>,
+    pub question_request_id: Option<String>,
     pub question_q_idx: usize,
     pub question_multi: Vec<bool>,
     pub question_reply_draft: String,
@@ -499,6 +500,7 @@ impl DesktopState {
             wb_edit_title: String::new(),
             hidden_agents: cfg.hidden_agents.clone(),
             question_agent: None,
+            question_request_id: None,
             question_q_idx: 0,
             question_multi: Vec::new(),
             question_reply_draft: String::new(),

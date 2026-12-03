@@ -127,10 +127,12 @@ fn run() {
 
     let cfg = office_core::config::Config::load();
     if question {
-        if cfg.question_timeout_s == 0 {
-            return;
-        }
-        let answers = wait_json_decision(&request_id, Duration::from_secs(cfg.question_timeout_s));
+        let answers = if cfg.question_timeout_s > 0 {
+            wait_json_decision(&request_id, Duration::from_secs(cfg.question_timeout_s))
+        } else {
+            None
+        };
+        // Tell the office the question is no longer pending (answered, timed out, or question_timeout_s == 0).
         let mut done = json!({
             "hook_event_name": "OfficeQuestionResolved",
             "request_id": request_id,
@@ -294,5 +296,12 @@ mod tests {
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");
         assert_eq!(out["hookSpecificOutput"]["updatedInput"]["questions"][0]["question"], "Pick one");
         assert_eq!(out["hookSpecificOutput"]["updatedInput"]["answers"]["Pick one"], "Option A");
+
+        let multi = question_decision_json(
+            json!([{ "question": "Q1" }, { "question": "Q2" }]),
+            json!({ "Q1": "A", "Q2": "B, C" }),
+        );
+        assert_eq!(multi["hookSpecificOutput"]["updatedInput"]["questions"].as_array().unwrap().len(), 2);
+        assert_eq!(multi["hookSpecificOutput"]["updatedInput"]["answers"]["Q2"], "B, C");
     }
 }

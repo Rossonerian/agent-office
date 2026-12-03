@@ -101,8 +101,12 @@ fn pick_model(m: &RawMember) -> String {
     String::new()
 }
 
+fn member_is_killed(m: &RawMember) -> bool {
+    m.killed || m.phase.eq_ignore_ascii_case("KILLED") || m.desired_state.eq_ignore_ascii_case("KILLED")
+}
+
 fn member_state_str(m: &RawMember) -> String {
-    if m.killed || m.phase.eq_ignore_ascii_case("KILLED") || m.desired_state.eq_ignore_ascii_case("KILLED") {
+    if member_is_killed(m) {
         "killed".to_string()
     } else if m.wake_mode.eq_ignore_ascii_case("working") {
         "working".to_string()
@@ -261,7 +265,7 @@ impl SwarmScanner {
                     role: raw.role.clone(),
                     model,
                     state,
-                    killed: raw.killed,
+                    killed: member_is_killed(raw),
                     conversation_id: raw.conversation_id.clone(),
                     last_post: last_posts.get(name).cloned(),
                 });
@@ -316,7 +320,7 @@ impl SwarmScanner {
                 let any_worker_working = members_file
                     .members
                     .values()
-                    .any(|m| !m.killed && !m.role.eq_ignore_ascii_case("coordinator") && m.wake_mode.eq_ignore_ascii_case("working"));
+                    .any(|m| !member_is_killed(m) && !m.role.eq_ignore_ascii_case("coordinator") && m.wake_mode.eq_ignore_ascii_case("working"));
                 let coord_state = if !has_live_member {
                     AgentState::Done
                 } else if coord_member.is_some_and(|m| m.wake_mode.eq_ignore_ascii_case("working")) {
@@ -352,7 +356,7 @@ impl SwarmScanner {
 
                 // Emit non-killed workers.
                 for (name, raw) in &members_file.members {
-                    if raw.killed || raw.role.eq_ignore_ascii_case("coordinator") {
+                    if member_is_killed(raw) || raw.role.eq_ignore_ascii_case("coordinator") {
                         continue;
                     }
                     let wid = format!("team:{sc}:{name}");
@@ -638,6 +642,59 @@ mod tests {
             .collect();
         assert!(gone.contains(&"team:abc12345"), "{gone:?}");
         assert!(gone.contains(&"team:abc12345:worker-a"), "{gone:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handles_corrupt_missing_files_and_phase_killed_consistency() {
+        let dir = std::env::temp_dir().join(format!("office-agy-swarm-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv = dir.join("deadbeef-1111-2222-3333-444444444444");
+        let swarm = conv.join(".system_generated").join("swarm");
+        fs::create_dir_all(&swarm).unwrap();
+
+        // Corrupt swarm.json + plan.json + mixed corrupt/valid board.jsonl; phase="KILLED" with killed=false.
+        fs::write(swarm.join("swarm.json"), "{not-valid-json").unwrap();
+        fs::write(swarm.join("plan.json"), "{also-broken").unwrap();
+        fs::write(
+            swarm.join("members.json"),
+            r#"{"members":{"coordinator":{"role":"coordinator","killed":false},"w1":{"role":"worker","phase":"KILLED","killed":false},"w2":{"role":"worker","desired_state":"KILLED","killed":false}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            swarm.join("board.jsonl"),
+            "not-json\n{\"seq\":1,\"agent\":\"w1\",\"text\":\"@coordinator [done] old post\",\"time\":\"2026-12-01 10:00:00\"}\n",
+        )
+        .unwrap();
+
+        let mut scanner = SwarmScanner::default();
+        let now = paths::now_ms();
+        let events = scanner.poll(&dir, now);
+
+        // Initial scan must NOT emit Handoff for pre-existing [done] post.
+        assert!(!events.iter().any(|e| matches!(e, EventKind::Handoff { .. })));
+
+        // w1 and w2 have phase/desired_state KILLED, so neither is emitted as a live worker.
+        let seen_ids: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                EventKind::AgentSeen { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seen_ids, vec!["team:deadbeef"]);
+
+        let teams = events
+            .iter()
+            .find_map(|e| match e {
+                EventKind::TeamSync(t) => Some(t),
+                _ => None,
+            })
+            .expect("TeamSync");
+        assert_eq!(teams[0].backend, "local");
+        assert!(teams[0].members.iter().filter(|m| m.name != "coordinator").all(|m| m.killed && m.state == "killed"));
+        assert_eq!(teams[0].recent_messages.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

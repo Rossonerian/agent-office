@@ -64,6 +64,7 @@ pub fn filter_reports<'a>(
             r.title.to_ascii_lowercase().contains(&q)
                 || r.from_label.to_ascii_lowercase().contains(&q)
                 || r.body.to_ascii_lowercase().contains(&q)
+                || r.brief.to_ascii_lowercase().contains(&q)
         })
         .collect()
 }
@@ -211,6 +212,13 @@ impl AgentsPanel {
                             state.hidden_agents.push(id);
                         }
                     }
+                    if state
+                        .selected_agent
+                        .as_ref()
+                        .is_some_and(|s| state.hidden_agents.contains(s))
+                    {
+                        state.selected_agent = None;
+                    }
                     state.persist_now(now_ms);
                     actions.push(UiAction::ApplyHiddenAgents);
                     state.push_toast(AlertLevel::Info, format!("Cleared {n} stale desk(s)"), now_ms);
@@ -350,9 +358,14 @@ impl AgentsPanel {
             })
             .collect();
 
-        if rows.is_empty() && state.hidden_agents.is_empty() {
+        if rows.is_empty() {
             let hint = if scene.agents.is_empty() {
                 "Run Claude Code / Antigravity or start with --demo."
+            } else if !state.hidden_agents.is_empty()
+                && q.is_empty()
+                && state.agent_status_filter == AgentStatusFilter::All
+            {
+                "All agents are hidden. Click Unhide All below to restore them."
             } else {
                 "Try clearing the search or status filter."
             };
@@ -448,11 +461,12 @@ fn draw_agent_card(
     };
 
     let indent = (depth.min(4) as f32) * 10.0;
-    ui.horizontal(|ui| {
-        if indent > 0.0 {
-            ui.add_space(indent);
-        }
-        let resp = card_frame_styled(ui, None, fill, stroke, |ui| {
+    ui.push_id(&agent.id, |ui| {
+        ui.horizontal(|ui| {
+            if indent > 0.0 {
+                ui.add_space(indent);
+            }
+            let resp = card_frame_styled(ui, None, fill, stroke, |ui| {
             ui.horizontal(|ui| {
                 let badge_col = theme::state_badge_color(agent.state);
                 let name = fmt::tree_label(&agent.label, depth);
@@ -527,10 +541,11 @@ fn draw_agent_card(
                 });
             }
         })
-        .response;
-        if resp.clicked() {
-            *selected = Some(agent.id.clone());
-        }
+            .response;
+            if resp.clicked() {
+                *selected = Some(agent.id.clone());
+            }
+        });
     });
 }
 
@@ -717,9 +732,11 @@ impl ReportsPanel {
                         };
                         let ago = fmt::fmt_ago(now_ms, r.at_ms);
                         let label = format!("[{kind_tag}] {} · {} ({ago})", r.from_label, fmt::trunc(&r.title, 28));
-                        if ui.selectable_label(is_sel, label).clicked() {
-                            state.selected_report_id = Some(r.id);
-                        }
+                        ui.push_id(r.id, |ui| {
+                            if ui.selectable_label(is_sel, label).clicked() {
+                                state.selected_report_id = Some(r.id);
+                            }
+                        });
                     }
                 });
 
@@ -826,6 +843,22 @@ impl ReportsPanel {
                                         render_markdown_preview(ui, &sum);
                                     }
                                     ReportViewMode::Brief => {
+                                        let brief_src = if report.kind == ReportKind::Task && report.brief.trim().is_empty() {
+                                            parsed.content.as_str()
+                                        } else {
+                                            report.brief.as_str()
+                                        };
+                                        if brief_src.trim().is_empty() {
+                                            ui.label(
+                                                RichText::new("(no task brief attached)")
+                                                    .italics()
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        } else {
+                                            render_markdown_preview(ui, brief_src);
+                                        }
+                                    }
+                                    ReportViewMode::Full => {
                                         for (k, v) in &parsed.fields {
                                             ui.label(
                                                 RichText::new(format!("{k}: {v}"))
@@ -833,9 +866,6 @@ impl ReportsPanel {
                                                     .color(theme::ACCENT_PRIMARY),
                                             );
                                         }
-                                        render_markdown_preview(ui, &parsed.content);
-                                    }
-                                    ReportViewMode::Full => {
                                         render_markdown_preview(ui, &parsed.content);
                                     }
                                     ReportViewMode::Raw => {
@@ -1181,5 +1211,354 @@ impl CeoOutfitPanel {
                     .color(theme::TEXT_MUTED),
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{self, epaint::Shape, Pos2, Rect, Vec2};
+    use office_core::config::Config;
+    use office_core::model::{AgentKind, Report, ReportKind, SwarmMember};
+    use office_core::whiteboard::Whiteboard;
+
+    fn test_state() -> DesktopState {
+        DesktopState::new(
+            &Config::default(),
+            true,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            None,
+        )
+    }
+
+    fn test_agent(id: &str, label: &str, state: AgentState, pid: Option<u32>) -> Agent {
+        Agent {
+            id: id.into(),
+            kind: AgentKind::Claude,
+            label: label.into(),
+            parent: None,
+            cwd: None,
+            role: None,
+            model: None,
+            slot: None,
+            pid,
+            state,
+            activity: String::new(),
+            started_ms: 1_000,
+            last_event_ms: 5_000,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cache_read: 0,
+            tokens_cache_write: 0,
+            cost_usd: None,
+            context_pct: None,
+            rss_mb: None,
+            tool_calls: 0,
+            tool_failures: 0,
+            current_tool: None,
+            last_tool: None,
+            last_tool_ok: None,
+            resume_id: None,
+            pending_permission: None,
+            pending_question: None,
+        }
+    }
+
+    fn collect_text_shapes(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_shapes(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+        let mut out = Vec::new();
+        for cs in &output.shapes {
+            collect_text_shapes(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn run_panel(ctx: &egui::Context, mut draw: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 900.0)));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| draw(ui));
+            },
+        );
+        ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| draw(ui));
+            },
+        )
+    }
+
+    fn click_panel_text(
+        ctx: &egui::Context,
+        pos: Pos2,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 900.0)));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| draw(ui));
+            },
+        );
+        ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| draw(ui));
+            },
+        )
+    }
+
+    #[test]
+    fn agents_panel_selected_actions_hidden_unhide_and_filters() {
+        let mut scene = Scene::default();
+        let idle_pid = test_agent("cc:idle-pid", "IdleWithPid", AgentState::Idle, Some(4242));
+        let active_pid = test_agent("cc:active-pid", "ActiveWithPid", AgentState::Typing, Some(4343));
+        let idle_nopid = test_agent("cc:idle-nopid", "IdleNoPid", AgentState::Done, None);
+        let needs_you = test_agent("cc:needs", "NeedsAgent", AgentState::NeedsYou, Some(4444));
+        scene.agents.insert(idle_pid.id.clone(), idle_pid);
+        scene.agents.insert(active_pid.id.clone(), active_pid);
+        scene.agents.insert(idle_nopid.id.clone(), idle_nopid);
+        scene.agents.insert(needs_you.id.clone(), needs_you);
+
+        let mut state = test_state();
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+
+        // 1. Selected idle agent with pid > 1 shows "Kill Switch" and emits CancelAgent.
+        state.selected_agent = Some("cc:idle-pid".into());
+        let out = run_panel(&ctx, |ui| AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions));
+        let texts = rendered_texts(&out);
+        let ks_pos = texts.iter().find(|(t, _)| t == "Kill Switch").unwrap().1.center();
+        assert!(!texts.iter().any(|(t, _)| t == "Dismiss"));
+        actions.clear();
+        let _ = click_panel_text(&ctx, ks_pos, |ui| {
+            AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions);
+        });
+        assert_eq!(
+            actions,
+            vec![UiAction::CancelAgent {
+                id: "cc:idle-pid".into(),
+                pid: 4242,
+            }]
+        );
+
+        // 2. Selected active agent with pid > 1 shows "Cancel" and emits CancelAgent.
+        state.selected_agent = Some("cc:active-pid".into());
+        let out = run_panel(&ctx, |ui| AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions));
+        let texts = rendered_texts(&out);
+        let cancel_pos = texts.iter().find(|(t, _)| t == "Cancel").unwrap().1.center();
+        actions.clear();
+        let _ = click_panel_text(&ctx, cancel_pos, |ui| {
+            AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions);
+        });
+        assert_eq!(
+            actions,
+            vec![UiAction::CancelAgent {
+                id: "cc:active-pid".into(),
+                pid: 4343,
+            }]
+        );
+
+        // 3. Selected idle agent with no pid shows "Dismiss" and emits DismissAgent.
+        state.selected_agent = Some("cc:idle-nopid".into());
+        let out = run_panel(&ctx, |ui| AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions));
+        let texts = rendered_texts(&out);
+        let dismiss_pos = texts.iter().find(|(t, _)| t == "Dismiss").unwrap().1.center();
+        actions.clear();
+        let _ = click_panel_text(&ctx, dismiss_pos, |ui| {
+            AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions);
+        });
+        assert_eq!(
+            actions,
+            vec![UiAction::DismissAgent {
+                id: "cc:idle-nopid".into(),
+            }]
+        );
+
+        // 4. Status filter NeedsYou + search filter.
+        state.selected_agent = None;
+        state.agent_status_filter = AgentStatusFilter::NeedsYou;
+        let out = run_panel(&ctx, |ui| AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "NeedsAgent"));
+        assert!(!texts.iter().any(|(t, _)| t == "ActiveWithPid"));
+
+        // 5. Hidden (N) with no visible matching rows still shows empty state, and Unhide All restores.
+        state.agent_status_filter = AgentStatusFilter::All;
+        state.hidden_agents = vec!["cc:idle-pid".into()];
+        state.agent_search = "no-match-xyz".into();
+        let out = run_panel(&ctx, |ui| AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "No matching agents"));
+        assert!(texts.iter().any(|(t, _)| t == "Hidden (1)"));
+
+        actions.clear();
+        let unhide_pos = texts.iter().find(|(t, _)| t == "Unhide All").unwrap().1.center();
+        let _ = click_panel_text(&ctx, unhide_pos, |ui| {
+            AgentsPanel::draw(ui, &mut state, &scene, 10_000, &mut actions);
+        });
+        assert!(state.hidden_agents.is_empty());
+        assert_eq!(actions, vec![UiAction::ApplyHiddenAgents]);
+    }
+
+    #[test]
+    fn teams_panel_renders_empty_and_populated_with_killed_badges() {
+        let mut scene = Scene::default();
+        let ctx = egui::Context::default();
+
+        let out = run_panel(&ctx, |ui| TeamsPanel::draw(ui, &scene, 50_000));
+        assert!(rendered_texts(&out).iter().any(|(t, _)| t == "No active teams"));
+
+        scene.teams.push(SwarmTeam {
+            id: "t-1".into(),
+            title: "Core Swarm".into(),
+            backend: "antigravity".into(),
+            goal_title: Some("Fix UI".into()),
+            goal_line: Some("Regression pass".into()),
+            members: vec![
+                SwarmMember {
+                    name: "builder".into(),
+                    role: "Worker".into(),
+                    model: "gemini".into(),
+                    state: "working".into(),
+                    killed: false,
+                    conversation_id: "c1".into(),
+                    last_post: Some("Running tests".into()),
+                },
+                SwarmMember {
+                    name: "old-helper".into(),
+                    role: "Reviewer".into(),
+                    model: "gemini".into(),
+                    state: "stopped".into(),
+                    killed: true,
+                    conversation_id: "c2".into(),
+                    last_post: None,
+                },
+            ],
+            tasks_total: 4,
+            tasks_done: 2,
+            recent_messages: vec!["@coordinator [done] ready".into()],
+            updated_ms: 49_000,
+        });
+
+        let out = run_panel(&ctx, |ui| TeamsPanel::draw(ui, &scene, 50_000));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Core Swarm"));
+        assert!(texts.iter().any(|(t, _)| t == "KILLED"));
+        assert!(texts.iter().any(|(t, _)| t == "working"));
+        assert!(texts.iter().any(|(t, _)| t == "stopped"));
+        assert!(texts.iter().any(|(t, _)| t == "Tasks 2/4"));
+        assert!(texts.iter().any(|(t, _)| t.contains("@coordinator [done] ready")));
+    }
+
+    #[test]
+    fn reports_panel_view_modes_filters_and_boss_only() {
+        let mut scene = Scene::default();
+        scene.reports.push(Report {
+            id: 10,
+            at_ms: 10_000,
+            kind: ReportKind::Result,
+            from: "team:alpha".into(),
+            from_label: "Alpha Team".into(),
+            to: None,
+            to_label: "Boss".into(),
+            title: "Swarm Summary".into(),
+            body: "MODEL: gemini\nRESPONSE:\n## Summary\nAll green.".into(),
+            brief: "Verify desktop panels".into(),
+        });
+        scene.reports.push(Report {
+            id: 11,
+            at_ms: 9_000,
+            kind: ReportKind::Report,
+            from: "cc:sub".into(),
+            from_label: "Sub".into(),
+            to: Some("cc:main".into()),
+            to_label: "Main".into(),
+            title: "Internal Note".into(),
+            body: "Subagent detail.".into(),
+            brief: String::new(),
+        });
+
+        assert_eq!(report_source(&scene, &scene.reports[0]), ReportSourceFilter::Teams);
+        assert_eq!(filter_reports(&scene, true, ReportSourceFilter::All, "").len(), 1);
+        assert_eq!(filter_reports(&scene, false, ReportSourceFilter::All, "desktop panels").len(), 1);
+        assert_eq!(filter_reports(&scene, true, ReportSourceFilter::Teams, "").len(), 1);
+        assert_eq!(filter_reports(&scene, true, ReportSourceFilter::Agy, "").len(), 0);
+
+        let mut state = test_state();
+        state.selected_report_id = Some(10);
+        let ctx = egui::Context::default();
+
+        // Brief mode renders the task brief rather than the body.
+        state.report_view_mode = ReportViewMode::Brief;
+        let out = run_panel(&ctx, |ui| ReportsPanel::draw(ui, &mut state, &scene, 12_000));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Verify desktop panels"));
+        assert!(!texts.iter().any(|(t, _)| t == "All green."));
+
+        // Full mode renders parsed metadata fields and content.
+        state.report_view_mode = ReportViewMode::Full;
+        let out = run_panel(&ctx, |ui| ReportsPanel::draw(ui, &mut state, &scene, 12_000));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "MODEL: gemini"));
+        assert!(texts.iter().any(|(t, _)| t == "All green."));
+
+        // Raw mode renders unparsed body including RESPONSE: header.
+        state.report_view_mode = ReportViewMode::Raw;
+        let out = run_panel(&ctx, |ui| ReportsPanel::draw(ui, &mut state, &scene, 12_000));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t.contains("RESPONSE:")));
+
+        // Empty brief on non-Task report shows fallback label.
+        state.inbox_only_boss = false;
+        state.selected_report_id = Some(11);
+        state.report_view_mode = ReportViewMode::Brief;
+        let out = run_panel(&ctx, |ui| ReportsPanel::draw(ui, &mut state, &scene, 12_000));
+        assert!(rendered_texts(&out).iter().any(|(t, _)| t == "(no task brief attached)"));
     }
 }

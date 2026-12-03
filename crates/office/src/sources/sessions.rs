@@ -372,5 +372,27 @@ mod tests {
             cwd: None,
         };
         assert_eq!(resolve_live_pid(&explicit, &cmds, &rss), 102);
+
+        // Dead pid / pid <= 1 / non-claude command must not match.
+        let non_claude_ps = "  201     1   1024 /bin/zsh -c 'cd /Users/u/repo-three && echo sid-4'\n";
+        let non_claude_rss = rss_by_pid(non_claude_ps);
+        let non_claude_cmds = parse_ps_commands(non_claude_ps);
+        let dead = SessionMeta {
+            id: "sid-4".into(),
+            pid: 9999,
+            entrypoint: "cli".into(),
+            cwd: Some("/Users/u/repo-three".into()),
+        };
+        assert_eq!(resolve_live_pid(&dead, &non_claude_cmds, &non_claude_rss), 0);
+
+        let init_pid = SessionMeta {
+            id: "sid-4".into(),
+            pid: 1,
+            entrypoint: "cli".into(),
+            cwd: None,
+        };
+        let mut rss_with_1 = non_claude_rss;
+        rss_with_1.insert(1, 500);
+        assert_eq!(resolve_live_pid(&init_pid, &non_claude_cmds, &rss_with_1), 0);
     }
 }

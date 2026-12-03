@@ -48,7 +48,8 @@ fn has_exe_segment(s: &str, name: &str) -> bool {
             let after = &rest[pos + needle.len()..];
             if after.is_empty()
                 || after.starts_with(char::is_whitespace)
-                || after.to_ascii_lowercase().starts_with(".exe")
+                || (after.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(".exe"))
+                    && after.get(4..).is_none_or(|r| r.is_empty() || r.starts_with(char::is_whitespace)))
             {
                 return true;
             }
@@ -810,6 +811,9 @@ mod tests {
             "",
             "/Users/u/Library/Application Support/Claude/claude-code/2.1.330/abc/claude --resume s1"
         ));
+        assert!(is_killable_agent_cmd("", "/Users/u/My Apps/agy --version"));
+        assert!(is_killable_agent_cmd("", r#"C:\Program Files\Claude\claude.exe --resume s1"#));
+        assert!(!is_killable_agent_cmd("", r#"C:\Program Files\Claude\claude.exefoo --help"#));
 
         assert!(!is_killable_agent_cmd("office", "/Users/u/bin/office"));
         assert!(!is_killable_agent_cmd("zsh", "/bin/zsh -lic claude"));
@@ -831,6 +835,10 @@ mod tests {
         assert!(kill_agent_pid(std::process::id()).is_err());
         #[cfg(unix)]
         assert!(kill_agent_pid(unsafe { libc::getppid() } as u32).is_err());
+    }
+    #[test]
+    fn resolve_question_rejects_empty_id() {
+        assert!(resolve_question("", &serde_json::json!({})).is_err());
     }
     #[test]
     fn dispatch_and_followup_validate_inputs() {

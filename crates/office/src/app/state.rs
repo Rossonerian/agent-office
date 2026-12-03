@@ -537,8 +537,11 @@ impl App {
     /// NeedsYou / Critical notifications.
     pub fn observe(&mut self, scene: &Scene, now_ms: u64, ctl: &mut dyn Control) {
         // Selection repair.
-        let rows = fmt::agent_rows(scene);
-        let sel_ok = self.selected.as_ref().is_some_and(|id| scene.agents.contains_key(id) || is_ambient(id));
+        let rows: Vec<(String, usize)> = fmt::agent_rows(scene)
+            .into_iter()
+            .filter(|(id, _)| !self.is_hidden(id))
+            .collect();
+        let sel_ok = self.selected.as_ref().is_some_and(|id| (!self.is_hidden(id) && scene.agents.contains_key(id)) || is_ambient(id));
         if !sel_ok {
             self.selected = rows.first().map(|(id, _)| id.clone());
         }
@@ -732,7 +735,10 @@ impl App {
     }
 
     fn move_selection(&mut self, scene: &Scene, delta: i32) {
-        let rows = fmt::agent_rows(scene);
+        let rows: Vec<(String, usize)> = fmt::agent_rows(scene)
+            .into_iter()
+            .filter(|(id, _)| !self.is_hidden(id))
+            .collect();
         if rows.is_empty() {
             self.selected = None;
             return;
@@ -1344,7 +1350,7 @@ impl App {
                         self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        sel = sel.saturating_sub(1);
+                        sel = sel.min(filtered_indices.len().saturating_sub(1)).saturating_sub(1);
                         self.popup = Popup::FreeRam { sel, targets, checked, search, searching };
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
@@ -3922,5 +3928,187 @@ mod tests {
         h.press(key('$'));
         assert_eq!(h.app.popup, Popup::Credits);
         h.press(code(KeyCode::Esc));
+    }
+
+    #[test]
+    fn free_ram_search_filter_single_kill_switch_and_clear_stale() {
+        let mut h = Harness::new();
+        h.scene.agents.clear();
+
+        let mut a1 = agent("cc:alpha", AgentKind::Claude, None);
+        a1.label = "alpha-worker".into();
+        a1.pid = Some(1111);
+        a1.rss_mb = Some(400);
+        a1.state = AgentState::Idle;
+
+        let mut a2 = agent("cc:beta", AgentKind::Claude, None);
+        a2.label = "beta-worker".into();
+        a2.pid = Some(2222);
+        a2.rss_mb = Some(250);
+        a2.state = AgentState::Done;
+
+        let mut a3 = agent("agy:gamma", AgentKind::Other, None);
+        a3.label = "gamma-worker".into();
+        a3.pid = Some(3333);
+        a3.rss_mb = Some(150);
+        a3.state = AgentState::Idle;
+
+        let mut stale = agent("cc:stale", AgentKind::Claude, None);
+        stale.label = "stale-desk".into();
+        stale.pid = None;
+        stale.state = AgentState::Idle;
+
+        for a in [a1, a2, a3, stale] {
+            h.scene.agents.insert(a.id.clone(), a);
+        }
+
+        h.press(key('K'));
+        assert!(matches!(&h.app.popup, Popup::FreeRam { targets, .. } if targets.len() == 3));
+
+        // '/' enters search mode, typing filters, Enter exits search mode keeping filter.
+        h.press(key('/'));
+        assert!(matches!(&h.app.popup, Popup::FreeRam { searching: true, .. }));
+        for ch in "beta".chars() {
+            h.press(key(ch));
+        }
+        h.press(code(KeyCode::Enter));
+        assert!(matches!(
+            &h.app.popup,
+            Popup::FreeRam { searching: false, search, .. } if search == "beta"
+        ));
+
+        // Space toggles only the filtered item (beta-worker).
+        h.press(key(' '));
+        if let Popup::FreeRam { targets, checked, .. } = &h.app.popup {
+            let beta_i = targets.iter().position(|t| t.id == "cc:beta").unwrap();
+            assert!(!checked[beta_i]);
+            assert_eq!(checked.iter().filter(|&&c| c).count(), 2);
+        } else {
+            panic!("expected Popup::FreeRam");
+        }
+
+        // First Esc clears non-empty search filter without closing popup.
+        h.press(code(KeyCode::Esc));
+        assert!(matches!(
+            &h.app.popup,
+            Popup::FreeRam { search, .. } if search.is_empty()
+        ));
+
+        // Filter to "gamma" and press 'x' for single-agent Kill Switch.
+        h.press(key('/'));
+        for ch in "gamma".chars() {
+            h.press(key(ch));
+        }
+        h.press(code(KeyCode::Esc));
+        h.press(key('x'));
+        assert_eq!(h.ctl.killed, vec![3333]);
+        assert!(h.toast().contains("killed gamma-worker"), "{}", h.toast());
+        assert!(matches!(&h.app.popup, Popup::FreeRam { targets, .. } if targets.len() == 2));
+
+        // Clear filter with Esc, then 'D' clears stale desk without live PID.
+        h.press(code(KeyCode::Esc));
+        h.press(key('D'));
+        assert_eq!(h.app.popup, Popup::None);
+        assert!(h.app.is_hidden("cc:stale"));
+        assert!(h.toast().contains("cleared 1 stale desk"), "{}", h.toast());
+    }
+
+    #[test]
+    fn hidden_agents_skipped_by_move_selection_and_sync_scene() {
+        let mut h = Harness::new();
+        h.app.observe(&h.scene, 1_000, &mut h.ctl);
+        let first = h.app.selected.clone().expect("selected");
+        h.press(key('H'));
+        assert!(h.app.is_hidden(&first));
+        h.app.observe(&h.scene, 2_000, &mut h.ctl);
+        assert_ne!(h.app.selected.as_deref(), Some(first.as_str()));
+
+        // Moving selection up/down must never land on the hidden agent.
+        for _ in 0..5 {
+            h.press(code(KeyCode::Down));
+            assert_ne!(h.app.selected.as_deref(), Some(first.as_str()));
+        }
+        for _ in 0..5 {
+            h.press(code(KeyCode::Up));
+            assert_ne!(h.app.selected.as_deref(), Some(first.as_str()));
+        }
+
+        h.press(key('U'));
+        assert!(h.app.hidden_agents.is_empty());
+    }
+
+    #[test]
+    fn question_multi_select_other_and_security_jump_work() {
+        let mut h = Harness::new();
+        let pq = office_core::model::PendingQuestion {
+            request_id: "q-multi-1".into(),
+            questions: vec![
+                QuestionPrompt {
+                    question: "Which checks?".into(),
+                    header: "Checks".into(),
+                    options: vec![
+                        office_core::model::QuestionOption { label: "Unit".into(), description: "fast".into() },
+                        office_core::model::QuestionOption { label: "Clippy".into(), description: "lint".into() },
+                    ],
+                    multi_select: true,
+                },
+                QuestionPrompt {
+                    question: "Notes?".into(),
+                    header: "Notes".into(),
+                    options: vec![office_core::model::QuestionOption { label: "None".into(), description: String::new() }],
+                    multi_select: false,
+                },
+            ],
+        };
+        h.scene.agents.get_mut("cc:office").unwrap().pending_question = Some(pq);
+        select(&mut h.app, "cc:office");
+        h.press(code(KeyCode::Enter));
+        assert!(matches!(h.app.popup, Popup::Question { q_idx: 0, .. }));
+
+        // Toggle both options with Space & '2', then Enter advances to q_idx 1.
+        h.press(key(' '));
+        h.press(key('2'));
+        h.press(code(KeyCode::Enter));
+        assert!(matches!(h.app.popup, Popup::Question { q_idx: 1, .. }));
+
+        // Press 'o' to type custom Other reply and submit.
+        h.press(key('o'));
+        for ch in "ship it".chars() {
+            h.press(key(ch));
+        }
+        h.press(code(KeyCode::Enter));
+        assert_eq!(h.app.popup, Popup::None);
+        assert!(
+            h.ctl.calls.iter().any(|c| c.contains("question q-multi-1") && c.contains("Unit, Clippy") && c.contains("ship it")),
+            "{:?}",
+            h.ctl.calls
+        );
+
+        // Security popup: Enter jumps to active agent, or toasts if gone.
+        h.scene.guard_events.push(office_core::model::GuardEvent {
+            at_ms: 1000,
+            agent: "missing-agent".into(),
+            tool: "Bash".into(),
+            decision: "deny".into(),
+            reason: "rm -rf".into(),
+        });
+        h.scene.guard_events.push(office_core::model::GuardEvent {
+            at_ms: 2000,
+            agent: "cc:dice".into(),
+            tool: "Read".into(),
+            decision: "allow".into(),
+            reason: "safe".into(),
+        });
+        h.press(key('S'));
+        // Newest event is index 0 ("cc:dice").
+        h.press(code(KeyCode::Enter));
+        assert_eq!(h.app.popup, Popup::None);
+        assert_eq!(h.app.selected.as_deref(), Some("cc:dice"));
+
+        // Selecting older missing agent keeps popup or toasts no longer active.
+        h.press(key('S'));
+        h.press(code(KeyCode::Down));
+        h.press(code(KeyCode::Enter));
+        assert!(h.toast().contains("no longer active"), "{}", h.toast());
     }
 }

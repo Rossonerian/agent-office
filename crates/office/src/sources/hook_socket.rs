@@ -948,6 +948,20 @@ mod tests {
             EventKind::Handoff { from, to: None, kind: ReportKind::Result, title, body, brief }
             if from == "ag:conv-123" && title == "All fixed" && body == "## All fixed\nPatched auth." && brief == "fix the login bug"
         ));
+
+        let after_err = serde_json::json!({
+            "source": "antigravity",
+            "hook_event": "AfterAgent",
+            "payload": {
+                "conversationId": "conv-err",
+                "workspacePaths": ["/work/my-proj"],
+                "terminationReason": "ERROR"
+            }
+        })
+        .to_string();
+        let err_evs = decode_line(&after_err, 15);
+        assert_eq!(kinds(&err_evs), vec!["AgentSeen", "State", "Gone"]);
+        assert!(matches!(&err_evs[1].kind, EventKind::State { state: AgentState::Error, .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

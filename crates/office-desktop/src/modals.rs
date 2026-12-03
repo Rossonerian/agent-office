@@ -272,8 +272,11 @@ impl QuestionModal {
             return;
         }
 
-        if state.question_agent.as_deref() != Some(agent.id.as_str()) {
+        if state.question_agent.as_deref() != Some(agent.id.as_str())
+            || state.question_request_id.as_deref() != Some(pq.request_id.as_str())
+        {
             state.question_agent = Some(agent.id.clone());
+            state.question_request_id = Some(pq.request_id.clone());
             state.question_q_idx = 0;
             state.question_answers.clear();
             state.question_reply_draft.clear();
@@ -365,6 +368,7 @@ impl QuestionModal {
                     } else {
                         let answers = serde_json::Value::Object(std::mem::take(&mut state.question_answers));
                         state.question_agent = None;
+                        state.question_request_id = None;
                         state.question_q_idx = 0;
                         close_now = true;
                         actions.push(UiAction::ResolveQuestion {
@@ -517,7 +521,11 @@ impl CreditsModal {
                 } else {
                     20.0
                 };
-                let frac = (spend / budget).clamp(0.0, 1.0) as f32;
+                let frac = if spend.is_finite() && budget.is_finite() && budget > 0.0 {
+                    (spend / budget).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
                 ui.add(egui::ProgressBar::new(frac).text(format!("${spend:.2} / ${budget:.2}")));
                 ui.add_space(theme::SPACE_XS);
                 let q_col = if scene.credits.quota_exhausted {
@@ -539,14 +547,15 @@ impl CreditsModal {
                 }
                 ui.separator();
                 card_frame(ui, Some("Per-model breakdown"), |ui| {
-                    let mut by_model: std::collections::BTreeMap<&str, (usize, f64, bool)> =
+                    let mut by_model: std::collections::BTreeMap<&str, (usize, f64, bool, bool)> =
                         std::collections::BTreeMap::new();
                     for a in scene.agents.values() {
                         let m = a.model.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown");
-                        let e = by_model.entry(m).or_insert((0, 0.0, false));
+                        let e = by_model.entry(m).or_insert((0, 0.0, false, false));
                         e.0 += 1;
                         if let Some(cost) = a.cost_usd {
                             e.1 += cost;
+                            e.3 = true;
                         } else {
                             e.2 = true;
                         }
@@ -554,8 +563,8 @@ impl CreditsModal {
                     if by_model.is_empty() {
                         ui.label(RichText::new("No active model sessions.").italics().color(theme::TEXT_MUTED));
                     } else {
-                        for (m, (cnt, cost, has_unknown)) in by_model {
-                            let cost = if has_unknown && cost == 0.0 {
+                        for (m, (cnt, cost, has_unknown, has_known)) in by_model {
+                            let cost = if has_unknown && !has_known {
                                 "unknown".to_string()
                             } else if has_unknown {
                                 format!("${cost:.2} + unknown")
@@ -656,29 +665,31 @@ impl FreeRamModal {
                                         .get(&c.id)
                                         .map(|a| a.label.as_str())
                                         .unwrap_or(c.id.as_str());
-                                    ui.horizontal(|ui| {
-                                        if ui.checkbox(&mut checked, "").changed() {
-                                            if checked {
-                                                state.free_ram_deselected.remove(&c.id);
-                                            } else {
-                                                state.free_ram_deselected.insert(c.id.clone());
+                                    ui.push_id(&c.id, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    state.free_ram_deselected.remove(&c.id);
+                                                } else {
+                                                    state.free_ram_deselected.insert(c.id.clone());
+                                                }
                                             }
-                                        }
-                                        ui.label(RichText::new(display_name).strong().size(12.0));
-                                        ui.label(
-                                            RichText::new(format!("pid {} · ~{} MB", c.pid, c.rss_mb))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if action_button(ui, "Kill Switch", theme::STATUS_ERROR).clicked() {
-                                                actions.push(UiAction::KillSelectedIdle(vec![(
-                                                    c.id.clone(),
-                                                    c.pid,
-                                                    c.rss_mb,
-                                                )]));
-                                            }
+                                            ui.label(RichText::new(display_name).strong().size(12.0));
+                                            ui.label(
+                                                RichText::new(format!("pid {} · ~{} MB", c.pid, c.rss_mb))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if action_button(ui, "Kill Switch", theme::STATUS_ERROR).clicked() {
+                                                    actions.push(UiAction::KillSelectedIdle(vec![(
+                                                        c.id.clone(),
+                                                        c.pid,
+                                                        c.rss_mb,
+                                                    )]));
+                                                }
+                                            });
                                         });
                                     });
                                 }
@@ -716,5 +727,393 @@ impl FreeRamModal {
             });
 
         state.show_free_ram_modal = open;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::DesktopState;
+    use eframe::egui::{self, epaint::Shape, Pos2, Rect, Vec2};
+    use office_core::config::Config;
+    use office_core::model::{Agent, AgentKind, GuardEvent, PendingQuestion, QuestionOption, QuestionPrompt};
+    use office_core::whiteboard::Whiteboard;
+
+    fn test_state() -> DesktopState {
+        DesktopState::new(
+            &Config::default(),
+            true,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            None,
+        )
+    }
+
+    fn test_agent(id: &str, label: &str, state: AgentState, pid: Option<u32>) -> Agent {
+        Agent {
+            id: id.into(),
+            kind: AgentKind::Claude,
+            label: label.into(),
+            parent: None,
+            cwd: None,
+            role: None,
+            model: None,
+            slot: None,
+            pid,
+            state,
+            activity: String::new(),
+            started_ms: 1_000,
+            last_event_ms: 5_000,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cache_read: 0,
+            tokens_cache_write: 0,
+            cost_usd: None,
+            context_pct: None,
+            rss_mb: None,
+            tool_calls: 0,
+            tool_failures: 0,
+            current_tool: None,
+            last_tool: None,
+            last_tool_ok: None,
+            resume_id: None,
+            pending_permission: None,
+            pending_question: None,
+        }
+    }
+
+    fn collect_text_shapes(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(t) => {
+                out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+            }
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_shapes(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+        let mut out = Vec::new();
+        for cs in &output.shapes {
+            collect_text_shapes(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn click_text(
+        ctx: &egui::Context,
+        pos: Pos2,
+        mut draw: impl FnMut(&egui::Context),
+    ) -> egui::FullOutput {
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0)));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |c| draw(c),
+        );
+        ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |c| draw(c),
+        )
+    }
+
+    fn run_frame(ctx: &egui::Context, mut draw: impl FnMut(&egui::Context)) -> egui::FullOutput {
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0)));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |c| draw(c),
+        );
+        ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |c| draw(c),
+        )
+    }
+
+    #[test]
+    fn free_ram_modal_search_deselect_select_all_none_and_kill_actions() {
+        let mut scene = Scene::default();
+        let mut a1 = test_agent("cc:1", "Alpha", AgentState::Idle, Some(1001));
+        a1.rss_mb = Some(120);
+        let mut a2 = test_agent("cc:2", "Beta", AgentState::Done, Some(1002));
+        a2.rss_mb = Some(80);
+        let mut a3 = test_agent("cc:3", "Gamma", AgentState::Idle, Some(1003));
+        a3.rss_mb = Some(50);
+        let a4 = test_agent("cc:4", "Active", AgentState::Typing, Some(1004));
+        scene.agents.insert(a1.id.clone(), a1);
+        scene.agents.insert(a2.id.clone(), a2);
+        scene.agents.insert(a3.id.clone(), a3);
+        scene.agents.insert(a4.id.clone(), a4);
+
+        let mut state = test_state();
+        state.show_free_ram_modal = true;
+        let ctx = egui::Context::default();
+
+        // Initial render: all 3 idle candidates selected.
+        let mut actions = Vec::new();
+        let out = run_frame(&ctx, |c| FreeRamModal::draw(c, &mut state, &scene, 20_000, &mut actions));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Kill Selected (3)"));
+        assert!(texts.iter().any(|(t, _)| t == "Alpha"));
+        assert!(!texts.iter().any(|(t, _)| t == "Active"));
+
+        // Click "Select None" -> all 3 deselected -> Kill Selected (0).
+        let none_pos = texts.iter().find(|(t, _)| t == "Select None").unwrap().1.center();
+        let out = click_text(&ctx, none_pos, |c| {
+            FreeRamModal::draw(c, &mut state, &scene, 20_000, &mut actions);
+        });
+        assert_eq!(state.free_ram_deselected.len(), 3);
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Kill Selected (0)"));
+
+        // Click "Select All" -> all 3 re-selected.
+        let all_pos = texts.iter().find(|(t, _)| t == "Select All").unwrap().1.center();
+        let out = click_text(&ctx, all_pos, |c| {
+            FreeRamModal::draw(c, &mut state, &scene, 20_000, &mut actions);
+        });
+        assert!(state.free_ram_deselected.is_empty());
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Kill Selected (3)"));
+
+        // Filter by PID "1002" -> only Beta matches; Kill Selected (1).
+        state.free_ram_search = "1002".into();
+        let out = run_frame(&ctx, |c| FreeRamModal::draw(c, &mut state, &scene, 20_000, &mut actions));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Beta"));
+        assert!(!texts.iter().any(|(t, _)| t == "Alpha"));
+        assert!(texts.iter().any(|(t, _)| t == "Kill Selected (1)"));
+
+        // Click per-row "Kill Switch" -> emits KillSelectedIdle for Beta only.
+        actions.clear();
+        let ks_pos = texts.iter().find(|(t, _)| t == "Kill Switch").unwrap().1.center();
+        let _ = click_text(&ctx, ks_pos, |c| {
+            FreeRamModal::draw(c, &mut state, &scene, 20_000, &mut actions);
+        });
+        assert_eq!(
+            actions,
+            vec![UiAction::KillSelectedIdle(vec![("cc:2".into(), 1002, 80)])]
+        );
+
+        // Search with no matches -> empty state.
+        state.free_ram_search = "no-such-agent".into();
+        let out = run_frame(&ctx, |c| FreeRamModal::draw(c, &mut state, &scene, 20_000, &mut actions));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "No matching idle agents"));
+    }
+
+    #[test]
+    fn credits_modal_handles_optional_cost_and_mixed_known_unknown() {
+        let mut scene = Scene::default();
+        let mut a1 = test_agent("cc:1", "A1", AgentState::Typing, Some(10));
+        a1.model = Some("model-unknown-only".into());
+        a1.cost_usd = None;
+
+        let mut a2 = test_agent("cc:2", "A2", AgentState::Typing, Some(11));
+        a2.model = Some("model-zero-plus-unknown".into());
+        a2.cost_usd = Some(0.0);
+        let mut a3 = test_agent("cc:3", "A3", AgentState::Typing, Some(12));
+        a3.model = Some("model-zero-plus-unknown".into());
+        a3.cost_usd = None;
+
+        let mut a4 = test_agent("cc:4", "A4", AgentState::Typing, Some(13));
+        a4.model = Some("model-known".into());
+        a4.cost_usd = Some(1.25);
+
+        scene.agents.insert(a1.id.clone(), a1);
+        scene.agents.insert(a2.id.clone(), a2);
+        scene.agents.insert(a3.id.clone(), a3);
+        scene.agents.insert(a4.id.clone(), a4);
+        scene.credits.today_cost_usd = f64::NAN;
+        scene.credits.quota_exhausted = true;
+        scene.credits.quota_note = Some("Rate limited".into());
+
+        let mut state = test_state();
+        state.show_credits_modal = true;
+        let ctx = egui::Context::default();
+        let out = run_frame(&ctx, |c| CreditsModal::draw(c, &mut state, &scene));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t.contains("model-unknown-only (1x): unknown")));
+        assert!(texts.iter().any(|(t, _)| t.contains("model-zero-plus-unknown (2x): $0.00 + unknown")));
+        assert!(texts.iter().any(|(t, _)| t.contains("model-known (1x): $1.25")));
+        assert!(texts.iter().any(|(t, _)| t == "agy quota: EXHAUSTED"));
+    }
+
+    #[test]
+    fn security_modal_renders_empty_and_events() {
+        let mut scene = Scene::default();
+        let mut state = test_state();
+        state.show_security_modal = true;
+        let ctx = egui::Context::default();
+
+        let out = run_frame(&ctx, |c| SecurityModal::draw(c, &mut state, &scene));
+        assert!(rendered_texts(&out).iter().any(|(t, _)| t == "No guard events"));
+
+        scene.guard_allows = 3;
+        scene.guard_denials = 1;
+        scene.guard_events.push(GuardEvent {
+            at_ms: 1_000,
+            agent: "agy:1".into(),
+            tool: "rm".into(),
+            decision: "deny".into(),
+            reason: "blocked".into(),
+        });
+        let out = run_frame(&ctx, |c| SecurityModal::draw(c, &mut state, &scene));
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "DENY"));
+        assert!(texts.iter().any(|(t, _)| t.contains("agy:1 · rm — blocked")));
+    }
+
+    #[test]
+    fn question_modal_resets_on_new_request_id_and_resolves() {
+        let mut scene = Scene::default();
+        let mut agent = test_agent("cc:q", "Asker", AgentState::NeedsYou, Some(200));
+        agent.pending_question = Some(PendingQuestion {
+            request_id: "req-1".into(),
+            questions: vec![
+                QuestionPrompt {
+                    question: "Pick modes".into(),
+                    header: String::new(),
+                    options: vec![
+                        QuestionOption { label: "Fast".into(), description: String::new() },
+                        QuestionOption { label: "Safe".into(), description: String::new() },
+                    ],
+                    multi_select: true,
+                },
+                QuestionPrompt {
+                    question: "Confirm?".into(),
+                    header: String::new(),
+                    options: vec![QuestionOption { label: "Yes".into(), description: String::new() }],
+                    multi_select: false,
+                },
+            ],
+        });
+        scene.agents.insert(agent.id.clone(), agent);
+
+        let mut state = test_state();
+        state.selected_agent = Some("cc:q".into());
+        state.question_modal_open = true;
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+
+        let out = run_frame(&ctx, |c| QuestionModal::draw(c, &mut state, &scene, &mut actions));
+        assert_eq!(state.question_request_id.as_deref(), Some("req-1"));
+        state.question_multi = vec![true, false];
+        let submit_pos = rendered_texts(&out)
+            .into_iter()
+            .find(|(t, _)| t == "Submit Selected")
+            .unwrap()
+            .1
+            .center();
+        let _ = click_text(&ctx, submit_pos, |c| {
+            QuestionModal::draw(c, &mut state, &scene, &mut actions);
+        });
+        assert_eq!(state.question_q_idx, 1);
+        assert_eq!(state.question_answers.len(), 1);
+
+        // New request_id on the same agent must reset progress.
+        scene.agents.get_mut("cc:q").unwrap().pending_question.as_mut().unwrap().request_id = "req-2".into();
+        let _ = run_frame(&ctx, |c| QuestionModal::draw(c, &mut state, &scene, &mut actions));
+        assert_eq!(state.question_request_id.as_deref(), Some("req-2"));
+        assert_eq!(state.question_q_idx, 0);
+        assert!(state.question_answers.is_empty());
+
+        // Complete both questions for req-2.
+        state.question_multi = vec![false, true];
+        let out = run_frame(&ctx, |c| QuestionModal::draw(c, &mut state, &scene, &mut actions));
+        let submit_pos = rendered_texts(&out)
+            .into_iter()
+            .find(|(t, _)| t == "Submit Selected")
+            .unwrap()
+            .1
+            .center();
+        let _ = click_text(&ctx, submit_pos, |c| {
+            QuestionModal::draw(c, &mut state, &scene, &mut actions);
+        });
+        let out = run_frame(&ctx, |c| {
+            QuestionModal::draw(c, &mut state, &scene, &mut actions);
+        });
+        let yes_pos = rendered_texts(&out)
+            .into_iter()
+            .find(|(t, _)| t == "Yes")
+            .unwrap()
+            .1
+            .center();
+        let _ = click_text(&ctx, yes_pos, |c| {
+            QuestionModal::draw(c, &mut state, &scene, &mut actions);
+        });
+        assert!(!state.question_modal_open);
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UiAction::ResolveQuestion { id, request_id, answers } => {
+                assert_eq!(id, "cc:q");
+                assert_eq!(request_id, "req-2");
+                assert_eq!(answers["Pick modes"], "Safe");
+                assert_eq!(answers["Confirm?"], "Yes");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn import_modal_renders_and_cancels_cleanly() {
+        let dir = std::env::temp_dir().join(format!("office-desktop-import-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("outfit.png");
+        std::fs::write(&png, b"fake").unwrap();
+
+        let mut state = test_state();
+        state.open_import_modal(png, None).unwrap();
+        assert!(state.import_modal.is_some());
+
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let out = run_frame(&ctx, |c| ImportModal::draw(c, &mut state, 1_000, &mut actions));
+        let cancel_pos = rendered_texts(&out)
+            .into_iter()
+            .find(|(t, _)| t == "Cancel")
+            .unwrap()
+            .1
+            .center();
+        let _ = click_text(&ctx, cancel_pos, |c| {
+            ImportModal::draw(c, &mut state, 1_000, &mut actions);
+        });
+        assert!(state.import_modal.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

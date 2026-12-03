@@ -2261,4 +2261,80 @@ mod tests {
         assert!(r.apply(ev(1_002, EventKind::TeamSync(Vec::new()))));
         assert!(r.scene().teams.is_empty());
     }
+
+    #[test]
+    fn antigravity_lifecycle_with_none_cost_and_post_gone_usage() {
+        let mut r = Reducer::new();
+        let ag_seen = Event {
+            at_ms: 10,
+            source: SourceKind::AgyHook,
+            kind: EventKind::AgentSeen {
+                id: "ag:conv-1".into(),
+                kind: AgentKind::Other,
+                label: Some("ag·proj".into()),
+                parent: None,
+                cwd: Some("/work/proj".into()),
+                role: None,
+                model: Some("gemini".into()),
+                slot: None,
+                pid: None,
+                resume_id: Some("conv-1".into()),
+            },
+        };
+        assert!(r.apply(ag_seen));
+        assert!(r.apply(Event {
+            at_ms: 20,
+            source: SourceKind::AgyHook,
+            kind: EventKind::ToolStart { id: "ag:conv-1".into(), tool: "Read".into(), summary: "a.rs".into() },
+        }));
+        assert!(r.apply(Event {
+            at_ms: 30,
+            source: SourceKind::AgyHook,
+            kind: EventKind::Usage {
+                id: "ag:conv-1".into(),
+                tokens_in: 120,
+                tokens_out: 30,
+                tokens_cache_read: 500,
+                tokens_cache_write: 0,
+                cost_usd: None,
+                context_pct: None,
+                model: Some("gemini".into()),
+            },
+        }));
+        assert_eq!(r.scene().agents["ag:conv-1"].cost_usd, None);
+        assert!((r.scene().total_cost_usd - 0.0).abs() < 1e-9);
+
+        assert!(r.apply(Event {
+            at_ms: 40,
+            source: SourceKind::AgyHook,
+            kind: EventKind::Gone { id: "ag:conv-1".into() },
+        }));
+        assert_eq!(r.scene().agents["ag:conv-1"].state, AgentState::Leaving);
+
+        // Usage arriving while Leaving does not bump last_event_ms or revive the agent.
+        assert!(r.apply(Event {
+            at_ms: 100,
+            source: SourceKind::AgyHook,
+            kind: EventKind::Usage {
+                id: "ag:conv-1".into(),
+                tokens_in: 130,
+                tokens_out: 35,
+                tokens_cache_read: 500,
+                tokens_cache_write: 0,
+                cost_usd: None,
+                context_pct: None,
+                model: None,
+            },
+        }));
+        assert_eq!(r.scene().agents["ag:conv-1"].state, AgentState::Leaving);
+        assert_eq!(r.scene().agents["ag:conv-1"].last_event_ms, 40);
+
+        // Sweep removes after LEAVE_MS; retired_cost stays 0.0 and total_tokens retains 165.
+        r.sweep(500);
+        assert!(r.scene().agents.contains_key("ag:conv-1"));
+        r.sweep(3_000);
+        assert!(!r.scene().agents.contains_key("ag:conv-1"));
+        assert_eq!(r.scene().total_tokens, 165);
+        assert!((r.scene().total_cost_usd - 0.0).abs() < 1e-9);
+    }
 }
