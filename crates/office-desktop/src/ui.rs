@@ -1,14 +1,17 @@
 //! Desktop UI state, pure coordinate & drag-and-drop helpers, and top-level `egui` layout orchestrator.
 
-use crate::components::tab_strip;
+use crate::dock::{default_dock_state, focus_pane, DockPane, OfficeDockViewer};
 use crate::modals::{
     CreditsModal, DispatchModal, FreeRamModal, ImportModal, QuestionModal, SecurityModal,
 };
-use crate::panels::{AgentsPanel, CeoOutfitPanel, ReportsPanel, TeamsPanel, WhiteboardPanel};
-use crate::theme;
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Rounding, Stroke, TextureOptions, Vec2};
+use crate::theme::{self, UiTheme};
+use eframe::egui::{self, Color32, RichText, Rounding, Stroke, TextureOptions};
+use egui_commonmark::CommonMarkCache;
+use egui_dock::{DockArea, DockState};
+use egui_phosphor::regular as icons;
 use office::app::chime::Chime;
 use office::app::fmt;
+use office::app::panels as app_panels;
 use office::app::state::{persist_config, serde_json, PRESET_ORDER};
 use office::render::{CAT_ID, CEO_ID, CREDITS_ID, SECURITY_ID, WHITEBOARD_ID};
 use office_core::assets::{sanitize_pack_name, SOUND_SLOTS, SPRITE_NAMES};
@@ -16,7 +19,9 @@ use office_core::config::{CeoConfig, Config, ShowConfig, SoundsConfig, ThemeMix}
 use office_core::model::{AgentId, AlertLevel, Scene};
 use office_core::paths;
 use office_core::whiteboard::Whiteboard;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub use crate::theme::configure_visuals;
 
@@ -40,6 +45,24 @@ pub enum AgentStatusFilter {
     Working,
     NeedsYou,
     Done,
+}
+
+/// View mode for `AgentsPanel` (Cards vs dense Table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentsViewMode {
+    #[default]
+    Cards,
+    Table,
+}
+
+/// Rolling telemetry snapshot for the 30-minute Telemetry plots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelemetrySample {
+    pub at_ms: u64,
+    pub total_cost_usd: f64,
+    pub active_agents: usize,
+    pub busy_slots: u32,
+    pub free_mb: Option<u32>,
 }
 
 /// Source filter for the Reports / Inbox panel.
@@ -402,10 +425,14 @@ pub struct DesktopState {
     pub selected_agent: Option<AgentId>,
     pub hovered_id: Option<AgentId>,
     pub active_tab: DockTab,
+    pub last_synced_tab: DockTab,
+    pub ui_theme: UiTheme,
+    pub dock_state: DockState<DockPane>,
 
-    // Agents filter/search
+    // Agents filter/search & view mode
     pub agent_search: String,
     pub agent_status_filter: AgentStatusFilter,
+    pub agents_view_mode: AgentsViewMode,
 
     // Whiteboard state
     pub whiteboard: Whiteboard,
@@ -460,6 +487,11 @@ pub struct DesktopState {
     pub banners: Vec<Banner>,
     next_banner_id: u64,
     pub toasts: Vec<Toast>,
+    pub notify_toasts: egui_notify::Toasts,
+
+    // Markdown cache for CommonMarkViewer & rolling 30-min telemetry history
+    pub markdown_cache: CommonMarkCache,
+    pub telemetry_history: VecDeque<TelemetrySample>,
 }
 
 impl DesktopState {
@@ -491,8 +523,12 @@ impl DesktopState {
             selected_agent: None,
             hovered_id: None,
             active_tab: DockTab::Agents,
+            last_synced_tab: DockTab::Agents,
+            ui_theme: UiTheme::default(),
+            dock_state: default_dock_state(),
             agent_search: String::new(),
             agent_status_filter: AgentStatusFilter::All,
+            agents_view_mode: AgentsViewMode::Cards,
             whiteboard,
             whiteboard_path,
             wb_new_title: String::new(),
@@ -531,6 +567,9 @@ impl DesktopState {
             banners: Vec::new(),
             next_banner_id: 1,
             toasts: Vec::new(),
+            notify_toasts: egui_notify::Toasts::default(),
+            markdown_cache: CommonMarkCache::default(),
+            telemetry_history: VecDeque::with_capacity(360),
         }
     }
 
@@ -552,9 +591,22 @@ impl DesktopState {
     }
 
     pub fn push_toast(&mut self, level: AlertLevel, message: impl Into<String>, now_ms: u64) {
+        let msg = message.into();
+        let dur = Some(Duration::from_millis(TOAST_DURATION_MS));
+        match level {
+            AlertLevel::Info => {
+                self.notify_toasts.info(&msg).duration(dur);
+            }
+            AlertLevel::Warn => {
+                self.notify_toasts.warning(&msg).duration(dur);
+            }
+            AlertLevel::Critical => {
+                self.notify_toasts.error(&msg).duration(dur);
+            }
+        }
         self.toasts.push(Toast {
             level,
-            message: message.into(),
+            message: msg,
             until_ms: now_ms.saturating_add(TOAST_DURATION_MS),
         });
         if self.toasts.len() > 4 {
@@ -564,6 +616,41 @@ impl DesktopState {
 
     pub fn expire_toasts(&mut self, now_ms: u64) {
         self.toasts.retain(|t| t.until_ms > now_ms);
+    }
+
+    /// Restore the default `egui_dock` 2-column split layout.
+    pub fn reset_dock_layout(&mut self) {
+        self.dock_state = default_dock_state();
+    }
+
+    /// Sample scene cost/activity/router metrics at most once every 5s into a 30-min rolling window.
+    pub fn record_telemetry(&mut self, scene: &Scene, now_ms: u64) {
+        let should_push = self
+            .telemetry_history
+            .back()
+            .is_none_or(|last| now_ms.saturating_sub(last.at_ms) >= 5_000);
+        if should_push {
+            let active_agents = scene
+                .agents
+                .values()
+                .filter(|a| app_panels::is_active(a.state))
+                .count();
+            self.telemetry_history.push_back(TelemetrySample {
+                at_ms: now_ms,
+                total_cost_usd: scene.total_cost_usd,
+                active_agents,
+                busy_slots: scene.router.busy_slots,
+                free_mb: scene.router.free_mb,
+            });
+            let cutoff = now_ms.saturating_sub(1_800_000);
+            while self
+                .telemetry_history
+                .front()
+                .is_some_and(|s| s.at_ms < cutoff)
+            {
+                self.telemetry_history.pop_front();
+            }
+        }
     }
 
     /// Current uniform theme preset name (or `"custom"` when layers differ).
@@ -615,9 +702,13 @@ impl DesktopState {
         match hit {
             Some(id) if id == WHITEBOARD_ID => {
                 self.active_tab = DockTab::Whiteboard;
+                self.last_synced_tab = DockTab::Whiteboard;
+                focus_pane(&mut self.dock_state, DockPane::Whiteboard);
             }
             Some(id) if id == CEO_ID => {
                 self.active_tab = DockTab::CeoOutfit;
+                self.last_synced_tab = DockTab::CeoOutfit;
+                focus_pane(&mut self.dock_state, DockPane::Customize);
             }
             Some(id) if id == SECURITY_ID => {
                 self.show_security_modal = true;
@@ -631,6 +722,8 @@ impl DesktopState {
             Some(id) => {
                 self.selected_agent = Some(id);
                 self.active_tab = DockTab::Agents;
+                self.last_synced_tab = DockTab::Agents;
+                focus_pane(&mut self.dock_state, DockPane::Agents);
             }
             None => {
                 self.selected_agent = None;
@@ -817,7 +910,14 @@ pub fn draw_desktop_ui(
     let mut actions = Vec::new();
     let mut vp_out = ViewportOutput::default();
 
-    // 1. Handle OS drag-and-drop files (SEC-7: opens confirmation modal; never silently overwrites).
+    // 1. Record rolling telemetry & sync external `active_tab` changes into `dock_state`.
+    state.record_telemetry(scene, now_ms);
+    if state.active_tab != state.last_synced_tab {
+        focus_pane(&mut state.dock_state, DockPane::from_dock_tab(state.active_tab));
+        state.last_synced_tab = state.active_tab;
+    }
+
+    // 2. Handle OS drag-and-drop files (SEC-7: opens confirmation modal; never silently overwrites).
     let dropped = ctx.input(|i| i.raw.dropped_files.clone());
     for file in dropped {
         if let Some(path) = file.path {
@@ -828,10 +928,10 @@ pub fn draw_desktop_ui(
         }
     }
 
-    // 2. Top toolbar.
+    // 3. Top toolbar.
     draw_top_toolbar(ctx, state, scene, now_ms, &mut actions);
 
-    // 3. Dismissible non-fatal error/warning banners.
+    // 4. Dismissible non-fatal error/warning banners.
     if !state.banners.is_empty() {
         let mut to_dismiss = Vec::new();
         egui::TopBottomPanel::top("office_banners").show(ctx, |ui| {
@@ -844,10 +944,14 @@ pub fn draw_desktop_ui(
                     .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(fmt::level_tag(b.level)).strong().color(col));
+                            ui.label(
+                                RichText::new(format!("{} {}", icons::WARNING, fmt::level_tag(b.level)))
+                                    .strong()
+                                    .color(col),
+                            );
                             ui.label(RichText::new(&b.message).color(theme::TEXT_PRIMARY));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Dismiss").clicked() {
+                                if ui.small_button(format!("{} Dismiss", icons::X)).clicked() {
                                     to_dismiss.push(b.id);
                                 }
                             });
@@ -860,117 +964,26 @@ pub fn draw_desktop_ui(
         }
     }
 
-    // 4. Bottom toast / status bar.
-    if !state.toasts.is_empty() {
-        egui::TopBottomPanel::bottom("office_toasts")
-            .exact_height(26.0)
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if let Some(t) = state.toasts.last() {
-                        ui.label(RichText::new("●").color(theme::alert_color(t.level)));
-                        ui.label(RichText::new(&t.message).size(12.0).color(theme::TEXT_SECONDARY));
-                    }
-                });
-            });
+    // 5. Dockable multi-pane workspace (Floorplan + tabbed inspector).
+    {
+        let mut dock_state = std::mem::replace(&mut state.dock_state, DockState::new(vec![]));
+        let mut viewer = OfficeDockViewer {
+            state,
+            scene,
+            frame,
+            now_ms,
+            actions: &mut actions,
+            vp_out: &mut vp_out,
+        };
+        DockArea::new(&mut dock_state)
+            .style(theme::dock_style(ctx))
+            .show(ctx, &mut viewer);
+        state.dock_state = dock_state;
+        state.last_synced_tab = state.active_tab;
     }
 
-    // 5. Right docked side panel with 5 tabs.
-    egui::SidePanel::right("office_dock")
-        .resizable(true)
-        .default_width(365.0)
-        .min_width(280.0)
-        .max_width(560.0)
-        .show(ctx, |ui| {
-            let boss_count = scene.reports.iter().filter(|r| r.to.is_none()).count();
-            let alert_count = state.visible_alerts(scene).len();
-            let (wb_done, wb_total) = state.whiteboard.counts();
-
-            ui.add_space(theme::SPACE_XS);
-            let wb_lbl = if wb_total > 0 {
-                format!("Board ({wb_done}/{wb_total})")
-            } else {
-                "Board".into()
-            };
-            let inbox_lbl = if alert_count > 0 {
-                format!("Inbox ({boss_count}) · !{alert_count}")
-            } else {
-                format!("Inbox ({boss_count})")
-            };
-            let tabs = [
-                (DockTab::Agents, format!("Agents ({})", scene.agents.len())),
-                (DockTab::Teams, format!("Teams ({})", scene.teams.len())),
-                (DockTab::Inbox, inbox_lbl),
-                (DockTab::Whiteboard, wb_lbl),
-                (DockTab::CeoOutfit, "CEO".into()),
-            ];
-            tab_strip(ui, &mut state.active_tab, &tabs);
-            ui.separator();
-
-            match state.active_tab {
-                DockTab::Agents => AgentsPanel::draw(ui, state, scene, now_ms, &mut actions),
-                DockTab::Teams => TeamsPanel::draw(ui, scene, now_ms),
-                DockTab::Whiteboard => WhiteboardPanel::draw(ui, state, scene, now_ms, &mut actions),
-                DockTab::CeoOutfit => CeoOutfitPanel::draw(ui, state, now_ms, &mut actions),
-                DockTab::Inbox => ReportsPanel::draw(ui, state, scene, now_ms),
-            }
-        });
-
-    // 6. Central pixel-art office viewport.
-    egui::CentralPanel::default()
-        .frame(egui::Frame::none().fill(theme::BG_CANVAS))
-        .show(ctx, |ui| {
-            let avail = ui.available_rect_before_wrap();
-            vp_out.avail_points = (avail.width().max(1.0), avail.height().max(1.0));
-
-            if let Some(vf) = frame {
-                let bg = Color32::from_rgba_unmultiplied(vf.backdrop[0], vf.backdrop[1], vf.backdrop[2], 255);
-                ui.painter().rect_filled(avail, 0.0, bg);
-
-                let (dx, dy, dw, dh) = aspect_fit_rect(
-                    (avail.min.x, avail.min.y, avail.width(), avail.height()),
-                    vf.logical_size,
-                );
-                let img_rect = Rect::from_min_size(Pos2::new(dx, dy), Vec2::new(dw, dh));
-                ui.painter().image(
-                    vf.texture.id(),
-                    img_rect,
-                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-
-                let resp = ui.allocate_rect(avail, egui::Sense::click());
-                let raw_rect = (img_rect.min.x, img_rect.min.y, img_rect.width(), img_rect.height());
-                if let Some(pos) = resp.hover_pos() {
-                    vp_out.hover_logical = pointer_to_logical((pos.x, pos.y), raw_rect, vf.logical_size);
-                }
-                if resp.clicked() {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        vp_out.click_logical = pointer_to_logical((pos.x, pos.y), raw_rect, vf.logical_size);
-                    }
-                }
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("Initializing pixel-art office…").color(theme::TEXT_MUTED));
-                });
-            }
-
-            if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-                ui.painter()
-                    .rect_filled(avail, 0.0, Color32::from_rgba_unmultiplied(18, 28, 48, 185));
-                ui.painter().rect_stroke(
-                    avail.shrink(theme::SPACE_LG),
-                    Rounding::same(10.0),
-                    Stroke::new(2.0_f32, theme::BORDER_SELECTED),
-                );
-                ui.painter().text(
-                    avail.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Drop Theme Pack folder, CEO Outfit PNG/folder, or Sound WAV to import",
-                    egui::FontId::proportional(16.0),
-                    Color32::WHITE,
-                );
-            }
-        });
+    // 6. Floating toasts (`egui_notify`).
+    state.notify_toasts.show(ctx);
 
     // 7. Modals
     ImportModal::draw(ctx, state, now_ms, &mut actions);
@@ -994,7 +1007,12 @@ fn draw_top_toolbar(
         .exact_height(38.0)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new("AGENT OFFICE").strong().size(14.0).color(theme::TEXT_PRIMARY));
+                ui.label(
+                    RichText::new(format!("{} AGENT OFFICE", icons::BUILDINGS))
+                        .strong()
+                        .size(14.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
                 if state.demo {
                     ui.label(
                         RichText::new("DEMO")
@@ -1006,12 +1024,12 @@ fn draw_top_toolbar(
                 }
                 ui.separator();
 
-                ui.label(RichText::new("Theme:").color(theme::TEXT_SECONDARY));
+                ui.label(RichText::new(format!("{} Office:", icons::MAP_TRIFOLD)).color(theme::TEXT_SECONDARY));
                 let current_label = state.active_theme_label().to_string();
                 let mut picked_theme: Option<String> = None;
                 egui::ComboBox::from_id_salt("theme_preset_combo")
                     .selected_text(&current_label)
-                    .width(126.0)
+                    .width(110.0)
                     .show_ui(ui, |ui| {
                         for name in &state.available_themes {
                             if ui.selectable_label(current_label == *name, name).clicked() {
@@ -1022,16 +1040,59 @@ fn draw_top_toolbar(
                 if let Some(name) = picked_theme {
                     actions.extend(state.select_theme_preset(&name, now_ms));
                 }
-                if ui.button("Next").on_hover_text("Cycle to next theme preset").clicked() {
+                if ui
+                    .button(format!("{} Next", icons::ARROW_RIGHT))
+                    .on_hover_text("Cycle to next office theme preset")
+                    .clicked()
+                {
                     actions.extend(state.cycle_theme_preset(now_ms));
                 }
-                if ui.button("Reload Themes").on_hover_text("Reload theme packs and sprites from disk").clicked() {
+                if ui
+                    .button(format!("{} Reload", icons::ARROWS_CLOCKWISE))
+                    .on_hover_text("Reload theme packs and sprites from disk")
+                    .clicked()
+                {
                     actions.push(UiAction::ReloadThemes);
                 }
 
                 ui.separator();
 
-                let sound_lbl = if state.sound { "Sound: ON" } else { "Sound: OFF" };
+                ui.label(RichText::new(format!("{} UI:", icons::PALETTE)).color(theme::TEXT_SECONDARY));
+                let mut picked_ui_theme = state.ui_theme;
+                egui::ComboBox::from_id_salt("ui_theme_combo")
+                    .selected_text(state.ui_theme.label())
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for variant in UiTheme::ALL {
+                            ui.selectable_value(&mut picked_ui_theme, variant, variant.label());
+                        }
+                    });
+                if picked_ui_theme != state.ui_theme {
+                    state.ui_theme = picked_ui_theme;
+                    theme::apply_ui_theme(ctx, state.ui_theme);
+                    state.push_toast(
+                        AlertLevel::Info,
+                        format!("UI Theme: {}", state.ui_theme.label()),
+                        now_ms,
+                    );
+                }
+
+                if ui
+                    .button(format!("{} Reset Layout", icons::LAYOUT))
+                    .on_hover_text("Restore default 2-column dock layout")
+                    .clicked()
+                {
+                    state.reset_dock_layout();
+                    state.push_toast(AlertLevel::Info, "Dock layout reset", now_ms);
+                }
+
+                ui.separator();
+
+                let sound_lbl = if state.sound {
+                    format!("{} Sound", icons::SPEAKER_HIGH)
+                } else {
+                    format!("{} Muted", icons::SPEAKER_SLASH)
+                };
                 if ui.selectable_label(state.sound, sound_lbl).clicked() {
                     let next = !state.sound;
                     state.sound = next;
@@ -1039,7 +1100,11 @@ fn draw_top_toolbar(
                     actions.push(UiAction::ToggleSound(next));
                 }
 
-                let notif_lbl = if state.notifications { "Notify: ON" } else { "Notify: OFF" };
+                let notif_lbl = if state.notifications {
+                    format!("{} Notify", icons::BELL)
+                } else {
+                    format!("{} Quiet", icons::BELL_SLASH)
+                };
                 if ui.selectable_label(state.notifications, notif_lbl).clicked() {
                     let next = !state.notifications;
                     state.notifications = next;
@@ -1049,7 +1114,7 @@ fn draw_top_toolbar(
 
                 ui.separator();
 
-                ui.menu_button("Import…", |ui| {
+                ui.menu_button(format!("{} Import…", icons::DOWNLOAD_SIMPLE), |ui| {
                     if ui.button("Theme Pack (folder)…").clicked() {
                         ui.close_menu();
                         if let Some(dir) = rfd::FileDialog::new().set_title("Import Theme Pack Folder").pick_folder() {
@@ -1114,7 +1179,7 @@ fn draw_top_toolbar(
                             .color(theme::TEXT_SECONDARY),
                     );
                     if ui
-                        .small_button(format!("🛡 {}/{}", scene.guard_allows, scene.guard_denials))
+                        .small_button(format!("{} {}/{}", icons::SHIELD_CHECK, scene.guard_allows, scene.guard_denials))
                         .on_hover_text("Security Desk (guard allows/denials)")
                         .clicked()
                     {
@@ -1131,7 +1196,7 @@ fn draw_top_toolbar(
                         theme::STATUS_DONE
                     };
                     if ui
-                        .small_button(RichText::new(format!("${spend:.2}")).color(quota_col))
+                        .small_button(RichText::new(format!("{} ${spend:.2}", icons::COINS)).color(quota_col))
                         .on_hover_text("Credits & Quota breakdown")
                         .clicked()
                     {
@@ -1206,9 +1271,10 @@ mod tests {
     use super::*;
     use crate::components::{
         action_button, badge, card_frame, empty_state, metric_tile, search_bar, section_header,
-        status_pill,
+        status_pill, tab_strip,
     };
     use crate::panels::{filter_reports, parse_structured_sections, report_source};
+    use eframe::egui::{Pos2, Rect, Vec2};
     use office_core::model::{Report, ReportKind, SwarmMember, SwarmTeam};
     use std::sync::atomic::{AtomicU64, Ordering};
 

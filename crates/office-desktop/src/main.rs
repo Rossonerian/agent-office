@@ -1,6 +1,7 @@
 //! Native cross-platform pixel-art desktop app for Agent Office (`eframe`/`egui`).
 
 mod components;
+mod dock;
 mod modals;
 mod panels;
 mod theme;

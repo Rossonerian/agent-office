@@ -107,6 +107,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("f", "Reply / follow-up to selected agent"),
     ("K", "Free RAM — kill idle agents"),
     ("R", "Reap orphan agy processes"),
+    ("D", "Clear stale desks (no live PID)"),
     ("A", "Approve all pending permissions"),
     ("i", "Open Boss Inbox"),
     ("o", "Open terminal for selected session"),
@@ -116,6 +117,10 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("$", "Credits & Quota — spend vs budget"),
     ("O", "CEO Outfit"),
 ];
+
+fn is_stale_desk(a: &Agent) -> bool {
+    a.pid.is_none_or(|p| p <= 1) && matches!(a.state, AgentState::Idle | AgentState::Done | AgentState::Error)
+}
 
 /// Candidates for the Free RAM dialog: idle/done agents with live PIDs and no active children,
 /// sorted by RSS descending, then idle duration descending, then agent id ascending.
@@ -921,10 +926,40 @@ impl App {
             .unwrap_or_else(|| ".".into())
     }
 
+    pub(crate) fn stale_desk_count(&self, scene: &Scene) -> usize {
+        scene.agents.values().filter(|a| is_stale_desk(a) && !self.is_hidden(&a.id)).count()
+    }
+
+    fn clear_stale_desks(&mut self, scene: &Scene, now_ms: u64) -> usize {
+        let stale_ids: Vec<String> = scene
+            .agents
+            .values()
+            .filter(|a| is_stale_desk(a) && !self.is_hidden(&a.id))
+            .map(|a| a.id.clone())
+            .collect();
+        let count = stale_ids.len();
+        if count > 0 {
+            if self.selected.as_deref().is_some_and(|sel| stale_ids.iter().any(|id| id == sel)) {
+                self.selected = None;
+            }
+            self.hidden_agents.extend(stale_ids);
+            self.pending_hidden = Some(self.hidden_agents.clone());
+            self.persist(now_ms);
+            self.toast(
+                format!("cleared {count} stale desk{}", if count == 1 { "" } else { "s" }),
+                AlertLevel::Info,
+                now_ms,
+            );
+        } else {
+            self.toast("no stale desks without live PIDs", AlertLevel::Info, now_ms);
+        }
+        count
+    }
+
     fn open_free_ram(&mut self, scene: &Scene, now_ms: u64) {
         let targets = idle_kill_candidates(scene, now_ms);
         let checked = vec![true; targets.len()];
-        if targets.is_empty() && scene.router_extra.orphans == 0 {
+        if targets.is_empty() && scene.router_extra.orphans == 0 && self.stale_desk_count(scene) == 0 {
             self.popup = Popup::None;
             self.toast("no idle killable agents", AlertLevel::Info, now_ms);
         } else {
@@ -1020,6 +1055,9 @@ impl App {
             },
             "K" => self.open_free_ram(scene, now_ms),
             "R" => self.reap_orphans_with_toast(ctl, now_ms),
+            "D" => {
+                self.clear_stale_desks(scene, now_ms);
+            }
             "A" => self.open_approve_all(scene, now_ms),
             "i" => {
                 if scene.reports.iter().any(|r| r.to.is_none()) {
@@ -1423,27 +1461,7 @@ impl App {
                         self.reap_orphans_with_toast(ctl, now_ms);
                     }
                     KeyCode::Char('D') => {
-                        let stale_ids: Vec<String> = scene
-                            .agents
-                            .values()
-                            .filter(|a| {
-                                a.pid.is_none_or(|p| p <= 1)
-                                    && matches!(a.state, AgentState::Idle | AgentState::Done | AgentState::Error)
-                                    && !self.is_hidden(&a.id)
-                            })
-                            .map(|a| a.id.clone())
-                            .collect();
-                        let count = stale_ids.len();
-                        for id in stale_ids {
-                            self.hidden_agents.push(id);
-                        }
-                        if count > 0 {
-                            self.pending_hidden = Some(self.hidden_agents.clone());
-                            self.persist(now_ms);
-                            self.toast(format!("cleared {count} stale desk{}", if count == 1 { "" } else { "s" }), AlertLevel::Info, now_ms);
-                        } else {
-                            self.toast("no stale desks without live PIDs", AlertLevel::Info, now_ms);
-                        }
+                        self.clear_stale_desks(scene, now_ms);
                         self.popup = Popup::None;
                     }
                     KeyCode::Enter => {
@@ -1607,7 +1625,7 @@ impl App {
                         self.popup = Popup::None;
                         self.run_action(act, scene, view, ctl, now_ms);
                     }
-                    KeyCode::Char(c @ ('p' | 'f' | 'K' | 'R' | 'A' | 'i' | 'o' | 'B' | 'b' | 'S' | '$' | 'O')) => {
+                    KeyCode::Char(c @ ('p' | 'f' | 'K' | 'R' | 'D' | 'A' | 'i' | 'o' | 'B' | 'b' | 'S' | '$' | 'O')) => {
                         self.popup = Popup::None;
                         let mut buf = [0u8; 4];
                         self.run_action(c.encode_utf8(&mut buf), scene, view, ctl, now_ms);
@@ -2178,6 +2196,9 @@ impl App {
                 None => self.toast("no agent selected", AlertLevel::Info, now_ms),
             },
             KeyCode::Char('K') => self.open_free_ram(scene, now_ms),
+            KeyCode::Char('D') => {
+                self.clear_stale_desks(scene, now_ms);
+            }
             KeyCode::Char('p') => {
                 self.popup = Popup::Dispatch {
                     field: 2,
@@ -4110,5 +4131,59 @@ mod tests {
         h.press(code(KeyCode::Down));
         h.press(code(KeyCode::Enter));
         assert!(h.toast().contains("no longer active"), "{}", h.toast());
+    }
+
+    #[test]
+    fn clear_stale_desks_via_main_d_actions_d_and_k_opens_free_ram_for_stale() {
+        let mut h = Harness::new();
+        h.scene.agents.clear();
+        h.scene.router_extra.orphans = 0;
+
+        let mut stale_idle = agent("cc:stale-idle", AgentKind::Claude, None);
+        stale_idle.pid = None;
+        stale_idle.state = AgentState::Idle;
+
+        let mut stale_err = agent("cc:stale-err", AgentKind::Claude, None);
+        stale_err.pid = Some(1);
+        stale_err.state = AgentState::Error;
+
+        let mut working_no_pid = agent("cc:working", AgentKind::Claude, None);
+        working_no_pid.pid = None;
+        working_no_pid.state = AgentState::Typing;
+
+        for a in [stale_idle, stale_err, working_no_pid] {
+            h.scene.agents.insert(a.id.clone(), a);
+        }
+        h.app.selected = Some("cc:stale-idle".into());
+
+        // K opens Popup::FreeRam even when only stale desks exist.
+        h.press(key('K'));
+        assert!(matches!(&h.app.popup, Popup::FreeRam { targets, .. } if targets.is_empty()));
+        h.press(code(KeyCode::Esc));
+        assert_eq!(h.app.popup, Popup::None);
+
+        // Main-view 'D' clears all stale desks and clears selection if it was stale.
+        h.press(key('D'));
+        assert!(h.app.is_hidden("cc:stale-idle"));
+        assert!(h.app.is_hidden("cc:stale-err"));
+        assert!(!h.app.is_hidden("cc:working"));
+        assert_eq!(h.app.selected, None);
+        assert!(h.app.pending_hidden.is_some());
+        assert!(h.toast().contains("cleared 2 stale desks"), "{}", h.toast());
+
+        // Pressing 'D' again when none remain shows empty toast.
+        h.press(key('D'));
+        assert!(h.toast().contains("no stale desks without live PIDs"), "{}", h.toast());
+
+        // Unhide all, then test Space -> D via Popup::Actions.
+        h.press(key('U'));
+        assert!(!h.app.is_hidden("cc:stale-idle"));
+        h.press(key(' '));
+        assert!(matches!(h.app.popup, Popup::Actions { .. }));
+        h.press(key('D'));
+        assert_eq!(h.app.popup, Popup::None);
+        assert!(h.app.is_hidden("cc:stale-idle"));
+        assert!(h.app.is_hidden("cc:stale-err"));
+        assert!(h.toast().contains("cleared 2 stale desks"), "{}", h.toast());
     }
 }

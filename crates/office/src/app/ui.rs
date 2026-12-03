@@ -891,16 +891,19 @@ fn draw_free_ram_btn(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, no
     let cands = super::state::idle_kill_candidates(scene, now_ms);
     let total_mb: u32 = cands.iter().map(|c| c.rss_mb).sum();
     let orphans = scene.router_extra.orphans;
+    let stale_n = app.stale_desk_count(scene);
     let text = if !cands.is_empty() && total_mb > 0 {
         format!(" [K] Free RAM (~{total_mb} MB · {} idle) ", cands.len())
     } else if !cands.is_empty() {
         format!(" [K] Free RAM ({} idle) ", cands.len())
     } else if orphans > 0 {
         format!(" [K] Free RAM ({orphans} orphan agy) ")
+    } else if stale_n > 0 {
+        format!(" [K/D] Clear {stale_n} stale ")
     } else {
         " [K] Free RAM (0 idle) ".to_string()
     };
-    let style = if !cands.is_empty() || orphans > 0 {
+    let style = if !cands.is_empty() || orphans > 0 || stale_n > 0 {
         Style::new().bg(Color::Rgb(0x3a, 0x2e, 0x16)).fg(Color::Yellow).bold()
     } else {
         Style::new().bg(Color::Rgb(0x22, 0x25, 0x2c)).fg(Color::DarkGray)
@@ -2187,15 +2190,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             let sessions_n = targets.iter().filter(|t| !t.is_orphan && !t.is_subagent).count();
             let subs_n = targets.iter().filter(|t| !t.is_orphan && t.is_subagent).count();
             let orphan_n = targets.iter().filter(|t| t.is_orphan).count() + scene.router_extra.orphans as usize;
-            let stale_n = scene
-                .agents
-                .values()
-                .filter(|a| {
-                    a.pid.is_none_or(|p| p <= 1)
-                        && matches!(a.state, office_core::AgentState::Idle | office_core::AgentState::Done | office_core::AgentState::Error)
-                        && !app.is_hidden(&a.id)
-                })
-                .count();
+            let stale_n = app.stale_desk_count(scene);
             let [hdr_a, search_a, list_a, hint_a] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -3229,6 +3224,22 @@ mod tests {
         app.sidebar = false;
         let _ = render(&mut app, &scene, &mut office, 120, 40);
         assert_eq!(app.layout.free_ram_btn, Rect::default());
+    }
+
+    #[test]
+    fn free_ram_btn_shows_clear_stale_when_only_stale_desks_exist() {
+        let (mut app, mut scene) = test_app();
+        let mut office = OfficeCtx::new(None, None);
+        for a in scene.agents.values_mut() {
+            a.pid = None;
+            a.state = office_core::AgentState::Typing;
+        }
+        if let Some(a) = scene.agents.get_mut("agy:4242") {
+            a.state = office_core::AgentState::Idle;
+        }
+        scene.router_extra.orphans = 0;
+        let s = render(&mut app, &scene, &mut office, 120, 40);
+        assert!(s.contains("[K/D] Clear 1 stale"), "{s}");
     }
 
     #[test]

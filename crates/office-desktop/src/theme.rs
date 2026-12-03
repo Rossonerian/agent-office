@@ -4,7 +4,9 @@ use eframe::egui::{self, Color32, Rounding, Stroke};
 use office_core::model::{AgentKind, AgentState, AlertLevel};
 
 // Surface palette (dark studio)
+#[allow(dead_code)]
 pub const BG_CANVAS: Color32 = Color32::from_rgb(14, 16, 22);
+#[allow(dead_code)]
 pub const BG_PANEL: Color32 = Color32::from_rgb(18, 20, 26);
 pub const BG_CARD: Color32 = Color32::from_rgb(24, 27, 35);
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(30, 34, 46);
@@ -40,21 +42,80 @@ pub const ROUNDING_MD: f32 = 6.0;
 pub const ROUNDING_LG: f32 = 8.0;
 pub const ROUNDING_PILL: f32 = 10.0;
 
-/// Apply our dark-studio `egui` visual theme once at startup.
+/// Active Catppuccin UI theme variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTheme {
+    #[default]
+    Mocha,
+    Macchiato,
+    Frappe,
+    Latte,
+}
+
+impl UiTheme {
+    pub const ALL: [UiTheme; 4] = [
+        UiTheme::Mocha,
+        UiTheme::Macchiato,
+        UiTheme::Frappe,
+        UiTheme::Latte,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiTheme::Mocha => "Mocha",
+            UiTheme::Macchiato => "Macchiato",
+            UiTheme::Frappe => "Frappe",
+            UiTheme::Latte => "Latte",
+        }
+    }
+
+    pub fn catppuccin_theme(self) -> catppuccin_egui::Theme {
+        match self {
+            UiTheme::Mocha => catppuccin_egui::MOCHA,
+            UiTheme::Macchiato => catppuccin_egui::MACCHIATO,
+            UiTheme::Frappe => catppuccin_egui::FRAPPE,
+            UiTheme::Latte => catppuccin_egui::LATTE,
+        }
+    }
+}
+
+/// Apply Phosphor icon fonts and the default Catppuccin Mocha theme once at startup.
 pub fn configure_visuals(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_PANEL;
-    visuals.panel_fill = BG_PANEL;
-    visuals.faint_bg_color = BG_CARD;
-    visuals.extreme_bg_color = BG_CANVAS;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 50, 64);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 64, 84);
-    visuals.selection.bg_fill = Color32::from_rgb(56, 98, 168);
-    visuals.selection.stroke = Stroke::new(1.0_f32, BORDER_SELECTED);
-    visuals.window_rounding = Rounding::same(ROUNDING_LG);
-    ctx.set_visuals(visuals);
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    ctx.set_fonts(fonts);
+    apply_ui_theme(ctx, UiTheme::default());
+}
+
+/// Apply the selected Catppuccin `UiTheme` to `ctx` with refined rounding.
+pub fn apply_ui_theme(ctx: &egui::Context, ui_theme: UiTheme) {
+    catppuccin_egui::set_theme(ctx, ui_theme.catppuccin_theme());
+    ctx.style_mut(|style| {
+        style.visuals.window_rounding = Rounding::same(ROUNDING_LG);
+    });
+}
+
+/// Build an `egui_dock::Style` derived from the active Catppuccin `egui` theme.
+pub fn dock_style(ctx: &egui::Context) -> egui_dock::Style {
+    let egui_style = ctx.style();
+    let mut style = egui_dock::Style::from_egui(egui_style.as_ref());
+    let visuals = &egui_style.visuals;
+    style.tab_bar.bg_fill = visuals.faint_bg_color;
+    style.tab_bar.hline_color = visuals.widgets.noninteractive.bg_stroke.color;
+    style.tab.tab_body.bg_fill = visuals.panel_fill;
+    style.tab.tab_body.stroke = Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color);
+    style.tab.active.bg_fill = visuals.panel_fill;
+    style.tab.active.text_color = visuals.strong_text_color();
+    style.tab.focused.bg_fill = visuals.panel_fill;
+    style.tab.focused.text_color = visuals.selection.stroke.color;
+    style.tab.inactive.bg_fill = visuals.faint_bg_color;
+    style.tab.inactive.text_color = visuals.text_color();
+    style.tab.hovered.bg_fill = visuals.widgets.hovered.bg_fill;
+    style.tab.hovered.text_color = visuals.strong_text_color();
+    style.separator.color_idle = visuals.widgets.noninteractive.bg_stroke.color;
+    style.separator.color_hovered = visuals.selection.stroke.color;
+    style.separator.color_dragged = visuals.selection.stroke.color;
+    style
 }
 
 pub fn state_badge_color(state: AgentState) -> Color32 {
@@ -95,5 +156,27 @@ pub fn banner_bg(level: AlertLevel) -> Color32 {
         AlertLevel::Critical => Color32::from_rgb(78, 26, 28),
         AlertLevel::Warn => Color32::from_rgb(74, 58, 22),
         AlertLevel::Info => Color32::from_rgb(28, 48, 76),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_theme_defaults_to_mocha_and_applies_all_variants() {
+        assert_eq!(UiTheme::default(), UiTheme::Mocha);
+        assert_eq!(UiTheme::ALL.len(), 4);
+
+        let ctx = egui::Context::default();
+        configure_visuals(&ctx);
+
+        for variant in UiTheme::ALL {
+            apply_ui_theme(&ctx, variant);
+            let style = dock_style(&ctx);
+            let expected_light = matches!(variant, UiTheme::Latte);
+            assert_eq!(ctx.style().visuals.dark_mode, !expected_light);
+            assert_eq!(style.tab.active.bg_fill, ctx.style().visuals.panel_fill);
+        }
     }
 }

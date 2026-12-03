@@ -6,10 +6,14 @@ use crate::components::{
 };
 use crate::theme;
 use crate::ui::{
-    parse_hex_color32, render_markdown_preview, AgentStatusFilter, DesktopState, DockTab,
-    ReportSourceFilter, ReportViewMode, UiAction,
+    parse_hex_color32, render_markdown_preview, AgentStatusFilter, AgentsViewMode, DesktopState,
+    DockTab, ReportSourceFilter, ReportViewMode, UiAction,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
+use egui_commonmark::CommonMarkViewer;
+use egui_extras::{Column, TableBuilder};
+use egui_phosphor::regular as icons;
+use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints};
 use office::app::fmt;
 use office::app::panels as app_panels;
 use office::app::reader;
@@ -239,16 +243,30 @@ impl AgentsPanel {
 
         ui.add_space(theme::SPACE_SM);
 
-        // Search & status filter strip.
+        // Search, status filter strip, and Cards / Table view toggle.
         search_bar(ui, &mut state.agent_search, "Filter agents by name, role, activity…");
         ui.add_space(theme::SPACE_XS);
-        let filter_items = [
-            (AgentStatusFilter::All, "All".to_string()),
-            (AgentStatusFilter::Working, "Working".to_string()),
-            (AgentStatusFilter::NeedsYou, "Needs You".to_string()),
-            (AgentStatusFilter::Done, "Done".to_string()),
-        ];
-        tab_strip(ui, &mut state.agent_status_filter, &filter_items);
+        ui.horizontal_wrapped(|ui| {
+            let filter_items = [
+                (AgentStatusFilter::All, "All".to_string()),
+                (AgentStatusFilter::Working, "Working".to_string()),
+                (AgentStatusFilter::NeedsYou, "Needs You".to_string()),
+                (AgentStatusFilter::Done, "Done".to_string()),
+            ];
+            tab_strip(ui, &mut state.agent_status_filter, &filter_items);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(
+                    &mut state.agents_view_mode,
+                    AgentsViewMode::Table,
+                    format!("{} Table", icons::TABLE),
+                );
+                ui.selectable_value(
+                    &mut state.agents_view_mode,
+                    AgentsViewMode::Cards,
+                    format!("{} Cards", icons::SQUARES_FOUR),
+                );
+            });
+        });
 
         ui.add_space(theme::SPACE_SM);
 
@@ -370,6 +388,8 @@ impl AgentsPanel {
                 "Try clearing the search or status filter."
             };
             empty_state(ui, "No matching agents", hint);
+        } else if state.agents_view_mode == AgentsViewMode::Table {
+            draw_agents_table(ui, state, scene, &rows, now_ms, actions);
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("agents_scroll")
@@ -438,6 +458,147 @@ impl AgentsPanel {
             }
         }
     }
+}
+
+fn draw_agents_table(
+    ui: &mut egui::Ui,
+    state: &mut DesktopState,
+    scene: &Scene,
+    rows: &[(AgentId, usize)],
+    now_ms: u64,
+    actions: &mut Vec<UiAction>,
+) {
+    let text_height = 24.0;
+    egui::ScrollArea::horizontal()
+        .id_salt("agents_table_hscroll")
+        .show(ui, |ui| {
+            TableBuilder::new(ui)
+                .id_salt("agents_table")
+                .striped(true)
+                .resizable(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(110.0).at_least(70.0)) // Agent
+                .column(Column::initial(72.0).at_least(50.0))  // Team
+                .column(Column::initial(70.0).at_least(55.0))  // State
+                .column(Column::initial(54.0).at_least(42.0))  // Cost
+                .column(Column::initial(58.0).at_least(44.0))  // Tokens
+                .column(Column::initial(56.0).at_least(42.0))  // RAM
+                .column(Column::initial(54.0).at_least(42.0))  // Elapsed
+                .column(Column::remainder().at_least(130.0))   // Actions
+                .header(22.0, |mut header| {
+                    for title in ["Agent", "Team", "State", "Cost", "Tokens", "RAM", "Elapsed", "Actions"] {
+                        header.col(|ui| {
+                            ui.strong(title);
+                        });
+                    }
+                })
+                .body(|mut body| {
+                    for (id, depth) in rows {
+                        let Some(agent) = scene.agents.get(id) else {
+                            continue;
+                        };
+                        let is_sel = state.selected_agent.as_deref() == Some(id.as_str());
+                        let team_name = team_for_agent(scene, &agent.id).unwrap_or("-");
+                        body.row(text_height, |mut row| {
+                            row.col(|ui| {
+                                let name = fmt::tree_label(&agent.label, *depth);
+                                if ui
+                                    .selectable_label(
+                                        is_sel,
+                                        RichText::new(name)
+                                            .strong()
+                                            .color(theme::kind_badge_color(agent.kind)),
+                                    )
+                                    .clicked()
+                                {
+                                    state.selected_agent = Some(agent.id.clone());
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.label(RichText::new(team_name).size(11.0).color(theme::TEXT_SECONDARY));
+                            });
+                            row.col(|ui| {
+                                status_pill(
+                                    ui,
+                                    fmt::state_short(agent.state),
+                                    theme::state_badge_color(agent.state),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.label(
+                                    RichText::new(format!("${}", fmt::fmt_cost_short_optional(agent.cost_usd)))
+                                        .monospace()
+                                        .size(11.0),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.label(
+                                    RichText::new(fmt::fmt_tokens(agent.tokens_shown()))
+                                        .monospace()
+                                        .size(11.0),
+                                );
+                            });
+                            row.col(|ui| {
+                                let ram = agent
+                                    .rss_mb
+                                    .map(|m| format!("{m}M"))
+                                    .unwrap_or_else(|| "-".into());
+                                ui.label(RichText::new(ram).monospace().size(11.0));
+                            });
+                            row.col(|ui| {
+                                let elapsed = fmt::fmt_elapsed_short(now_ms.saturating_sub(agent.started_ms));
+                                ui.label(RichText::new(elapsed).monospace().size(11.0));
+                            });
+                            row.col(|ui| {
+                                ui.horizontal(|ui| {
+                                    if let Some(pid) = agent.pid.filter(|&p| p > 1) {
+                                        let is_idle = matches!(
+                                            agent.state,
+                                            AgentState::Idle | AgentState::Done | AgentState::Error
+                                        );
+                                        let lbl = if is_idle {
+                                            format!("{} Kill Switch", icons::SKULL)
+                                        } else {
+                                            format!("{} Cancel", icons::STOP)
+                                        };
+                                        if ui.small_button(lbl).clicked() {
+                                            actions.push(UiAction::CancelAgent {
+                                                id: agent.id.clone(),
+                                                pid,
+                                            });
+                                        }
+                                    } else if matches!(
+                                        agent.state,
+                                        AgentState::Idle | AgentState::Done | AgentState::Error
+                                    ) && ui.small_button("Dismiss").clicked()
+                                    {
+                                        actions.push(UiAction::DismissAgent {
+                                            id: agent.id.clone(),
+                                        });
+                                    }
+                                    if agent.resume_id.is_some()
+                                        && ui.small_button(format!("{} Resume", icons::PLAY)).clicked()
+                                    {
+                                        actions.push(UiAction::ResumeAgent {
+                                            id: agent.id.clone(),
+                                        });
+                                    }
+                                    if ui.small_button(format!("{} Hide", icons::EYE_SLASH)).clicked() {
+                                        if !state.hidden_agents.contains(&agent.id) {
+                                            state.hidden_agents.push(agent.id.clone());
+                                            state.persist_now(now_ms);
+                                            actions.push(UiAction::ApplyHiddenAgents);
+                                        }
+                                        if state.selected_agent.as_deref() == Some(agent.id.as_str()) {
+                                            state.selected_agent = None;
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -855,7 +1016,11 @@ impl ReportsPanel {
                                                     .color(theme::TEXT_MUTED),
                                             );
                                         } else {
-                                            render_markdown_preview(ui, brief_src);
+                                            CommonMarkViewer::new().show(
+                                                ui,
+                                                &mut state.markdown_cache,
+                                                brief_src,
+                                            );
                                         }
                                     }
                                     ReportViewMode::Full => {
@@ -866,7 +1031,11 @@ impl ReportsPanel {
                                                     .color(theme::ACCENT_PRIMARY),
                                             );
                                         }
-                                        render_markdown_preview(ui, &parsed.content);
+                                        CommonMarkViewer::new().show(
+                                            ui,
+                                            &mut state.markdown_cache,
+                                            &parsed.content,
+                                        );
                                     }
                                     ReportViewMode::Raw => {
                                         ui.label(RichText::new(&report.body).monospace().size(11.0));
@@ -911,6 +1080,140 @@ impl ReportsPanel {
                 }
             });
         }
+    }
+}
+
+/// Interactive Telemetry panel (`DockPane::Telemetry`) with `egui_plot` charts.
+pub struct TelemetryPanel;
+
+impl TelemetryPanel {
+    pub fn draw(ui: &mut egui::Ui, state: &DesktopState, scene: &Scene, now_ms: u64) {
+        egui::ScrollArea::vertical()
+            .id_salt("telemetry_scroll")
+            .show(ui, |ui| {
+                section_header(
+                    ui,
+                    "Live Telemetry (30-min Window)",
+                    Some("Cost, agent activity, and router RAM/slot utilization"),
+                );
+                ui.add_space(theme::SPACE_XS);
+
+                let active_count = scene
+                    .agents
+                    .values()
+                    .filter(|a| app_panels::is_active(a.state))
+                    .count();
+                let max_slots = scene.router.max_concurrent.or(scene.router.capacity).unwrap_or(0);
+                let free_ram = scene
+                    .router
+                    .free_mb
+                    .map(|m| format!("{m} MB"))
+                    .unwrap_or_else(|| "—".into());
+
+                ui.horizontal_wrapped(|ui| {
+                    metric_tile(
+                        ui,
+                        "Total Cost",
+                        &fmt::fmt_cost(scene.total_cost_usd),
+                        theme::STATUS_DONE,
+                    );
+                    metric_tile(
+                        ui,
+                        "Tokens",
+                        &fmt::fmt_tokens(scene.total_tokens),
+                        theme::ACCENT_PRIMARY,
+                    );
+                    metric_tile(
+                        ui,
+                        "Active",
+                        &format!("{active_count}/{}", scene.agents.len()),
+                        theme::STATUS_WORKING,
+                    );
+                    metric_tile(
+                        ui,
+                        "Slots",
+                        &format!("{}/{max_slots}", scene.router.busy_slots),
+                        theme::STATUS_THINKING,
+                    );
+                    metric_tile(ui, "Free RAM", &free_ram, theme::STATUS_WAITING);
+                });
+
+                ui.add_space(theme::SPACE_SM);
+
+                // Plot 1: 30-min Cost & Active Agents
+                card_frame(ui, Some("30-min Cost ($) & Active Agents"), |ui| {
+                    let mut cost_pts: Vec<[f64; 2]> = Vec::new();
+                    let mut act_pts: Vec<[f64; 2]> = Vec::new();
+                    if state.telemetry_history.is_empty() {
+                        cost_pts.push([0.0, scene.total_cost_usd]);
+                        act_pts.push([0.0, active_count as f64]);
+                    } else {
+                        for s in &state.telemetry_history {
+                            let mins_ago = -((now_ms.saturating_sub(s.at_ms)) as f64 / 60_000.0);
+                            cost_pts.push([mins_ago, s.total_cost_usd]);
+                            act_pts.push([mins_ago, s.active_agents as f64]);
+                        }
+                    }
+
+                    Plot::new("telemetry_cost_activity_plot")
+                        .height(170.0)
+                        .legend(Legend::default())
+                        .x_axis_label("Minutes from now")
+                        .show(ui, |plot_ui| {
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(cost_pts))
+                                    .name("Cost (USD)")
+                                    .color(theme::STATUS_DONE),
+                            );
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(act_pts))
+                                    .name("Active Agents")
+                                    .color(theme::ACCENT_PRIMARY),
+                            );
+                        });
+                });
+
+                ui.add_space(theme::SPACE_SM);
+
+                // Plot 2: Router RAM & Slot Usage
+                card_frame(ui, Some("Router RAM & Slot Usage"), |ui| {
+                    let free_mb = scene.router.free_mb.unwrap_or(0) as f64;
+                    let reserved_mb = scene.router_extra.reserved_mb.unwrap_or(0) as f64;
+                    let agent_rss_mb: f64 = scene
+                        .agents
+                        .values()
+                        .filter_map(|a| a.rss_mb)
+                        .map(|m| m as f64)
+                        .sum();
+                    let busy_slots = scene.router.busy_slots as f64;
+                    let cap_slots = max_slots.saturating_sub(scene.router.busy_slots) as f64;
+
+                    let bars = vec![
+                        Bar::new(0.0, free_mb)
+                            .name("Free RAM (MB)")
+                            .fill(theme::STATUS_WORKING),
+                        Bar::new(1.0, reserved_mb)
+                            .name("Reserved RAM (MB)")
+                            .fill(theme::STATUS_WAITING),
+                        Bar::new(2.0, agent_rss_mb)
+                            .name("Agent RSS (MB)")
+                            .fill(theme::ACCENT_PRIMARY),
+                        Bar::new(3.5, busy_slots * 100.0)
+                            .name(format!("Busy Slots ({})", scene.router.busy_slots))
+                            .fill(theme::STATUS_THINKING),
+                        Bar::new(4.5, cap_slots * 100.0)
+                            .name(format!("Free Slots ({})", max_slots.saturating_sub(scene.router.busy_slots)))
+                            .fill(theme::STATUS_MUTED),
+                    ];
+
+                    Plot::new("telemetry_router_ram_plot")
+                        .height(170.0)
+                        .legend(Legend::default())
+                        .show(ui, |plot_ui| {
+                            plot_ui.bar_chart(BarChart::new(bars).width(0.65));
+                        });
+                });
+            });
     }
 }
 
@@ -1560,5 +1863,45 @@ mod tests {
         state.report_view_mode = ReportViewMode::Brief;
         let out = run_panel(&ctx, |ui| ReportsPanel::draw(ui, &mut state, &scene, 12_000));
         assert!(rendered_texts(&out).iter().any(|(t, _)| t == "(no task brief attached)"));
+    }
+
+    #[test]
+    fn agents_table_view_mode_and_telemetry_panel_render() {
+        let mut scene = office::render::demo::demo_scene(60_000);
+        let mut state = test_state();
+        assert_eq!(state.agents_view_mode, AgentsViewMode::Cards);
+        state.agents_view_mode = AgentsViewMode::Table;
+        state.record_telemetry(&scene, 55_000);
+        scene.total_cost_usd += 0.25;
+        state.record_telemetry(&scene, 60_000);
+
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(720.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    AgentsPanel::draw(ui, &mut state, &scene, 60_000, &mut actions);
+                });
+            },
+        );
+        let texts = rendered_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Agent"));
+        assert!(texts.iter().any(|(t, _)| t == "Tokens"));
+        assert!(texts.iter().any(|(t, _)| t == "Actions"));
+
+        let tel_out = run_panel(&ctx, |ui| {
+            TelemetryPanel::draw(ui, &state, &scene, 60_000);
+        });
+        let tel_texts = rendered_texts(&tel_out);
+        assert!(tel_texts.iter().any(|(t, _)| t == "Live Telemetry (30-min Window)"));
+        assert!(tel_texts.iter().any(|(t, _)| t == "30-min Cost ($) & Active Agents"));
+        assert!(tel_texts.iter().any(|(t, _)| t == "Router RAM & Slot Usage"));
     }
 }
