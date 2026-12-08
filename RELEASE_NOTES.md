@@ -1,8 +1,12 @@
-# office_mode v2.0.0 Release Notes
+# office_mode v2.0.1 Release Notes
 
-Pixel-art native desktop & terminal office for your AI coding agents (**Claude Code**, **Antigravity**, and **OpenCode**).
+Pixel-art native desktop studio (`office-desktop`) and terminal office (`office` / `office_mode`) for your AI coding agents (**Claude Code**, **Antigravity**, and **OpenCode**).
 
-## What's New in v2.0.0
+## What's New in v2.0.1
+
+- **Source Archive Fix:** Bundled the OpenCode integration assets (`crates/office/src/integrations/`) that were missing from the `v2.0.0` source archive.
+
+## Highlights from v2.0.0
 
 - **Linear Obsidian Aesthetic & Dynamic Themes:**
   - New **Linear Obsidian** default desktop theme (`#010102` / `#0f1011` surfaces, `1px` hairlines, `#5e6ad2` primary accent) plus Catppuccin **Mocha**, **Macchiato**, **Frappe**, and fixed light-mode **Latte** (`ThemePalette` persisted in `[desktop]` config).
@@ -14,7 +18,7 @@ Pixel-art native desktop & terminal office for your AI coding agents (**Claude C
   - Quiet 24px bottom status bar with tabular metrics and a `--demo` fixture stress switcher (`Demo` / `Worst Case` / `Empty` / `Single`).
 - **Interactive Floorplan HUD & Live Activity Timeline:**
   - Floorplan mouse-wheel zoom (`0.75×–3.0×`), drag-to-pan, `PointingHand` hover cursor, floating hover tooltips, and bottom-right HUD (`Fit`, `−`, `+`, `Labels`, `Zones`).
-  - New **Activity** dock pane (`DockPane::Activity`) combining chronological reports, Security Guard decisions, and alerts with source filters and click-to-inspect.
+  - **Activity** dock pane (`DockPane::Activity`) combining chronological reports, Security Guard decisions, and alerts with source filters and click-to-inspect.
   - Three dock workspace presets: **Command Center**, **Focus Mode**, and **Ops Dashboard**.
 - **TUI & Hygiene Parity:**
   - Direct `D` and `Space` → `D` **Clear Stale** support in TUI mode (`K` also opens when only stale desks exist), plus consistent singular/plural count formatting.
