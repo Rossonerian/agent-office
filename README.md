@@ -1,6 +1,6 @@
 # office_mode
 
-A pixel-art **native desktop app** (`office-desktop`) and **terminal office** (`office` / `office_mode`) for your AI coding agents ([**Claude Code**](https://docs.anthropic.com/en/docs/claude-code) and **Antigravity**).
+A pixel-art **native desktop app** (`office-desktop`) and **terminal office** (`office` / `office_mode`) for your AI coding agents ([**Claude Code**](https://docs.anthropic.com/en/docs/claude-code), **Antigravity**, and **OpenCode**).
 
 [![Latest Release](https://img.shields.io/github/v/release/Rossonerian/agent-office?label=release&style=flat-square)](https://github.com/Rossonerian/agent-office/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Rossonerian/agent-office/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Rossonerian/agent-office/actions/workflows/ci.yml)
@@ -9,7 +9,7 @@ A pixel-art **native desktop app** (`office-desktop`) and **terminal office** (`
 
 [Features](#features) · [How It Works](#how-it-works) · [Install](#install) · [Quickstart](#quickstart) · [Terminal Support](#terminal-support) · [Controls](#controls) · [Configuration](#configuration) · [Uninstall](#uninstall) · [Documentation](#documentation--development)
 
-Every Claude Code session gets a color-coded desk pod; its subagents and `agy` / `agy-route` calls sit at intern desks. Watch who is typing, reading, running, thinking, or waiting on you, inspect tokens and cost, monitor router RAM, dispatch tasks or read agent reports from the Boss Inbox, approve/deny permissions live, track progress on the office whiteboard, customize themes and your CEO outfit, reap idle/orphan processes, and wander with the office cat.
+Every Claude Code or OpenCode session gets a color-coded desk pod; child agents and `agy` / `agy-route` calls sit at intern desks. Watch agent state, inspect available token and cost metadata, monitor router RAM, dispatch supported tasks or read reports from the Boss Inbox, approve/deny supported permissions live, track progress on the office whiteboard, customize themes and your CEO outfit, reap idle/orphan processes, and wander with the office cat.
 
 ![office_mode running the modern theme](docs/screenshots/modern.png)
 
@@ -22,7 +22,7 @@ Every Claude Code session gets a color-coded desk pod; its subagents and `agy` /
 ## Features
 
 - **Live Agent Floorplan & Desk Hiding** — Each Claude Code session gets its own floor zone and desk pod, while subagents, `agy` / `agy-route` calls, and Antigravity native team/swarm members (`~/.gemini/antigravity/brain/*/.system_generated/swarm/`) appear at intern desks. Poses and status icons show typing, reading, running, thinking, done, and waiting-on-you states in real time, complete with postmen delivering hand-offs, boss visits, a glass council cabin, and the wandering office cat. Hide noisy or finished desks (`H`) and unhide them anytime (`U`).
-- **Native Desktop App & Terminal TUI** — Launch the standalone native GUI window (`office desktop` / `office-desktop`, built with `eframe`/`egui`) with a modular docked UI (`Agents` & Teams, `Whiteboard`, `CEO Outfit` & Themes, `Inbox` / Reports, `Security Desk` & `Credits & Quota` modals, and interactive `AskUserQuestion` prompts) on macOS, Linux, and Windows—or run directly inside your terminal (`office` / `office_mode`) with Kitty Graphics, Sixel/iTerm2, or 24-bit half-blocks.
+- **Native Desktop App & Terminal TUI** — Launch the standalone native GUI window (`office desktop` / `office-desktop`, built with `eframe`/`egui`, `egui_dock`, `egui_extras`, `egui_plot`, `egui_commonmark`, `egui-phosphor`, `catppuccin-egui`, and `egui-notify`) featuring **Linear Obsidian** and dynamic Catppuccin dark/light themes (`Mocha`, `Macchiato`, `Frappe`, `Latte`), a **`⌘K` Command Palette**, **Action-Required Triage Bar**, **Floorplan Zoom/Pan/Hover HUD**, **Live Activity Timeline**, and 3 workspace presets (**Command Center**, **Focus Mode**, **Ops Dashboard**) on macOS, Linux, and Windows—or run directly inside your terminal (`office` / `office_mode`) with Kitty Graphics, Sixel/iTerm2, or 24-bit half-blocks.
 - **Interactive Control & In-Office Replies** — Approve or deny live `PermissionRequest` prompts (`a` / `d` / `A`), answer `AskUserQuestion` prompts directly from the office, dispatch new tasks or follow-up replies (`p` / `f` to `agy`, `claude`, or `rosso-auto`), and resume sessions in a terminal (`o`).
 - **Upgraded Structured Report System** — Inspect hand-off reports and Boss Inbox messages (`r` / `i`) across four reader views (`Summary`, `Full`, `Brief`, `Raw`) with structured sections, search/filter, command-free summaries, clipboard copy (`y`), Markdown export (`w`), and jump-to-sender (`g`).
 - **ROSSO `auto` Pipeline, Security Desk & Credits Vault** — Monitor `rosso-auto` jobs and waves in the `Jobs` tab (`2`, with `R` resume / `X` abort), inspect `agy-guard` allow/deny totals and blocked commands in the **Security Desk** (`Space` → `S` or `S`), and track local spend vs. budget in the **Credits & Quota** meter (`Space` → `$` or `$`).
@@ -30,6 +30,7 @@ Every Claude Code session gets a color-coded desk pod; its subagents and `agy` /
 - **Cross-Platform Sound Feedback** — Toggle rate-limited chimes (`m`) across macOS (`afplay` with system `.aiff` or synth mode), Linux (`paplay`, `pw-play`, `aplay`, `canberra-gtk-play`), and Windows (Win32 `PlaySoundW`), backed by built-in pure-Rust WAV synthesis and optional custom WAV slots.
 - **Custom Asset & CEO Outfit Import** — Import custom theme packs, individual sprite overrides, CEO outfits (`torso` or `full` mode), and WAV sound slots via `office import` or by dragging and dropping files onto the native desktop window; switch CEO outfits live from `Space` → `O` or the desktop `CEO Outfit` tab.
 - **Observability & Resource Hygiene** — Four sidebar tabs (`1` Agents, `2` Jobs, `3` Activity, `4` Stats) track per-session cost, token usage, context, router slots/RAM pressure, and 30-minute cost/activity sparklines. Reclaim memory with the **Free RAM** idle-agent killer (`K` / `D`), orphan `agy` reaper (`Space` → `R`), and brain directory pruner (`Space` → `B`).
+- **OpenCode Session Visibility** — An optional global OpenCode plugin sends allowlisted session, lifecycle, tool-name, model, token, and cost metadata to the local office socket. It reconciles recent sessions every 10 seconds so Office can discover sessions that were already running when it opened. It never forwards prompts, titles, tool inputs/results, workspace paths, error bodies, or controls OpenCode sessions. Install or remove it with `office install-hooks --opencode` and `office install-hooks --opencode --uninstall`; restart OpenCode after installing or updating the plugin.
 - **Cross-Platform Packaging & Strictly Local** — Packaged with a native macOS `Agent Office.app` bundle, Linux `office-desktop.desktop` XDG entry, and Windows `office-desktop.exe` (+ `Launch Agent Office.cmd` & Start Menu shortcut). Zero telemetry, no accounts, and no network calls—events stay local via `$TMPDIR/agent-office-<uid>/office.sock` with atomic config writes and symlink-safe asset validation.
 
 ---
@@ -40,11 +41,11 @@ Every Claude Code session gets a color-coded desk pod; its subagents and `agy` /
 
 | Binary | Role |
 |---|---|
-| `office-hook` | Lightweight hook handler wired into Claude Code (`~/.claude/settings.json`) and Antigravity (`~/.gemini/config/plugins/agent-office/`). Streams session and tool events over the local IPC socket and optionally mediates `PermissionRequest` decisions. |
+| `office-hook` | Lightweight hook handler wired into Claude Code (`~/.claude/settings.json`), Antigravity (`~/.gemini/config/plugins/agent-office/`), and the OpenCode plugin. Streams session/tool events over the local IPC socket and optionally mediates supported Claude `PermissionRequest` decisions. |
 | `office` *(alias `office_mode`)* | Terminal TUI and CLI (`install-hooks`, `doctor`, `config`, `demo`, `import`, `desktop`). |
 | `office-desktop` | Native desktop GUI application launched directly or via `office desktop [--demo]`. Shares the same live hook socket, config, themes, CEO outfits, and whiteboard state as the TUI. |
 
-Run `office doctor` at any time to verify your config, IPC socket, bundled/custom themes, `office-hook`, `office-desktop`, audio backend & custom WAVs, CEO outfits, whiteboard file, Claude/Antigravity hooks, `agy-route` router capacity, and transcripts.
+Run `office doctor` at any time to verify your config, IPC socket, bundled/custom themes, `office-hook`, `office-desktop`, audio backend & custom WAVs, CEO outfits, whiteboard file, Claude/Antigravity hooks, OpenCode plugin, `agy-route` router capacity, and transcripts.
 
 ---
 
@@ -103,9 +104,10 @@ cargo install --path crates/office-desktop
 Wire hooks and verify your environment:
 
 ```sh
-office install-hooks                # wire Claude Code + Antigravity hooks (--claude or --antigravity for one side)
+office install-hooks                # wire Claude Code + Antigravity hooks
+office install-hooks --opencode    # add metadata-only OpenCode session visibility
 office install-hooks --permission   # also approve/deny from the office (requires permission_timeout_s > 0)
-office doctor                       # verify hooks, socket, themes, desktop, audio, outfits, whiteboard & router
+office doctor                       # verify hooks, OpenCode plugin, socket, themes, desktop, audio, outfits, whiteboard & router
 ```
 
 Launch the native desktop app or terminal TUI (try `--demo` / `demo` first with synthetic agents):
@@ -126,7 +128,7 @@ office import ceo-outfit ./tuxedo.png tuxedo --mode torso
 office import sound inbox ./chime.wav
 ```
 
-`office install-hooks` is idempotent and leaves all other hooks in `~/.claude/settings.json` untouched.
+`office install-hooks` is idempotent and leaves all other hooks in `~/.claude/settings.json` untouched. The OpenCode installer manages only `agent-office.ts` and `agent-office-protocol.mjs` under `~/.config/opencode/plugins`; it refuses symlinks and files without its ownership marker. OpenCode visibility is one-way telemetry; it does not dispatch or reply to sessions.
 
 ---
 

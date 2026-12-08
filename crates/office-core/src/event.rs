@@ -1,5 +1,5 @@
 use crate::model::{
-    AgentId, AgentKind, AgentState, Alert, AutoJob, CreditsStatus, DispatchMode, FailureInfo, QuestionPrompt,
+    AgentId, AgentKind, AgentState, Alert, AutoJob, CreditsStatus, DispatchMode, FailureInfo, OpenCodeUsageLimits, QuestionPrompt,
     QueueTicket, ReportKind, RouterExtra, RouterStatus, SwarmTeam, WaveState,
 };
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ pub enum SourceKind {
     ClaudeTranscript,
     /// Antigravity CLI hook (via office-hook, OFFICE_SOURCE=antigravity).
     AgyHook,
+    /// OpenCode server plugin events (via office-hook over the local socket).
+    OpenCodeHook,
     /// agy-route: process scan, lock files, audit log, dry-run capacity.
     AgyRouter,
     /// ROSSO job logbook / mailroom tail.
@@ -74,6 +76,8 @@ pub enum EventKind {
     GuardDecision { agent: String, tool: String, reason: String, deny: bool },
     /// Daily budget and provider quota status.
     Credits(CreditsStatus),
+    /// OpenCode Go rolling, weekly, and monthly usage windows.
+    OpenCodeUsage(OpenCodeUsageLimits),
     /// An agent's latest verdict (from the router audit log).
     Verdict { id: AgentId, verdict: String },
     /// A failed agy call attributed to an agent.

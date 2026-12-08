@@ -10,6 +10,10 @@ pub enum AgentKind {
     Claude,
     /// A Claude Code subagent (Task/Agent tool); `parent` is set.
     ClaudeSub,
+    /// A top-level OpenCode session.
+    OpenCode,
+    /// An OpenCode child session (for example a delegated subagent).
+    OpenCodeSub,
     /// An agy (Antigravity CLI) call routed through ~/.claude/bin/agy-route; `role`/`model`/`slot` set.
     Agy,
     /// Anything else that speaks the hook protocol.
@@ -220,6 +224,9 @@ pub struct Scene {
     /// Daily/provider budget and quota status.
     #[serde(default)]
     pub credits: CreditsStatus,
+    /// OpenCode Console/Go quota snapshot reported by the OpenCode plugin.
+    #[serde(default)]
+    pub opencode_usage: Option<OpenCodeUsageLimits>,
     /// Extra agy-route --status fields (orphans, reserved RAM, role models).
     #[serde(default)]
     pub router_extra: RouterExtra,
@@ -292,6 +299,25 @@ pub struct CreditsStatus {
     pub quota_note: Option<String>,
     pub reset_hint: Option<String>,
     pub extra_label: Option<String>,
+}
+
+/// One OpenCode Go allowance window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageMeter {
+    pub percent: f32,
+    pub limited: bool,
+    pub resets_at_ms: u64,
+}
+
+/// Allowance windows returned by OpenCode's local usage-limits endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenCodeUsageLimits {
+    pub status: String,
+    pub rolling: Option<UsageMeter>,
+    pub weekly: Option<UsageMeter>,
+    pub monthly: Option<UsageMeter>,
 }
 
 /// `agy-route --status` fields beyond `RouterStatus`.

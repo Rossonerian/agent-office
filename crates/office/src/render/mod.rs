@@ -27,6 +27,8 @@ use theme::Theme;
 
 pub const KIND_CLAUDE: Col = rgb(0xe8773a);
 pub const KIND_SUB: Col = rgb(0xf2b134);
+pub const KIND_OPENCODE: Col = rgb(0x61a9f5);
+pub const KIND_OPENCODE_SUB: Col = rgb(0x8dc8ff);
 pub const KIND_AGY: Col = rgb(0x2ec4b6);
 pub const KIND_OTHER: Col = rgb(0x9aa0a6);
 const SELECT: Col = rgb(0xffe14d);
@@ -43,6 +45,8 @@ pub fn kind_color(k: AgentKind) -> Col {
     match k {
         AgentKind::Claude => KIND_CLAUDE,
         AgentKind::ClaudeSub => KIND_SUB,
+        AgentKind::OpenCode => KIND_OPENCODE,
+        AgentKind::OpenCodeSub => KIND_OPENCODE_SUB,
         AgentKind::Agy => KIND_AGY,
         AgentKind::Other => KIND_OTHER,
     }

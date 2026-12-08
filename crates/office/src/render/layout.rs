@@ -203,12 +203,12 @@ impl Layout {
 }
 
 fn session_of<'a>(scene: &'a Scene, a: &'a Agent) -> Option<&'a AgentId> {
-    // Walk up the parent chain to a top-level Claude session.
+    // Walk up the parent chain to a top-level Claude or OpenCode session.
     let mut cur = a;
     for _ in 0..8 {
         let Some(p) = &cur.parent else { return None };
         let pa = scene.agents.get(p)?;
-        if pa.kind == AgentKind::Claude && pa.parent.is_none() {
+        if matches!(pa.kind, AgentKind::Claude | AgentKind::OpenCode) && pa.parent.is_none() {
             return Some(&pa.id);
         }
         cur = pa;
@@ -245,18 +245,24 @@ pub fn groups(scene: &Scene) -> Vec<(AgentId, Vec<AgentId>)> {
 pub fn groups_filtered(scene: &Scene, hidden: &HashSet<String>) -> Vec<(AgentId, Vec<AgentId>)> {
     let mut agents: Vec<&Agent> = scene.agents.values().filter(|a| !is_hidden(scene, a, hidden)).collect();
     agents.sort_by(|a, b| a.started_ms.cmp(&b.started_ms).then(a.id.cmp(&b.id)));
-    let sessions: Vec<&Agent> =
-        agents.iter().copied().filter(|a| a.kind == AgentKind::Claude && a.parent.is_none()).collect();
+    let sessions: Vec<&Agent> = agents
+        .iter()
+        .copied()
+        .filter(|a| matches!(a.kind, AgentKind::Claude | AgentKind::OpenCode) && a.parent.is_none())
+        .collect();
     let mut members: Vec<(AgentId, Vec<AgentId>)> = sessions.iter().map(|s| (s.id.clone(), vec![s.id.clone()])).collect();
     let mut lab = Vec::new();
     for a in &agents {
-        if a.kind == AgentKind::Claude && a.parent.is_none() {
+        if matches!(a.kind, AgentKind::Claude | AgentKind::OpenCode) && a.parent.is_none() {
             continue;
         }
         let mut host = session_of(scene, a).cloned();
         if host.is_none() && a.kind == AgentKind::Agy {
             if let Some(cwd) = &a.cwd {
-                host = sessions.iter().find(|s| s.cwd.as_ref() == Some(cwd)).map(|s| s.id.clone());
+                host = sessions
+                    .iter()
+                    .find(|s| s.kind == AgentKind::Claude && s.cwd.as_ref() == Some(cwd))
+                    .map(|s| s.id.clone());
             }
         }
         match host.and_then(|h| members.iter_mut().find(|(s, _)| *s == h)) {
@@ -679,6 +685,15 @@ mod tests {
             s.agents.insert(a.id.clone(), a);
         }
         s
+    }
+
+    #[test]
+    fn opencode_sessions_get_their_own_floor_zones() {
+        let s = scene(vec![
+            agent("op:s1", AgentKind::OpenCode, None, Some("/work/app"), 1),
+            agent("op-sub:s2", AgentKind::OpenCodeSub, Some("op:s1"), Some("/work/app"), 2),
+        ]);
+        assert_eq!(groups(&s), vec![("op:s1".into(), vec!["op:s1".into(), "op-sub:s2".into()])]);
     }
 
     fn no_overlap(l: &Layout) {

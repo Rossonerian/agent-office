@@ -3,7 +3,9 @@
 mod components;
 mod dock;
 mod modals;
+mod palette;
 mod panels;
+mod stress;
 mod theme;
 mod ui;
 
@@ -109,6 +111,7 @@ impl DesktopApp {
             Some(wb_path),
             Some(paths::config_file()),
         );
+        theme::apply_ui_theme(&cc.egui_ctx, state.ui_theme);
 
         if let Some(warn) = wb_warn {
             state.push_banner(AlertLevel::Warn, format!("Whiteboard warning: {warn}"));
@@ -279,6 +282,18 @@ impl DesktopApp {
         match action {
             UiAction::ApprovePermission { id, request_id } => {
                 self.resolve_permission(&id, &request_id, true, now_ms);
+            }
+            UiAction::ApproveAllPermissions => {
+                let pending: Vec<(AgentId, String)> = self
+                    .reducer
+                    .scene()
+                    .agents
+                    .values()
+                    .filter_map(|a| Some((a.id.clone(), a.pending_permission.clone()?)))
+                    .collect();
+                for (id, req_id) in pending {
+                    self.resolve_permission(&id, &req_id, true, now_ms);
+                }
             }
             UiAction::DenyPermission { id, request_id } => {
                 self.resolve_permission(&id, &request_id, false, now_ms);
@@ -544,11 +559,14 @@ impl eframe::App for DesktopApp {
         let vp_w = (self.last_avail_points.0 * ppp).round().max(64.0) as u32;
         let vp_h = (self.last_avail_points.1 * ppp).round().max(64.0) as u32;
 
+        let stress_scene = (self.state.demo && self.state.demo_fixture != stress::DemoFixtureMode::Normal)
+            .then(|| stress::build_fixture_scene(self.state.demo_fixture, now_ms));
+        let active_scene = stress_scene.as_ref().unwrap_or_else(|| self.reducer.scene());
+
         let (logical_size, backdrop) = {
-            let scene = self.reducer.scene();
             let lf = self
                 .renderer
-                .compose_logical(scene, self.state.selected_agent.as_ref(), vp_w, vp_h, now_ms);
+                .compose_logical(active_scene, self.state.selected_agent.as_ref(), vp_w, vp_h, now_ms);
             self.last_frame_view = (lf.ox, lf.oy, lf.scale);
             let (lw, lh) = (lf.img.width(), lf.img.height());
             let color_img = rgba_to_color_image(lf.img);
@@ -567,7 +585,7 @@ impl eframe::App for DesktopApp {
             logical_size,
             backdrop,
         });
-        let (actions, vp_out) = draw_desktop_ui(ctx, &mut self.state, self.reducer.scene(), vf, now_ms);
+        let (actions, vp_out) = draw_desktop_ui(ctx, &mut self.state, active_scene, vf, now_ms);
         if vp_out.avail_points.0 > 1.0 && vp_out.avail_points.1 > 1.0 {
             self.last_avail_points = vp_out.avail_points;
         }

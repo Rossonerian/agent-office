@@ -147,7 +147,7 @@ pub fn idle_kill_candidates(scene: &Scene, now_ms: u64) -> Vec<IdleTarget> {
                 rss_mb: a.rss_mb.unwrap_or(0),
                 idle_ms: now_ms.saturating_sub(a.last_event_ms),
                 is_orphan: a.id.starts_with("ag-orphan:"),
-                is_subagent: a.kind == AgentKind::ClaudeSub,
+                is_subagent: matches!(a.kind, AgentKind::ClaudeSub | AgentKind::OpenCodeSub),
             })
         })
         .collect();
@@ -973,7 +973,9 @@ impl App {
             return;
         };
         let target = match a.kind {
-            AgentKind::ClaudeSub => a.parent.as_ref().and_then(|p| scene.agents.get(p)).unwrap_or(a),
+            AgentKind::ClaudeSub | AgentKind::OpenCodeSub => {
+                a.parent.as_ref().and_then(|p| scene.agents.get(p)).unwrap_or(a)
+            }
             _ => a,
         };
         if target.resume_id.as_deref().is_none_or(str::is_empty) {
@@ -2367,8 +2369,10 @@ impl App {
         };
         // For a subagent, resume its parent session.
         let t = match a.kind {
-            AgentKind::Claude | AgentKind::Agy | AgentKind::Other => a,
-            AgentKind::ClaudeSub => a.parent.as_ref().and_then(|p| scene.agents.get(p)).unwrap_or(a),
+            AgentKind::Claude | AgentKind::OpenCode | AgentKind::Agy | AgentKind::Other => a,
+            AgentKind::ClaudeSub | AgentKind::OpenCodeSub => {
+                a.parent.as_ref().and_then(|p| scene.agents.get(p)).unwrap_or(a)
+            }
         };
         let Some(rid) = t.resume_id.clone().filter(|s| !s.is_empty()) else {
             let l = t.label.clone();

@@ -230,6 +230,8 @@ pub fn kind_color(k: AgentKind) -> Color {
     match k {
         AgentKind::Claude => Color::Rgb(0xE0, 0x7A, 0x3F),   // orange
         AgentKind::ClaudeSub => Color::Rgb(0xF2, 0xB1, 0x34), // amber
+        AgentKind::OpenCode => Color::Rgb(0x61, 0xA9, 0xF5), // blue
+        AgentKind::OpenCodeSub => Color::Rgb(0x8D, 0xC8, 0xFF), // light blue
         AgentKind::Agy => Color::Rgb(0x2F, 0xB3, 0xA8),       // teal
         AgentKind::Other => Color::Gray,
     }
@@ -268,6 +270,8 @@ pub fn kind_counts(scene: &Scene) -> (usize, usize, usize, usize) {
         match a.kind {
             AgentKind::Claude => c.0 += 1,
             AgentKind::ClaudeSub => c.1 += 1,
+            AgentKind::OpenCode => c.0 += 1,
+            AgentKind::OpenCodeSub => c.1 += 1,
             AgentKind::Agy => c.2 += 1,
             AgentKind::Other => c.3 += 1,
         }

@@ -1,13 +1,14 @@
 //! Right-docked inspector panels built with `crate::components` and `crate::theme`.
 
 use crate::components::{
-    action_button, badge, card_frame, card_frame_styled, empty_state, metric_tile, search_bar,
-    section_header, status_pill, tab_strip,
+    action_button, badge, card_frame, card_frame_styled, empty_state, empty_state_with_action,
+    fmt_plural, metric_tile, search_bar, section_header, status_pill, tab_strip, truncate_end,
 };
-use crate::theme;
+use crate::dock::{focus_pane, DockPane};
+use crate::theme::{self, ThemePalette};
 use crate::ui::{
-    parse_hex_color32, render_markdown_preview, AgentStatusFilter, AgentsViewMode, DesktopState,
-    DockTab, ReportSourceFilter, ReportViewMode, UiAction,
+    parse_hex_color32, render_markdown_preview, ActivityFilter, AgentStatusFilter, AgentsViewMode,
+    DesktopState, DockTab, ReportSourceFilter, ReportViewMode, UiAction,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use egui_commonmark::CommonMarkViewer;
@@ -271,28 +272,31 @@ impl AgentsPanel {
         ui.add_space(theme::SPACE_SM);
 
         // Selected agent quick action strip.
+        let pal = ThemePalette::from_ctx(ui.ctx());
         if let Some(sel_id) = state.selected_agent.clone() {
             if let Some(agent) = scene.agents.get(&sel_id) {
                 card_frame_styled(
                     ui,
                     None,
-                    theme::BG_SELECTED,
-                    Stroke::new(1.0_f32, theme::BORDER_SELECTED),
+                    pal.selected,
+                    Stroke::new(1.0_f32, pal.border_selected),
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(&agent.label)
+                                RichText::new(truncate_end(&agent.label, 36))
                                     .strong()
                                     .color(theme::kind_badge_color(agent.kind)),
-                            );
-                            status_pill(ui, fmt::state_name(agent.state), theme::state_badge_color(agent.state));
+                            )
+                            .on_hover_text(&agent.label);
+                            status_pill(ui, fmt::state_name(agent.state), pal.state_color(agent.state));
                         });
                         if !agent.activity.is_empty() {
                             ui.label(
-                                RichText::new(&agent.activity)
+                                RichText::new(truncate_end(&agent.activity, 140))
                                     .size(11.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
+                                    .color(pal.text_secondary),
+                            )
+                            .on_hover_text(&agent.activity);
                         }
                         ui.add_space(theme::SPACE_XS);
                         ui.horizontal_wrapped(|ui| {
@@ -377,17 +381,38 @@ impl AgentsPanel {
             .collect();
 
         if rows.is_empty() {
-            let hint = if scene.agents.is_empty() {
-                "Run Claude Code / Antigravity or start with --demo."
+            if scene.agents.is_empty() {
+                if empty_state_with_action(
+                    ui,
+                    "No active agents",
+                    "Run Claude Code / Antigravity, or dispatch a task directly.",
+                    "Dispatch Task…",
+                ) {
+                    state.show_dispatch_modal = true;
+                }
             } else if !state.hidden_agents.is_empty()
                 && q.is_empty()
                 && state.agent_status_filter == AgentStatusFilter::All
             {
-                "All agents are hidden. Click Unhide All below to restore them."
-            } else {
-                "Try clearing the search or status filter."
-            };
-            empty_state(ui, "No matching agents", hint);
+                if empty_state_with_action(
+                    ui,
+                    "All agents are hidden",
+                    &format!("{} currently hidden.", fmt_plural(state.hidden_agents.len(), "desk is", "desks are")),
+                    "Unhide All",
+                ) {
+                    state.hidden_agents.clear();
+                    state.persist_now(now_ms);
+                    actions.push(UiAction::ApplyHiddenAgents);
+                }
+            } else if empty_state_with_action(
+                ui,
+                "No matching agents",
+                "No agents match the active search or status filter.",
+                "Clear Filters",
+            ) {
+                state.agent_search.clear();
+                state.agent_status_filter = AgentStatusFilter::All;
+            }
         } else if state.agents_view_mode == AgentsViewMode::Table {
             draw_agents_table(ui, state, scene, &rows, now_ms, actions);
         } else {
@@ -612,13 +637,14 @@ fn draw_agent_card(
     selected: &mut Option<AgentId>,
     actions: &mut Vec<UiAction>,
 ) {
-    let fill = if is_sel { theme::BG_SELECTED } else { theme::BG_CARD };
+    let pal = ThemePalette::from_ctx(ui.ctx());
+    let fill = if is_sel { pal.selected } else { pal.card };
     let stroke = if is_sel {
-        Stroke::new(1.2_f32, theme::BORDER_SELECTED)
+        Stroke::new(1.2_f32, pal.border_selected)
     } else if agent.state == AgentState::NeedsYou {
-        Stroke::new(1.2_f32, theme::STATUS_ERROR)
+        Stroke::new(1.2_f32, pal.status_error)
     } else {
-        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+        Stroke::new(1.0_f32, pal.border_subtle)
     };
 
     let indent = (depth.min(4) as f32) * 10.0;
@@ -629,20 +655,24 @@ fn draw_agent_card(
             }
             let resp = card_frame_styled(ui, None, fill, stroke, |ui| {
             ui.horizontal(|ui| {
-                let badge_col = theme::state_badge_color(agent.state);
-                let name = fmt::tree_label(&agent.label, depth);
-                if ui
-                    .selectable_label(is_sel, RichText::new(name).strong().color(theme::kind_badge_color(agent.kind)))
-                    .clicked()
-                {
+                let badge_col = pal.state_color(agent.state);
+                let name = truncate_end(&fmt::tree_label(&agent.label, depth), 28);
+                let lbl_resp = ui.selectable_label(
+                    is_sel,
+                    RichText::new(name).strong().color(theme::kind_badge_color(agent.kind)),
+                );
+                if lbl_resp.clicked() {
                     *selected = Some(agent.id.clone());
                 }
+                if agent.label.chars().count() > 26 {
+                    lbl_resp.on_hover_text(&agent.label);
+                }
                 if let Some(tname) = team_name {
-                    badge(ui, tname, theme::BG_ELEVATED, theme::STATUS_READING);
+                    badge(ui, &truncate_end(tname, 14), pal.elevated, pal.status_reading);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let elapsed = fmt::fmt_elapsed_short(now_ms.saturating_sub(agent.started_ms));
-                    ui.label(RichText::new(elapsed).monospace().size(11.0).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(elapsed).monospace().size(11.0).color(pal.text_muted));
                     status_pill(ui, fmt::state_short(agent.state), badge_col);
                 });
             });
@@ -1514,6 +1544,164 @@ impl CeoOutfitPanel {
                     .color(theme::TEXT_MUTED),
             );
         });
+    }
+}
+
+/// Live Activity Timeline combining reports, guard decisions, and system alerts.
+pub struct ActivityPanel;
+
+impl ActivityPanel {
+    pub fn draw(ui: &mut egui::Ui, state: &mut DesktopState, scene: &Scene, now_ms: u64) {
+        let pal = ThemePalette::from_ctx(ui.ctx());
+        section_header(
+            ui,
+            "Live Activity Timeline",
+            Some("Chronological reports, Security Guard events, and alerts"),
+        );
+        ui.add_space(theme::SPACE_XS);
+
+        let filter_items = [
+            (ActivityFilter::All, "All".to_string()),
+            (ActivityFilter::Reports, "Reports".to_string()),
+            (ActivityFilter::Security, "Security".to_string()),
+            (ActivityFilter::Alerts, "Alerts".to_string()),
+        ];
+        tab_strip(ui, &mut state.activity_filter, &filter_items);
+        ui.add_space(theme::SPACE_SM);
+
+        #[derive(Clone)]
+        enum TimelineKind {
+            Report(u64),
+            Security,
+            Alert(Option<String>),
+        }
+        struct TimelineRow {
+            at_ms: u64,
+            tag: &'static str,
+            color: Color32,
+            title: String,
+            detail: String,
+            kind: TimelineKind,
+        }
+
+        let mut rows: Vec<TimelineRow> = Vec::new();
+        if matches!(state.activity_filter, ActivityFilter::All | ActivityFilter::Reports) {
+            for r in &scene.reports {
+                rows.push(TimelineRow {
+                    at_ms: r.at_ms,
+                    tag: "REPORT",
+                    color: pal.accent,
+                    title: format!("{}: {}", r.from_label, truncate_end(&r.title, 48)),
+                    detail: r.brief.clone(),
+                    kind: TimelineKind::Report(r.id),
+                });
+            }
+        }
+        if matches!(state.activity_filter, ActivityFilter::All | ActivityFilter::Security) {
+            for g in &scene.guard_events {
+                let is_deny = g.decision.eq_ignore_ascii_case("deny");
+                rows.push(TimelineRow {
+                    at_ms: g.at_ms,
+                    tag: if is_deny { "DENY" } else { "ALLOW" },
+                    color: if is_deny { pal.status_error } else { pal.status_working },
+                    title: format!("{} · {}", g.agent, g.tool),
+                    detail: g.reason.clone(),
+                    kind: TimelineKind::Security,
+                });
+            }
+        }
+        if matches!(state.activity_filter, ActivityFilter::All | ActivityFilter::Alerts) {
+            for a in state.visible_alerts(scene) {
+                rows.push(TimelineRow {
+                    at_ms: a.at_ms,
+                    tag: fmt::level_tag(a.level),
+                    color: pal.alert_color(a.level),
+                    title: a.code.clone(),
+                    detail: a.message.clone(),
+                    kind: TimelineKind::Alert(a.agent.clone()),
+                });
+            }
+        }
+        rows.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+
+        if rows.is_empty() {
+            if state.activity_filter != ActivityFilter::All {
+                if empty_state_with_action(
+                    ui,
+                    "No activity in this filter",
+                    "Try viewing all activity categories.",
+                    "Show All Activity",
+                ) {
+                    state.activity_filter = ActivityFilter::All;
+                }
+            } else {
+                empty_state(
+                    ui,
+                    "No activity yet",
+                    "Tool hand-offs, guard decisions, and alerts appear here live.",
+                );
+            }
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("activity_timeline_scroll")
+            .show(ui, |ui| {
+                for (idx, row) in rows.into_iter().take(80).enumerate() {
+                    ui.push_id(idx, |ui| {
+                        card_frame(ui, None, |ui| {
+                            ui.horizontal(|ui| {
+                                badge(ui, row.tag, pal.elevated, row.color);
+                                ui.label(
+                                    RichText::new(truncate_end(&row.title, 54))
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(fmt::fmt_elapsed_short(now_ms.saturating_sub(row.at_ms)))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(pal.text_muted),
+                                    );
+                                });
+                            });
+                            if !row.detail.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(truncate_end(&row.detail, 110))
+                                        .size(11.0)
+                                        .color(pal.text_secondary),
+                                );
+                            }
+                            match row.kind {
+                                TimelineKind::Report(id) => {
+                                    if ui.small_button("Open Report →").clicked() {
+                                        state.selected_report_id = Some(id);
+                                        state.inbox_only_boss = false;
+                                        focus_pane(&mut state.dock_state, DockPane::Reports);
+                                    }
+                                }
+                                TimelineKind::Security => {
+                                    if ui.small_button("Security Desk →").clicked() {
+                                        state.show_security_modal = true;
+                                    }
+                                }
+                                TimelineKind::Alert(Some(agent_id)) => {
+                                    if scene.agents.contains_key(&agent_id)
+                                        && ui.small_button("Inspect Agent →").clicked()
+                                    {
+                                        state.selected_agent = Some(agent_id);
+                                        focus_pane(&mut state.dock_state, DockPane::Agents);
+                                    }
+                                }
+                                TimelineKind::Alert(None) => {}
+                            }
+                        });
+                        ui.add_space(theme::SPACE_XS);
+                    });
+                }
+            });
     }
 }
 

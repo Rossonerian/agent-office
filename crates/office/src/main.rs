@@ -10,9 +10,9 @@ USAGE:
     office desktop [--demo]     launch the native desktop app
     office import theme|sprite|ceo-outfit|sound ...
                                 import custom themes, sprites, CEO outfits, or WAV sounds
-    office install-hooks [--claude] [--antigravity] [--permission] [--uninstall]
+    office install-hooks [--claude] [--antigravity] [--opencode] [--permission] [--uninstall]
                                 install (or remove) the office-hook entries
-    office doctor               check hooks, socket, themes, desktop, audio, outfits, whiteboard, router and config
+    office doctor               check hooks, OpenCode plugin, socket, themes, desktop, audio, outfits, whiteboard, router and config
     office config               validate config.toml and print the effective settings
     office -h | --help          show this help
     office -V | --version       show the version
@@ -38,11 +38,15 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("desktop") => cli::launch_desktop(args.iter().any(|a| a == "--demo")),
         Some("import") => cli::import_asset(&args[1..]),
-        Some("install-hooks") => cli::install_hooks(
-            args.iter().any(|a| a == "--claude") || !args.iter().any(|a| a == "--antigravity"),
-            args.iter().any(|a| a == "--antigravity") || !args.iter().any(|a| a == "--claude"),
-            args.iter().any(|a| a == "--uninstall"),
-        ),
+        Some("install-hooks") => {
+            let selected = args.iter().any(|a| matches!(a.as_str(), "--claude" | "--antigravity" | "--opencode"));
+            cli::install_hooks(
+                args.iter().any(|a| a == "--claude") || !selected,
+                args.iter().any(|a| a == "--antigravity") || !selected,
+                args.iter().any(|a| a == "--opencode"),
+                args.iter().any(|a| a == "--uninstall"),
+            )
+        },
         Some("doctor") => cli::doctor(),
         Some("config") => {
             let path = office_core::paths::config_file();

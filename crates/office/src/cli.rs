@@ -1,8 +1,8 @@
 //! Workstream A. `office install-hooks [--claude] [--antigravity] [--uninstall] [--permission]`,
 //! `office import ...`, `office desktop [--demo]`, `office doctor`.
 //!
-//! Paths are overridable for testing: `OFFICE_CLAUDE_SETTINGS` (default ~/.claude/settings.json) and
-//! `OFFICE_GEMINI_PLUGINS` (default ~/.gemini/config/plugins).
+//! Paths are overridable for testing: `OFFICE_CLAUDE_SETTINGS`, `OFFICE_GEMINI_PLUGINS`, and
+//! `OFFICE_OPENCODE_PLUGINS` (default ~/.config/opencode/plugins).
 use office_core::{assets, config::Config, paths, whiteboard};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,14 @@ pub fn gemini_plugins_dir() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".gemini/config/plugins"))
+}
+
+pub fn opencode_plugins_dir() -> PathBuf {
+    std::env::var("OFFICE_OPENCODE_PLUGINS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config/opencode/plugins"))
 }
 
 /// office-hook binary name for the current platform.
@@ -241,7 +249,7 @@ fn is_ours(cmd: &str) -> bool {
     (cmd.contains(MARKER) || cmd.contains("--source ")) && cmd.contains("office-hook")
 }
 
-pub fn install_hooks(claude: bool, antigravity: bool, uninstall: bool) -> anyhow::Result<()> {
+pub fn install_hooks(claude: bool, antigravity: bool, opencode: bool, uninstall: bool) -> anyhow::Result<()> {
     let cfg = Config::load();
     let permission = std::env::args().any(|a| a == "--permission") || cfg.permission_timeout_s > 0;
     let hook = if uninstall {
@@ -277,7 +285,108 @@ pub fn install_hooks(claude: bool, antigravity: bool, uninstall: bool) -> anyhow
             }
         }
     }
+    if opencode {
+        let dir = opencode_plugins_dir();
+        let changed = match &hook {
+            Some(h) => write_opencode_plugin(&dir, h)?,
+            None => remove_opencode_plugin(&dir)?,
+        };
+        println!("opencode: {} {}", if changed { if uninstall { "removed" } else { "installed" } } else { "unchanged" }, dir.display());
+    }
     Ok(())
+}
+
+const OPENCODE_PLUGIN_MARKER: &str = "AGENT_OFFICE_MANAGED_PLUGIN v1";
+const OPENCODE_PROTOCOL_MARKER: &str = "AGENT_OFFICE_MANAGED_PROTOCOL v1";
+
+fn managed_file(path: &Path, marker: &str) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            anyhow::bail!("refusing non-regular OpenCode plugin path {}", path.display())
+        }
+        Ok(_) => {
+            let content = std::fs::read_to_string(path)?;
+            if !content.contains(marker) {
+                anyhow::bail!("refusing to replace unowned OpenCode plugin file {}", path.display());
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn write_private_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let mut f = opts.open(&tmp)?;
+    f.write_all(contents.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Install a global, metadata-only OpenCode plugin. Existing unowned files are never overwritten.
+pub fn write_opencode_plugin(dir: &Path, hook: &Path) -> anyhow::Result<bool> {
+    let directory_exists = match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            anyhow::bail!("refusing non-directory or symlink OpenCode plugin directory {}", dir.display())
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let main = dir.join("agent-office.ts");
+    let protocol = dir.join("agent-office-protocol.mjs");
+    let main_owned = managed_file(&main, OPENCODE_PLUGIN_MARKER)?;
+    let protocol_owned = managed_file(&protocol, OPENCODE_PROTOCOL_MARKER)?;
+    let main_template = include_str!("integrations/opencode.ts");
+    let protocol_source = include_str!("integrations/opencode-protocol.mjs");
+    let main_source = main_template.replace("__OFFICE_HOOK_JSON__", &serde_json::to_string(&hook.to_string_lossy().to_string())?);
+    if main_source.contains("__OFFICE_HOOK_JSON__") {
+        anyhow::bail!("OpenCode plugin template was not fully rendered");
+    }
+    let created = if directory_exists { false } else { std::fs::create_dir_all(dir)?; true };
+    #[cfg(unix)]
+    if created {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let main_changed = !main_owned || std::fs::read_to_string(&main)? != main_source;
+    let protocol_changed = !protocol_owned || std::fs::read_to_string(&protocol)? != protocol_source;
+    if main_changed { write_private_atomic(&main, &main_source)?; }
+    if protocol_changed { write_private_atomic(&protocol, protocol_source)?; }
+    Ok(main_changed || protocol_changed)
+}
+
+/// Remove only the two regular files carrying our ownership markers.
+pub fn remove_opencode_plugin(dir: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            anyhow::bail!("refusing non-directory or symlink OpenCode plugin directory {}", dir.display())
+        }
+        Ok(_) => {}
+    }
+    let main = dir.join("agent-office.ts");
+    let protocol = dir.join("agent-office-protocol.mjs");
+    let main_owned = managed_file(&main, OPENCODE_PLUGIN_MARKER)?;
+    let protocol_owned = managed_file(&protocol, OPENCODE_PROTOCOL_MARKER)?;
+    if main_owned { std::fs::remove_file(main)?; }
+    if protocol_owned { std::fs::remove_file(protocol)?; }
+    Ok(main_owned || protocol_owned)
 }
 
 fn hook_entry(cmd: String, timeout: u64) -> Value {
@@ -498,6 +607,13 @@ pub fn doctor() -> anyhow::Result<()> {
         Some(h) => println!("ok office-hook  {}", h.display()),
         None => println!("-- office-hook  not found (cargo install --path crates/office-hook)"),
     }
+
+    let op_dir = opencode_plugins_dir();
+    let plugin = op_dir.join("agent-office.ts");
+    let protocol = op_dir.join("agent-office-protocol.mjs");
+    let plugin_ok = managed_file(&plugin, OPENCODE_PLUGIN_MARKER).unwrap_or(false)
+        && managed_file(&protocol, OPENCODE_PROTOCOL_MARKER).unwrap_or(false);
+    println!("{}opencode     metadata plugin {}", ok(plugin_ok), if plugin_ok { "installed" } else { "not installed or invalid" });
 
     match find_office_desktop() {
         Some(p) => println!("ok office-desktop {}", p.display()),
@@ -802,6 +918,61 @@ mod tests {
         }
         let p: Value = serde_json::from_str(&std::fs::read_to_string(d.join(AG_PLUGIN).join("plugin.json")).unwrap()).unwrap();
         assert_eq!(p["name"], AG_PLUGIN);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn opencode_plugin_install_is_idempotent_and_uninstall_is_scoped() {
+        let d = tmpdir("opencode");
+        let hook = Path::new("/opt/office tools/office-hook");
+        assert!(write_opencode_plugin(&d, hook).unwrap());
+        let main = std::fs::read_to_string(d.join("agent-office.ts")).unwrap();
+        let protocol = std::fs::read_to_string(d.join("agent-office-protocol.mjs")).unwrap();
+        assert!(main.contains("AGENT_OFFICE_MANAGED_PLUGIN"));
+        assert!(main.contains(&serde_json::to_string(&hook.to_string_lossy().to_string()).unwrap()));
+        assert!(protocol.contains("AGENT_OFFICE_MANAGED_PROTOCOL"));
+        assert!(!write_opencode_plugin(&d, hook).unwrap());
+        assert!(remove_opencode_plugin(&d).unwrap());
+        assert!(!d.join("agent-office.ts").exists());
+        assert!(!remove_opencode_plugin(&d).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_plugin_install_refuses_to_replace_symlinks() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("opencode-symlink");
+        let target = d.join("keep.ts");
+        std::fs::write(&target, "user data").unwrap();
+        symlink(&target, d.join("agent-office.ts")).unwrap();
+        assert!(write_opencode_plugin(&d, Path::new("/opt/office-hook")).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "user data");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn opencode_plugin_install_refuses_to_replace_unowned_files() {
+        let d = tmpdir("opencode-owned");
+        std::fs::write(d.join("agent-office.ts"), "user plugin").unwrap();
+        assert!(write_opencode_plugin(&d, Path::new("/opt/office-hook")).is_err());
+        assert_eq!(std::fs::read_to_string(d.join("agent-office.ts")).unwrap(), "user plugin");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_plugin_uninstall_refuses_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("opencode-dir-link");
+        let target = d.join("target");
+        let link = d.join("plugins");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("agent-office.ts"), "// AGENT_OFFICE_MANAGED_PLUGIN v1\n").unwrap();
+        std::fs::write(target.join("agent-office-protocol.mjs"), "// AGENT_OFFICE_MANAGED_PROTOCOL v1\n").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(remove_opencode_plugin(&link).is_err());
+        assert!(target.join("agent-office.ts").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

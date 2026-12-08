@@ -1,6 +1,6 @@
 //! Hook IPC listener for office-hook lines; decodes Claude Code and Antigravity hook payloads into Events.
 use super::{basename, reports, short};
-use office_core::model::{AgentKind, AgentState, QuestionPrompt, ReportKind};
+use office_core::model::{AgentKind, AgentState, OpenCodeUsageLimits, QuestionPrompt, ReportKind, UsageMeter};
 use office_core::{config::Config, paths, Event, EventKind, SourceKind};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
@@ -360,8 +360,154 @@ pub fn decode_line(line: &str, now: u64) -> Vec<Event> {
     let request_id = s(&v, &["request_id"]).map(str::to_string);
     match s(&v, &["source"]).unwrap_or("claude") {
         "antigravity" | "agy" | "gemini" => decode_antigravity(&payload, hook_event.as_deref(), request_id, at),
+        "opencode" => decode_opencode(&payload, at),
         _ => decode_claude(&payload, hook_event.as_deref(), request_id, at),
     }
+}
+
+/// Decode the allowlisted metadata emitted by the OpenCode server plugin. The plugin never
+/// forwards message text, tool inputs/results, or error bodies.
+fn decode_opencode(p: &Value, at: u64) -> Vec<Event> {
+    if s(p, &["event"]) == Some("opencode.usage.limits") {
+        let window = |name: &str| -> Option<UsageMeter> {
+            let meter = p.get(name)?;
+            let percent = meter.get("percent")?.as_f64()?;
+            let resets_at_ms = meter.get("resets_at_ms")?.as_u64()?;
+            let limited = meter.get("limited")?.as_bool()?;
+            if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+                return None;
+            }
+            Some(UsageMeter { percent: percent as f32, limited, resets_at_ms })
+        };
+        let status = match s(p, &["status"]).unwrap_or("") {
+            "available" => "available",
+            "unavailable" => "unavailable",
+            _ => return vec![],
+        };
+        return vec![ev(
+            at,
+            SourceKind::OpenCodeHook,
+            EventKind::OpenCodeUsage(OpenCodeUsageLimits {
+                status: status.into(),
+                rolling: window("rolling"),
+                weekly: window("weekly"),
+                monthly: window("monthly"),
+            }),
+        )];
+    }
+    let Some(session) = s(p, &["session_id"]).filter(|s| !s.is_empty()) else { return vec![] };
+    let parent = s(p, &["parent_session_id"]).filter(|s| !s.is_empty()).map(|p| format!("op:{p}"));
+    let id = if parent.is_some() { format!("op-sub:{session}") } else { format!("op:{session}") };
+    let agent = s(p, &["agent"]).map(str::to_string);
+    let model = s(p, &["model"]).map(str::to_string);
+    let cwd = s(p, &["cwd"]).map(str::to_string);
+    let child = parent.is_some();
+    let kind = if child { AgentKind::OpenCodeSub } else { AgentKind::OpenCode };
+    let label = Some(match cwd.as_deref().map(basename) {
+        Some(project) => format!("oc·{project}"),
+        None => "oc·session".into(),
+    });
+    let mut out = vec![ev(
+        at,
+        SourceKind::OpenCodeHook,
+        EventKind::AgentSeen {
+            id: id.clone(),
+            kind,
+            label,
+            parent,
+            cwd,
+            role: agent,
+            model: model.clone(),
+            slot: None,
+            pid: None,
+            resume_id: None,
+        },
+    )];
+
+    let event = s(p, &["event"]).unwrap_or("");
+    match event {
+        "session.created" => {
+            out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id: id.clone(), state: AgentState::Idle, activity: None }));
+            if let Some(usage) = opencode_usage(p, &id, at, model) {
+                out.push(usage);
+            }
+        }
+        "session.agent.selected" | "session.model.selected" => {}
+        "session.execution.started" | "session.step.started" => {
+            let activity = (s(p, &["phase"]) == Some("planning")).then(|| "planning".into());
+            out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Thinking, activity }));
+        }
+        "session.execution.succeeded" => {
+            out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Done, activity: None }));
+        }
+        "session.execution.failed" | "session.step.failed" => {
+            out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Error, activity: Some("failed".into()) }));
+        }
+        "session.execution.interrupted" => {
+            out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Done, activity: Some("interrupted".into()) }));
+        }
+        "permission.asked" => {
+            out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::NeedsYou, activity: Some("approval pending".into()) }));
+        }
+        "permission.replied" => {
+            out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Thinking, activity: Some("approval resolved".into()) }));
+        }
+        "session.idle" => {
+            out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Idle, activity: None }));
+        }
+        "session.status" => match s(p, &["status"]).unwrap_or("") {
+            "idle" => out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Idle, activity: None })),
+            "busy" => out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Thinking, activity: None })),
+            "retry" => out.push(ev(at, SourceKind::OpenCodeHook, EventKind::State { id, state: AgentState::Thinking, activity: Some("retrying".into()) })),
+            _ => {}
+        },
+        "session.tool.input.started" => {
+            if let Some(tool) = s(p, &["tool_name"]).filter(|s| !s.is_empty()) {
+                out.push(ev(
+                    at,
+                    SourceKind::OpenCodeHook,
+                    EventKind::ToolStart { id, tool: tool.into(), summary: short(tool, 40) },
+                ));
+            }
+        }
+        "session.tool.success" | "session.tool.failed" => {
+            if let Some(tool) = s(p, &["tool_name"]).filter(|s| !s.is_empty()) {
+                out.push(ev(at, SourceKind::OpenCodeHook, EventKind::ToolEnd {
+                    id,
+                    tool: tool.into(),
+                    ok: event == "session.tool.success",
+                }));
+            }
+        }
+        "session.usage.updated" => {
+            if let Some(usage) = opencode_usage(p, &id, at, model) {
+                out.push(usage);
+            }
+        }
+        "session.deleted" => out.push(ev(at, SourceKind::OpenCodeHook, EventKind::Gone { id })),
+        _ => return vec![],
+    }
+    out
+}
+
+fn opencode_usage(p: &Value, id: &str, at: u64, model: Option<String>) -> Option<Event> {
+    let tokens = p.get("tokens")?;
+    let number = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
+    let cache = tokens.get("cache");
+    Some(ev(
+        at,
+        SourceKind::OpenCodeHook,
+        EventKind::Usage {
+            id: id.into(),
+            tokens_in: number(tokens.get("input")),
+            tokens_out: number(tokens.get("output")),
+            tokens_cache_read: number(cache.and_then(|c| c.get("read"))),
+            tokens_cache_write: number(cache.and_then(|c| c.get("write"))),
+            cost_usd: p.get("cost").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0),
+            context_pct: None,
+            model,
+        },
+    ))
 }
 
 fn ev(at: u64, source: SourceKind, kind: EventKind) -> Event {
@@ -710,6 +856,81 @@ mod tests {
             _ => unreachable!(),
         }
         assert_eq!(evs[1].at_ms, 5);
+    }
+
+    #[test]
+    fn decodes_opencode_session_and_child_without_content() {
+        let root = r#"{"source":"opencode","ts":11,"payload":{"event":"session.created","session_id":"s-root","cwd":"/work/app","agent":"foreman","model":"ollama/granite4:micro-h"}}"#;
+        let child = r#"{"source":"opencode","payload":{"event":"session.created","session_id":"s-child","parent_session_id":"s-root","cwd":"/work/app","agent":"local-coder","model":"ollama/granite4:micro-h"}}"#;
+        let root_events = decode_line(root, 0);
+        let child_events = decode_line(child, 0);
+        assert!(matches!(&root_events[0].kind, EventKind::AgentSeen {
+            id, kind: AgentKind::OpenCode, role: Some(role), model: Some(model), ..
+        } if id == "op:s-root" && role == "foreman" && model == "ollama/granite4:micro-h"));
+        assert!(matches!(&child_events[0].kind, EventKind::AgentSeen {
+            id, kind: AgentKind::OpenCodeSub, parent: Some(parent), role: Some(role), ..
+        } if id == "op-sub:s-child" && parent == "op:s-root" && role == "local-coder"));
+        assert_eq!(root_events[0].at_ms, 11);
+    }
+
+    #[test]
+    fn opencode_usage_and_tool_events_keep_only_allowlisted_metadata() {
+        let usage = r#"{"source":"opencode","payload":{"event":"session.usage.updated","session_id":"s1","tokens":{"input":101,"output":23,"reasoning":2,"cache":{"read":17,"write":9}},"cost":0.004,"model":"amazon-bedrock/nemotron-32k"}}"#;
+        let tool = r#"{"source":"opencode","payload":{"event":"session.tool.input.started","session_id":"s1","tool_name":"write","tool_input":{"content":"PRIVATE_SOURCE_SHOULD_NOT_APPEAR"}}}"#;
+        let usage_events = decode_line(usage, 1);
+        let tool_events = decode_line(tool, 2);
+        assert!(matches!(usage_events.last().map(|e| &e.kind), Some(EventKind::Usage {
+            id, tokens_in: 101, tokens_out: 23, tokens_cache_read: 17, tokens_cache_write: 9,
+            cost_usd: Some(cost), model: Some(model), ..
+        }) if id == "op:s1" && (*cost - 0.004).abs() < f64::EPSILON && model == "amazon-bedrock/nemotron-32k"));
+        assert!(matches!(&tool_events[0].kind, EventKind::AgentSeen { .. }));
+        assert!(matches!(&tool_events[1].kind, EventKind::ToolStart { tool, summary, .. } if tool == "write" && summary == "write"));
+        assert!(!format!("{tool_events:?}").contains("PRIVATE_SOURCE_SHOULD_NOT_APPEAR"));
+    }
+
+    #[test]
+    fn opencode_execution_events_map_to_office_lifecycle() {
+        let started = decode_line(r#"{"source":"opencode","payload":{"event":"session.execution.started","session_id":"s1","phase":"planning"}}"#, 1);
+        let finished = decode_line(r#"{"source":"opencode","payload":{"event":"session.execution.succeeded","session_id":"s1"}}"#, 2);
+        let deleted = decode_line(r#"{"source":"opencode","payload":{"event":"session.deleted","session_id":"s1"}}"#, 3);
+        assert!(matches!(started.last().map(|e| &e.kind), Some(EventKind::State { id, state: AgentState::Thinking, activity: Some(activity) }) if id == "op:s1" && activity == "planning"));
+        assert!(matches!(finished.last().map(|e| &e.kind), Some(EventKind::State { id, state: AgentState::Done, .. }) if id == "op:s1"));
+        assert!(matches!(deleted.last().map(|e| &e.kind), Some(EventKind::Gone { id }) if id == "op:s1"));
+        assert!(decode_line(r#"{"source":"opencode","payload":{"event":"session.text.ended","session_id":"s1","text":"do not retain"}}"#, 4).is_empty());
+    }
+
+    #[test]
+    fn opencode_permission_and_idle_events_map_to_non_actionable_states() {
+        let asked = decode_line(r#"{"source":"opencode","payload":{"event":"permission.asked","session_id":"s1"}}"#, 1);
+        let replied = decode_line(r#"{"source":"opencode","payload":{"event":"permission.replied","session_id":"s1"}}"#, 2);
+        let idle = decode_line(r#"{"source":"opencode","payload":{"event":"session.idle","session_id":"s1"}}"#, 3);
+        assert!(matches!(asked.last().map(|e| &e.kind), Some(EventKind::State { id, state: AgentState::NeedsYou, activity: Some(label) }) if id == "op:s1" && label == "approval pending"));
+        assert!(matches!(replied.last().map(|e| &e.kind), Some(EventKind::State { id, state: AgentState::Thinking, activity: Some(label) }) if id == "op:s1" && label == "approval resolved"));
+        assert!(matches!(idle.last().map(|e| &e.kind), Some(EventKind::State { id, state: AgentState::Idle, .. }) if id == "op:s1"));
+    }
+
+    #[test]
+    fn opencode_status_events_map_to_live_states_without_error_content() {
+        let busy = decode_line(r#"{"source":"opencode","payload":{"event":"session.status","session_id":"s1","status":"busy"}}"#, 1);
+        let retry = decode_line(r#"{"source":"opencode","payload":{"event":"session.status","session_id":"s1","status":"retry"}}"#, 2);
+        let idle = decode_line(r#"{"source":"opencode","payload":{"event":"session.status","session_id":"s1","status":"idle"}}"#, 3);
+        assert!(matches!(busy.last().map(|e| &e.kind), Some(EventKind::State { state: AgentState::Thinking, .. })));
+        assert!(matches!(retry.last().map(|e| &e.kind), Some(EventKind::State { state: AgentState::Thinking, activity: Some(activity), .. }) if activity == "retrying"));
+        assert!(matches!(idle.last().map(|e| &e.kind), Some(EventKind::State { state: AgentState::Idle, .. })));
+    }
+
+    #[test]
+    fn opencode_usage_limits_keep_only_three_go_meters() {
+        let events = decode_line(
+            r#"{"source":"opencode","hook_event":"opencode.usage.limits","payload":{"event":"opencode.usage.limits","status":"available","workspace":"PRIVATE_WORKSPACE","rolling":{"percent":100,"limited":true,"resets_at_ms":1800000000000},"weekly":{"percent":40,"limited":false,"resets_at_ms":1800100000000},"monthly":{"percent":20,"limited":false,"resets_at_ms":1800200000000}}}"#,
+            77,
+        );
+        assert!(matches!(events.as_slice(), [Event { kind: EventKind::OpenCodeUsage(snapshot), .. }]
+            if snapshot.status == "available"
+                && snapshot.rolling.as_ref().is_some_and(|m| m.percent == 100.0 && m.limited && m.resets_at_ms == 1_800_000_000_000)
+                && snapshot.weekly.as_ref().is_some_and(|m| m.percent == 40.0 && !m.limited)
+                && snapshot.monthly.as_ref().is_some_and(|m| m.percent == 20.0)));
+        assert!(!format!("{events:?}").contains("PRIVATE_WORKSPACE"));
     }
 
     #[test]

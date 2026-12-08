@@ -1,9 +1,11 @@
-//! Dockable multi-pane workspace layout powered by `egui_dock`.
+//! Dockable multi-pane workspace layout powered by `egui_dock`, with v2.0 Presets & Floorplan HUD.
 
+use crate::components::action_button;
 use crate::panels::{
-    AgentsPanel, CeoOutfitPanel, ReportsPanel, TeamsPanel, TelemetryPanel, WhiteboardPanel,
+    ActivityPanel, AgentsPanel, CeoOutfitPanel, ReportsPanel, TeamsPanel, TelemetryPanel,
+    WhiteboardPanel,
 };
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 use crate::ui::{
     aspect_fit_rect, pointer_to_logical, DesktopState, DockTab, UiAction, ViewportFrame,
     ViewportOutput,
@@ -11,6 +13,7 @@ use crate::ui::{
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
 use egui_dock::{DockState, NodeIndex, TabViewer};
 use egui_phosphor::regular as icons;
+use office::render::{CAT_ID, CEO_ID, CREDITS_ID, SECURITY_ID, WHITEBOARD_ID};
 use office_core::model::Scene;
 
 /// Dockable workspace panes in `office-desktop`.
@@ -20,12 +23,26 @@ pub enum DockPane {
     Agents,
     Teams,
     Reports,
+    Activity,
     Telemetry,
     Whiteboard,
     Customize,
 }
 
 impl DockPane {
+    pub fn label(self) -> &'static str {
+        match self {
+            DockPane::Floorplan => "Floorplan",
+            DockPane::Agents => "Agents",
+            DockPane::Teams => "Teams",
+            DockPane::Reports => "Reports",
+            DockPane::Activity => "Activity",
+            DockPane::Telemetry => "Telemetry",
+            DockPane::Whiteboard => "Board",
+            DockPane::Customize => "Customize",
+        }
+    }
+
     pub fn from_dock_tab(tab: DockTab) -> Self {
         match tab {
             DockTab::Agents => DockPane::Agents,
@@ -38,7 +55,7 @@ impl DockPane {
 
     pub fn to_dock_tab(self) -> Option<DockTab> {
         match self {
-            DockPane::Floorplan | DockPane::Telemetry => None,
+            DockPane::Floorplan | DockPane::Telemetry | DockPane::Activity => None,
             DockPane::Agents => Some(DockTab::Agents),
             DockPane::Teams => Some(DockTab::Teams),
             DockPane::Reports => Some(DockTab::Inbox),
@@ -48,22 +65,112 @@ impl DockPane {
     }
 }
 
-/// Build the default 2-column dock layout: `Floorplan` (~62% left) and tabbed inspector (right).
-pub fn default_dock_state() -> DockState<DockPane> {
-    let mut dock = DockState::new(vec![DockPane::Floorplan]);
-    dock.main_surface_mut().split_right(
-        NodeIndex::root(),
-        0.62,
-        vec![
+/// Workspace arrangement presets selectable in Settings and `⌘K`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutPreset {
+    #[default]
+    CommandCenter,
+    FocusMode,
+    OpsDashboard,
+}
+
+impl LayoutPreset {
+    pub const ALL: [LayoutPreset; 3] = [
+        LayoutPreset::CommandCenter,
+        LayoutPreset::FocusMode,
+        LayoutPreset::OpsDashboard,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            LayoutPreset::CommandCenter => "command",
+            LayoutPreset::FocusMode => "focus",
+            LayoutPreset::OpsDashboard => "ops",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "focus" => LayoutPreset::FocusMode,
+            "ops" => LayoutPreset::OpsDashboard,
+            _ => LayoutPreset::CommandCenter,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LayoutPreset::CommandCenter => "Command Center",
+            LayoutPreset::FocusMode => "Focus Mode",
+            LayoutPreset::OpsDashboard => "Ops Dashboard",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            LayoutPreset::CommandCenter => "62% Floorplan + tabbed inspector",
+            LayoutPreset::FocusMode => "Full-bleed Floorplan with tucked tabs",
+            LayoutPreset::OpsDashboard => "3-way split: Floorplan, Agents, Reports",
+        }
+    }
+}
+
+/// Build a `DockState<DockPane>` for the requested `LayoutPreset`.
+pub fn dock_state_for_preset(preset: LayoutPreset) -> DockState<DockPane> {
+    match preset {
+        LayoutPreset::CommandCenter => {
+            let mut dock = DockState::new(vec![DockPane::Floorplan]);
+            dock.main_surface_mut().split_right(
+                NodeIndex::root(),
+                0.62,
+                vec![
+                    DockPane::Agents,
+                    DockPane::Teams,
+                    DockPane::Reports,
+                    DockPane::Activity,
+                    DockPane::Telemetry,
+                    DockPane::Whiteboard,
+                    DockPane::Customize,
+                ],
+            );
+            dock
+        }
+        LayoutPreset::FocusMode => DockState::new(vec![
+            DockPane::Floorplan,
             DockPane::Agents,
             DockPane::Teams,
             DockPane::Reports,
+            DockPane::Activity,
             DockPane::Telemetry,
             DockPane::Whiteboard,
             DockPane::Customize,
-        ],
-    );
-    dock
+        ]),
+        LayoutPreset::OpsDashboard => {
+            let mut dock = DockState::new(vec![DockPane::Floorplan]);
+            let [_, right] = dock.main_surface_mut().split_right(
+                NodeIndex::root(),
+                0.48,
+                vec![DockPane::Agents, DockPane::Teams],
+            );
+            dock.main_surface_mut().split_below(
+                right,
+                0.50,
+                vec![
+                    DockPane::Reports,
+                    DockPane::Activity,
+                    DockPane::Telemetry,
+                    DockPane::Whiteboard,
+                    DockPane::Customize,
+                ],
+            );
+            dock
+        }
+    }
+}
+
+/// Build the default 2-column dock layout (`CommandCenter`).
+#[allow(dead_code)]
+pub fn default_dock_state() -> DockState<DockPane> {
+    dock_state_for_preset(LayoutPreset::CommandCenter)
 }
 
 /// Focus a specific `DockPane` if it exists in `dock`.
@@ -109,6 +216,7 @@ impl<'a> TabViewer for OfficeDockViewer<'a> {
                     format!("{} Reports ({boss_count})", icons::ENVELOPE_SIMPLE).into()
                 }
             }
+            DockPane::Activity => format!("{} Activity", icons::PULSE).into(),
             DockPane::Telemetry => format!("{} Telemetry", icons::CHART_LINE).into(),
             DockPane::Whiteboard => {
                 let (done, total) = self.state.whiteboard.counts();
@@ -145,6 +253,9 @@ impl<'a> TabViewer for OfficeDockViewer<'a> {
             DockPane::Reports => {
                 ReportsPanel::draw(ui, self.state, self.scene, self.now_ms);
             }
+            DockPane::Activity => {
+                ActivityPanel::draw(ui, self.state, self.scene, self.now_ms);
+            }
             DockPane::Telemetry => {
                 TelemetryPanel::draw(ui, self.state, self.scene, self.now_ms);
             }
@@ -159,7 +270,38 @@ impl<'a> TabViewer for OfficeDockViewer<'a> {
 }
 
 impl<'a> OfficeDockViewer<'a> {
+    fn hover_caption(&self, hit_id: &str) -> String {
+        if hit_id == WHITEBOARD_ID {
+            let (done, total) = self.state.whiteboard.counts();
+            return format!("Whiteboard ({done}/{total} done) · click to edit");
+        }
+        if hit_id == SECURITY_ID {
+            return format!(
+                "Security Desk ({} allow / {} deny) · click for log",
+                self.scene.guard_allows, self.scene.guard_denials
+            );
+        }
+        if hit_id == CREDITS_ID {
+            return "Credits Vault · click for spend & quota".into();
+        }
+        if hit_id == CEO_ID {
+            return "CEO Desk · click to customize outfit".into();
+        }
+        if hit_id == CAT_ID {
+            return "Office Cat · roaming".into();
+        }
+        if let Some(agent) = self.scene.agents.get(hit_id) {
+            return format!(
+                "{} · {} · click to inspect",
+                agent.label,
+                office::app::fmt::state_name(agent.state)
+            );
+        }
+        hit_id.to_string()
+    }
+
     fn draw_floorplan(&mut self, ui: &mut egui::Ui) {
+        let pal = ThemePalette::from_ctx(ui.ctx());
         let avail = ui.available_rect_before_wrap();
         self.vp_out.avail_points = (avail.width().max(1.0), avail.height().max(1.0));
 
@@ -176,7 +318,18 @@ impl<'a> OfficeDockViewer<'a> {
                 (avail.min.x, avail.min.y, avail.width(), avail.height()),
                 vf.logical_size,
             );
-            let img_rect = Rect::from_min_size(Pos2::new(dx, dy), Vec2::new(dw, dh));
+            let zoom = self.state.canvas_zoom.unwrap_or(1.0);
+            let zw = dw * zoom;
+            let zh = dh * zoom;
+            let pan = if self.state.canvas_zoom.is_some() {
+                self.state.canvas_pan
+            } else {
+                Vec2::ZERO
+            };
+            let cx = dx + dw * 0.5 + pan.x;
+            let cy = dy + dh * 0.5 + pan.y;
+            let img_rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(zw, zh));
+
             ui.painter().image(
                 vf.texture.id(),
                 img_rect,
@@ -184,7 +337,24 @@ impl<'a> OfficeDockViewer<'a> {
                 Color32::WHITE,
             );
 
-            let resp = ui.allocate_rect(avail, egui::Sense::click());
+            let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
+            if resp.dragged() && self.state.canvas_zoom.is_some() {
+                self.state.canvas_pan += resp.drag_delta();
+            }
+            if resp.hovered() {
+                let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+                if scroll.abs() > 0.5 {
+                    let cur = self.state.canvas_zoom.unwrap_or(1.0);
+                    let next = (cur + scroll * 0.002).clamp(0.75, 3.0);
+                    if (next - 1.0).abs() < 0.04 {
+                        self.state.canvas_zoom = None;
+                        self.state.canvas_pan = Vec2::ZERO;
+                    } else {
+                        self.state.canvas_zoom = Some(next);
+                    }
+                }
+            }
+
             let raw_rect = (
                 img_rect.min.x,
                 img_rect.min.y,
@@ -201,10 +371,88 @@ impl<'a> OfficeDockViewer<'a> {
                         pointer_to_logical((pos.x, pos.y), raw_rect, vf.logical_size);
                 }
             }
+
+            // Floating hover affordance chip when cursor is over an interactive desk/object.
+            if let (Some(hit_id), Some(pointer)) = (self.state.hovered_id.as_deref(), resp.hover_pos()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let caption = self.hover_caption(hit_id);
+                let tip_pos = Pos2::new(
+                    (pointer.x + 14.0).min(avail.max.x - 240.0).max(avail.min.x + 8.0),
+                    (pointer.y - 28.0).max(avail.min.y + 8.0),
+                );
+                egui::Area::new(egui::Id::new("floorplan_hover_tip"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(tip_pos)
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::none()
+                            .fill(pal.panel)
+                            .stroke(Stroke::new(1.0_f32, pal.border_selected))
+                            .rounding(Rounding::same(theme::ROUNDING_SM))
+                            .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(caption).size(11.0).color(pal.text_primary));
+                            });
+                    });
+            }
+
+            // Bottom-right translucent Floorplan HUD pill (Fit, -, +, Labels, Zones).
+            let hud_pos = Pos2::new(
+                (avail.max.x - 270.0).max(avail.min.x + 8.0),
+                (avail.max.y - 38.0).max(avail.min.y + 8.0),
+            );
+            egui::Area::new(egui::Id::new("floorplan_hud"))
+                .fixed_pos(hud_pos)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            pal.panel.r(),
+                            pal.panel.g(),
+                            pal.panel.b(),
+                            225,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                        .rounding(Rounding::same(theme::ROUNDING_MD))
+                        .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let fit_lbl = match self.state.canvas_zoom {
+                                    None => "Fit".to_string(),
+                                    Some(z) => format!("{z:.1}×"),
+                                };
+                                if ui.small_button(fit_lbl).on_hover_text("Reset zoom to fit").clicked() {
+                                    self.state.canvas_zoom = None;
+                                    self.state.canvas_pan = Vec2::ZERO;
+                                }
+                                if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                                    let cur = self.state.canvas_zoom.unwrap_or(1.0);
+                                    self.state.canvas_zoom = Some((cur - 0.25).clamp(0.75, 3.0));
+                                }
+                                if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+                                    let cur = self.state.canvas_zoom.unwrap_or(1.0);
+                                    self.state.canvas_zoom = Some((cur + 0.25).clamp(0.75, 3.0));
+                                }
+                                let lbl_col = if self.state.show.names { pal.accent } else { pal.text_muted };
+                                if action_button(ui, "Labels", lbl_col).clicked() {
+                                    self.state.show.names = !self.state.show.names;
+                                    self.state.show.bubbles = self.state.show.names;
+                                    self.state.persist_now(self.now_ms);
+                                    self.actions.push(UiAction::ApplyShow);
+                                }
+                                let zone_col = if self.state.show.zones { pal.accent } else { pal.text_muted };
+                                if action_button(ui, "Zones", zone_col).clicked() {
+                                    self.state.show.zones = !self.state.show.zones;
+                                    self.state.persist_now(self.now_ms);
+                                    self.actions.push(UiAction::ApplyShow);
+                                }
+                            });
+                        });
+                });
         } else {
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    RichText::new("Initializing pixel-art office…").color(theme::TEXT_MUTED),
+                    RichText::new("Initializing pixel-art office…").color(pal.text_muted),
                 );
             });
         }
@@ -218,7 +466,7 @@ impl<'a> OfficeDockViewer<'a> {
             ui.painter().rect_stroke(
                 avail.shrink(theme::SPACE_LG),
                 Rounding::same(10.0),
-                Stroke::new(2.0_f32, theme::BORDER_SELECTED),
+                Stroke::new(2.0_f32, pal.border_selected),
             );
             ui.painter().text(
                 avail.center(),
@@ -236,26 +484,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_dock_state_has_floorplan_and_all_inspector_panes() {
-        let mut dock = default_dock_state();
-        for pane in [
-            DockPane::Floorplan,
-            DockPane::Agents,
-            DockPane::Teams,
-            DockPane::Reports,
-            DockPane::Telemetry,
-            DockPane::Whiteboard,
-            DockPane::Customize,
-        ] {
-            assert!(dock.find_tab(&pane).is_some(), "missing pane {pane:?}");
+    fn all_layout_presets_include_activity_and_core_panes() {
+        for preset in LayoutPreset::ALL {
+            let mut dock = dock_state_for_preset(preset);
+            for pane in [
+                DockPane::Floorplan,
+                DockPane::Agents,
+                DockPane::Teams,
+                DockPane::Reports,
+                DockPane::Activity,
+                DockPane::Telemetry,
+                DockPane::Whiteboard,
+                DockPane::Customize,
+            ] {
+                assert!(dock.find_tab(&pane).is_some(), "preset {preset:?} missing {pane:?}");
+            }
+            focus_pane(&mut dock, DockPane::Activity);
+            assert_eq!(dock.find_active_focused().map(|(_, t)| *t), Some(DockPane::Activity));
         }
-
-        focus_pane(&mut dock, DockPane::Telemetry);
-        let active = dock.find_active_focused().map(|(_, tab)| *tab);
-        assert_eq!(active, Some(DockPane::Telemetry));
-
-        focus_pane(&mut dock, DockPane::Whiteboard);
-        let active = dock.find_active_focused().map(|(_, tab)| *tab);
-        assert_eq!(active, Some(DockPane::Whiteboard));
     }
 }

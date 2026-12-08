@@ -1,7 +1,7 @@
 class OfficeMode < Formula
   desc "Pixel-art terminal office for your AI coding agents"
   homepage "https://github.com/Rossonerian/agent-office"
-  version "1.4.1"
+  version "2.0.0"
   license "MIT"
 
   on_macos do

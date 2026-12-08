@@ -340,7 +340,7 @@ pub fn popup_rect(area: Rect, app: &App, scene: &Scene) -> Option<Rect> {
             Some(centered(area, 76, rows.min(max_h)))
         }
         Popup::Security { .. } => Some(centered(area, 82, 24.min(max_h))),
-        Popup::Credits => Some(centered(area, 70, 18.min(max_h))),
+        Popup::Credits => Some(centered(area, 70, 22.min(max_h))),
     }
 }
 
@@ -552,8 +552,8 @@ fn draw_header(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
     let mut spans = if area.width >= 105 {
         vec![
             Span::styled(" ROSSO · agent office ", badge_st),
-            Span::raw(format!(" {total} agents (")),
-            Span::styled(format!("claude {c}"), Style::new().fg(kind_color(AgentKind::Claude))),
+            Span::raw(format!(" {total} {} (", if total == 1 { "agent" } else { "agents" })),
+            Span::styled(format!("sessions {c}"), Style::new().fg(kind_color(AgentKind::Claude))),
             Span::raw(" · "),
             Span::styled(format!("subs {s}"), Style::new().fg(kind_color(AgentKind::ClaudeSub))),
             Span::raw(" · "),
@@ -565,7 +565,7 @@ fn draw_header(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
         vec![
             Span::styled(" ROSSO ", badge_st),
             Span::raw(format!(" {total}a (")),
-            Span::styled(format!("{c}c"), Style::new().fg(kind_color(AgentKind::Claude))),
+            Span::styled(format!("{c}r"), Style::new().fg(kind_color(AgentKind::Claude))),
             Span::raw("/"),
             Span::styled(format!("{s}s"), Style::new().fg(kind_color(AgentKind::ClaudeSub))),
             Span::raw("/"),
@@ -2697,14 +2697,15 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             );
         }
         Popup::Credits => {
-            let r = centered(area, 70, 18.min(max_h));
+            let r = centered(area, 70, 22.min(max_h));
             app.layout.popup = r;
             let inner = popup_frame_pal(f, r, " Credits & Quota ".into(), pal);
             let w = inner.width as usize;
-            let [hdr_a, gauge_a, quota_a, models_a, hint_a] = Layout::vertical([
+            let [hdr_a, gauge_a, quota_a, opencode_a, models_a, hint_a] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(3),
+                Constraint::Length(4),
                 Constraint::Min(1),
                 Constraint::Length(1),
             ])
@@ -2744,6 +2745,33 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
                 q_lines.push(Line::from(Span::styled(trunc(&format!("Reset: {hint}"), w), Style::new().fg(Color::Gray))));
             }
             f.render_widget(Paragraph::new(q_lines), quota_a);
+
+            let mut usage_lines = vec![Line::from(Span::styled("OpenCode Go usage limits", Style::new().fg(Color::LightCyan).bold()))];
+            if let Some(usage) = scene.opencode_usage.as_ref().filter(|usage| usage.status == "available") {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                for (label, meter) in [("5h", usage.rolling.as_ref()), ("Week", usage.weekly.as_ref()), ("Month", usage.monthly.as_ref())] {
+                    let Some(meter) = meter else { continue };
+                    let used = meter.percent.round().clamp(0.0, 100.0) as u16;
+                    let color = if meter.limited || used >= 90 { Color::LightRed } else if used >= 70 { Color::Yellow } else { Color::Green };
+                    let remaining = meter.resets_at_ms.saturating_sub(now) / 60_000;
+                    let reset = if remaining >= 24 * 60 {
+                        format!("{}d{}h", remaining / (24 * 60), (remaining % (24 * 60)) / 60)
+                    } else {
+                        format!("{}h{}m", remaining / 60, remaining % 60)
+                    };
+                    let limited = if meter.limited { " · LIMITED" } else { "" };
+                    usage_lines.push(Line::from(Span::styled(
+                        trunc(&format!("  {label}: {used}% used · reset {reset}{limited}"), w),
+                        Style::new().fg(color),
+                    )));
+                }
+            } else {
+                usage_lines.push(Line::from(Span::styled("  No OpenCode Go allowance available.", Style::new().fg(Color::DarkGray))));
+            }
+            f.render_widget(Paragraph::new(usage_lines), opencode_a);
 
             let mut by_model: std::collections::BTreeMap<&str, (usize, f64)> = std::collections::BTreeMap::new();
             for a in scene.agents.values() {
@@ -2816,7 +2844,7 @@ mod tests {
         for needle in [
             "Agents (4)", "cc·DICE", "└Explore", "agy-worker", "NEED!", "read", "Router", "busy 2/3", "free RAM 1800 MB",
             "per agy 280 MB", "pressure warn", "queued 1", "LIMIT capacity 3 reached", "Alerts (2)", "WARN loop", "info router",
-            "4 agents (claude 2", "subs 1", "agy 1", "tokens 15.1k", "$1.23", "q quit",
+            "4 agents (sessions 2", "subs 1", "agy 1", "tokens 15.1k", "$1.23", "q quit",
         ] {
             assert!(s.contains(needle), "missing {needle:?} in:\n{s}");
         }
@@ -3048,7 +3076,7 @@ mod tests {
         let mut office = OfficeCtx::new(None, None);
         // Width 90 -> compact header + 34-col compact sidebar.
         let s = render(&mut app, &scene, &mut office, 90, 30);
-        assert!(s.contains("4a (2c/1s/1g)"), "{s}");
+        assert!(s.contains("4a (2r/1s/1g)"), "{s}");
         assert!(s.contains("Alerts (2)"), "{s}");
         assert_eq!(app.layout.agent_rows.x, 90 - 34 + 1);
         assert!(!s.contains("role  state"), "expected 4-col compact table:\n{s}");

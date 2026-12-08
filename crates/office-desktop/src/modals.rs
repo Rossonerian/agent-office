@@ -467,9 +467,10 @@ impl SecurityModal {
             .resizable(true)
             .default_width(480.0)
             .show(ctx, |ui| {
+                let pal = theme::ThemePalette::from_ctx(ctx);
                 ui.horizontal(|ui| {
-                    metric_tile(ui, "Allows", &scene.guard_allows.to_string(), theme::STATUS_WORKING);
-                    metric_tile(ui, "Denials", &scene.guard_denials.to_string(), theme::STATUS_ERROR);
+                    metric_tile(ui, "Allows", &scene.guard_allows.to_string(), pal.status_working);
+                    metric_tile(ui, "Denials", &scene.guard_denials.to_string(), pal.status_error);
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -478,10 +479,10 @@ impl SecurityModal {
                     } else {
                         for ev in scene.guard_events.iter().rev() {
                             let is_deny = ev.decision.eq_ignore_ascii_case("deny");
-                            let col = if is_deny { theme::STATUS_ERROR } else { theme::STATUS_WORKING };
+                            let col = if is_deny { pal.status_error } else { pal.status_working };
                             let tag = if is_deny { "DENY" } else { "ALLOW" };
                             ui.horizontal_wrapped(|ui| {
-                                badge(ui, tag, theme::BG_ELEVATED, col);
+                                badge(ui, tag, pal.elevated, col);
                                 ui.label(
                                     RichText::new(format!("{} · {} — {}", ev.agent, ev.tool, ev.reason))
                                         .size(11.5),
@@ -510,6 +511,7 @@ impl CreditsModal {
             .resizable(true)
             .default_width(420.0)
             .show(ctx, |ui| {
+                let pal = theme::ThemePalette::from_ctx(ctx);
                 let live_sum: f64 = scene.agents.values().filter_map(|a| a.cost_usd).sum();
                 let spend = if scene.credits.today_cost_usd > 0.0 {
                     scene.credits.today_cost_usd
@@ -529,9 +531,9 @@ impl CreditsModal {
                 ui.add(egui::ProgressBar::new(frac).text(format!("${spend:.2} / ${budget:.2}")));
                 ui.add_space(theme::SPACE_XS);
                 let q_col = if scene.credits.quota_exhausted {
-                    theme::STATUS_ERROR
+                    pal.status_error
                 } else {
-                    theme::STATUS_WORKING
+                    pal.status_working
                 };
                 let q_txt = if scene.credits.quota_exhausted {
                     "agy quota: EXHAUSTED"
@@ -543,7 +545,7 @@ impl CreditsModal {
                     ui.label(note);
                 }
                 if let Some(hint) = scene.credits.reset_hint.as_deref() {
-                    ui.label(RichText::new(format!("Reset: {hint}")).size(11.5).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(format!("Reset: {hint}")).size(11.5).color(pal.text_muted));
                 }
                 ui.separator();
                 card_frame(ui, Some("Per-model breakdown"), |ui| {
@@ -561,7 +563,7 @@ impl CreditsModal {
                         }
                     }
                     if by_model.is_empty() {
-                        ui.label(RichText::new("No active model sessions.").italics().color(theme::TEXT_MUTED));
+                        ui.label(RichText::new("No active model sessions.").italics().color(pal.text_muted));
                     } else {
                         for (m, (cnt, cost, has_unknown, has_known)) in by_model {
                             let cost = if has_unknown && !has_known {
@@ -606,12 +608,13 @@ impl FreeRamModal {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(430.0)
             .show(ctx, |ui| {
+                let pal = theme::ThemePalette::from_ctx(ctx);
                 ui.horizontal_wrapped(|ui| {
                     if let Some(free) = scene.router.free_mb {
-                        metric_tile(ui, "Free RAM", &format!("{free} MB"), theme::ACCENT_PRIMARY);
+                        metric_tile(ui, "Free RAM", &format!("{free} MB"), pal.accent);
                     }
-                    metric_tile(ui, "Idle Targets", &format!("{} (~{idle_mb} MB)", cands.len()), theme::STATUS_WAITING);
-                    metric_tile(ui, "Orphans", &orphans.to_string(), theme::STATUS_ERROR);
+                    metric_tile(ui, "Idle Targets", &format!("{} (~{idle_mb} MB)", cands.len()), pal.status_waiting);
+                    metric_tile(ui, "Orphans", &orphans.to_string(), pal.status_error);
                 });
                 ui.add_space(theme::SPACE_SM);
 
@@ -679,10 +682,10 @@ impl FreeRamModal {
                                                 RichText::new(format!("pid {} · ~{} MB", c.pid, c.rss_mb))
                                                     .monospace()
                                                     .size(11.0)
-                                                    .color(theme::TEXT_MUTED),
+                                                    .color(pal.text_muted),
                                             );
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if action_button(ui, "Kill Switch", theme::STATUS_ERROR).clicked() {
+                                                if action_button(ui, "Kill Switch", pal.status_error).clicked() {
                                                     actions.push(UiAction::KillSelectedIdle(vec![(
                                                         c.id.clone(),
                                                         c.pid,

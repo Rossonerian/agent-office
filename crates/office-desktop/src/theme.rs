@@ -1,35 +1,48 @@
-//! Centralized design tokens and `egui` visual configuration for Office 1.3.0.
+//! Centralized design tokens, dynamic `ThemePalette`, and `egui` visual configuration for Office 2.0.
 
 use eframe::egui::{self, Color32, Rounding, Stroke};
 use office_core::model::{AgentKind, AgentState, AlertLevel};
 
-// Surface palette (dark studio)
+// Legacy fallback palette constants kept for compile compatibility; prefer `ThemePalette::from_ctx`.
 #[allow(dead_code)]
-pub const BG_CANVAS: Color32 = Color32::from_rgb(14, 16, 22);
+pub const BG_CANVAS: Color32 = Color32::from_rgb(1, 1, 2);
 #[allow(dead_code)]
-pub const BG_PANEL: Color32 = Color32::from_rgb(18, 20, 26);
-pub const BG_CARD: Color32 = Color32::from_rgb(24, 27, 35);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(30, 34, 46);
-pub const BG_SELECTED: Color32 = Color32::from_rgb(36, 46, 68);
+pub const BG_PANEL: Color32 = Color32::from_rgb(15, 16, 17);
+#[allow(dead_code)]
+pub const BG_CARD: Color32 = Color32::from_rgb(20, 21, 22);
+#[allow(dead_code)]
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(24, 25, 26);
+#[allow(dead_code)]
+pub const BG_SELECTED: Color32 = Color32::from_rgb(29, 33, 56);
 
-// Borders
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(44, 48, 60);
-pub const BORDER_SELECTED: Color32 = Color32::from_rgb(112, 168, 255);
+#[allow(dead_code)]
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(35, 37, 42);
+#[allow(dead_code)]
+pub const BORDER_SELECTED: Color32 = Color32::from_rgb(94, 106, 210);
 
-// Accents & status
-pub const ACCENT_PRIMARY: Color32 = Color32::from_rgb(98, 162, 250);
-pub const STATUS_WORKING: Color32 = Color32::from_rgb(80, 210, 130);
+#[allow(dead_code)]
+pub const ACCENT_PRIMARY: Color32 = Color32::from_rgb(94, 106, 210);
+#[allow(dead_code)]
+pub const STATUS_WORKING: Color32 = Color32::from_rgb(39, 166, 68);
+#[allow(dead_code)]
 pub const STATUS_WAITING: Color32 = Color32::from_rgb(240, 196, 76);
-pub const STATUS_DONE: Color32 = Color32::from_rgb(120, 228, 150);
+#[allow(dead_code)]
+pub const STATUS_DONE: Color32 = Color32::from_rgb(88, 208, 128);
+#[allow(dead_code)]
 pub const STATUS_ERROR: Color32 = Color32::from_rgb(240, 96, 96);
+#[allow(dead_code)]
 pub const STATUS_THINKING: Color32 = Color32::from_rgb(186, 120, 240);
+#[allow(dead_code)]
 pub const STATUS_READING: Color32 = Color32::from_rgb(82, 198, 224);
-pub const STATUS_MUTED: Color32 = Color32::from_rgb(142, 148, 162);
+#[allow(dead_code)]
+pub const STATUS_MUTED: Color32 = Color32::from_rgb(138, 143, 152);
 
-// Text hierarchy
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 248);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(190, 198, 214);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(142, 148, 162);
+#[allow(dead_code)]
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(247, 248, 248);
+#[allow(dead_code)]
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(208, 214, 224);
+#[allow(dead_code)]
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(138, 143, 152);
 
 // Spacing & rounding tokens
 pub const SPACE_XS: f32 = 4.0;
@@ -42,10 +55,13 @@ pub const ROUNDING_MD: f32 = 6.0;
 pub const ROUNDING_LG: f32 = 8.0;
 pub const ROUNDING_PILL: f32 = 10.0;
 
-/// Active Catppuccin UI theme variant.
+const CTX_THEME_KEY: &str = "office_ui_theme";
+
+/// Active Desktop UI theme variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {
     #[default]
+    Linear,
     Mocha,
     Macchiato,
     Frappe,
@@ -53,33 +69,251 @@ pub enum UiTheme {
 }
 
 impl UiTheme {
-    pub const ALL: [UiTheme; 4] = [
+    pub const ALL: [UiTheme; 5] = [
+        UiTheme::Linear,
         UiTheme::Mocha,
         UiTheme::Macchiato,
         UiTheme::Frappe,
         UiTheme::Latte,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
-            UiTheme::Mocha => "Mocha",
-            UiTheme::Macchiato => "Macchiato",
-            UiTheme::Frappe => "Frappe",
-            UiTheme::Latte => "Latte",
+            UiTheme::Linear => "linear",
+            UiTheme::Mocha => "mocha",
+            UiTheme::Macchiato => "macchiato",
+            UiTheme::Frappe => "frappe",
+            UiTheme::Latte => "latte",
         }
     }
 
-    pub fn catppuccin_theme(self) -> catppuccin_egui::Theme {
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mocha" => UiTheme::Mocha,
+            "macchiato" => UiTheme::Macchiato,
+            "frappe" => UiTheme::Frappe,
+            "latte" => UiTheme::Latte,
+            _ => UiTheme::Linear,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
         match self {
-            UiTheme::Mocha => catppuccin_egui::MOCHA,
-            UiTheme::Macchiato => catppuccin_egui::MACCHIATO,
-            UiTheme::Frappe => catppuccin_egui::FRAPPE,
-            UiTheme::Latte => catppuccin_egui::LATTE,
+            UiTheme::Linear => "Linear Obsidian",
+            UiTheme::Mocha => "Catppuccin Mocha",
+            UiTheme::Macchiato => "Catppuccin Macchiato",
+            UiTheme::Frappe => "Catppuccin Frappe",
+            UiTheme::Latte => "Catppuccin Latte",
+        }
+    }
+
+    pub fn catppuccin_theme(self) -> Option<catppuccin_egui::Theme> {
+        match self {
+            UiTheme::Linear => None,
+            UiTheme::Mocha => Some(catppuccin_egui::MOCHA),
+            UiTheme::Macchiato => Some(catppuccin_egui::MACCHIATO),
+            UiTheme::Frappe => Some(catppuccin_egui::FRAPPE),
+            UiTheme::Latte => Some(catppuccin_egui::LATTE),
         }
     }
 }
 
-/// Apply Phosphor icon fonts and the default Catppuccin Mocha theme once at startup.
+/// Resolved semantic color palette for both dark and light UI themes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub canvas: Color32,
+    pub panel: Color32,
+    pub card: Color32,
+    pub elevated: Color32,
+    pub selected: Color32,
+    pub border_subtle: Color32,
+    pub border_selected: Color32,
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub on_accent: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+    pub status_working: Color32,
+    pub status_waiting: Color32,
+    pub status_done: Color32,
+    pub status_error: Color32,
+    pub status_thinking: Color32,
+    pub status_reading: Color32,
+    pub status_muted: Color32,
+    pub is_dark: bool,
+}
+
+impl ThemePalette {
+    pub fn for_theme(theme: UiTheme) -> Self {
+        match theme {
+            UiTheme::Linear => Self {
+                canvas: Color32::from_rgb(0x01, 0x01, 0x02),
+                panel: Color32::from_rgb(0x0f, 0x10, 0x11),
+                card: Color32::from_rgb(0x14, 0x15, 0x16),
+                elevated: Color32::from_rgb(0x18, 0x19, 0x1a),
+                selected: Color32::from_rgb(0x1d, 0x21, 0x38),
+                border_subtle: Color32::from_rgb(0x23, 0x25, 0x2a),
+                border_selected: Color32::from_rgb(0x5e, 0x6a, 0xd2),
+                accent: Color32::from_rgb(0x5e, 0x6a, 0xd2),
+                accent_hover: Color32::from_rgb(0x82, 0x8f, 0xff),
+                on_accent: Color32::WHITE,
+                text_primary: Color32::from_rgb(0xf7, 0xf8, 0xf8),
+                text_secondary: Color32::from_rgb(0xd0, 0xd6, 0xe0),
+                text_muted: Color32::from_rgb(0x8a, 0x8f, 0x98),
+                status_working: Color32::from_rgb(0x27, 0xa6, 0x44),
+                status_waiting: Color32::from_rgb(0xf0, 0xc4, 0x4c),
+                status_done: Color32::from_rgb(0x58, 0xd0, 0x80),
+                status_error: Color32::from_rgb(0xf0, 0x60, 0x60),
+                status_thinking: Color32::from_rgb(0xba, 0x78, 0xf0),
+                status_reading: Color32::from_rgb(0x52, 0xc6, 0xe0),
+                status_muted: Color32::from_rgb(0x8a, 0x8f, 0x98),
+                is_dark: true,
+            },
+            UiTheme::Mocha => Self {
+                canvas: Color32::from_rgb(0x11, 0x11, 0x1b),
+                panel: Color32::from_rgb(0x18, 0x18, 0x25),
+                card: Color32::from_rgb(0x1e, 0x1e, 0x2e),
+                elevated: Color32::from_rgb(0x31, 0x32, 0x44),
+                selected: Color32::from_rgb(0x36, 0x3a, 0x56),
+                border_subtle: Color32::from_rgb(0x45, 0x47, 0x5a),
+                border_selected: Color32::from_rgb(0x89, 0xb4, 0xfa),
+                accent: Color32::from_rgb(0x89, 0xb4, 0xfa),
+                accent_hover: Color32::from_rgb(0xb4, 0xbe, 0xfe),
+                on_accent: Color32::from_rgb(0x11, 0x11, 0x1b),
+                text_primary: Color32::from_rgb(0xcd, 0xd6, 0xf4),
+                text_secondary: Color32::from_rgb(0xba, 0xc2, 0xde),
+                text_muted: Color32::from_rgb(0xa6, 0xad, 0xc8),
+                status_working: Color32::from_rgb(0xa6, 0xe3, 0xa1),
+                status_waiting: Color32::from_rgb(0xf9, 0xe2, 0xaf),
+                status_done: Color32::from_rgb(0x94, 0xe2, 0xd5),
+                status_error: Color32::from_rgb(0xf3, 0x8b, 0xa8),
+                status_thinking: Color32::from_rgb(0xcb, 0xa6, 0xf7),
+                status_reading: Color32::from_rgb(0x89, 0xdc, 0xeb),
+                status_muted: Color32::from_rgb(0x93, 0x99, 0xb2),
+                is_dark: true,
+            },
+            UiTheme::Macchiato => Self {
+                canvas: Color32::from_rgb(0x18, 0x19, 0x26),
+                panel: Color32::from_rgb(0x1e, 0x20, 0x30),
+                card: Color32::from_rgb(0x24, 0x27, 0x3a),
+                elevated: Color32::from_rgb(0x36, 0x3a, 0x4f),
+                selected: Color32::from_rgb(0x3d, 0x43, 0x62),
+                border_subtle: Color32::from_rgb(0x49, 0x4d, 0x64),
+                border_selected: Color32::from_rgb(0x8a, 0xad, 0xf4),
+                accent: Color32::from_rgb(0x8a, 0xad, 0xf4),
+                accent_hover: Color32::from_rgb(0xb7, 0xbd, 0xf8),
+                on_accent: Color32::from_rgb(0x18, 0x19, 0x26),
+                text_primary: Color32::from_rgb(0xca, 0xd3, 0xf5),
+                text_secondary: Color32::from_rgb(0xb8, 0xc0, 0xe0),
+                text_muted: Color32::from_rgb(0xa5, 0xad, 0xcb),
+                status_working: Color32::from_rgb(0xa6, 0xda, 0x95),
+                status_waiting: Color32::from_rgb(0xee, 0xd4, 0x9f),
+                status_done: Color32::from_rgb(0x8b, 0xd5, 0xca),
+                status_error: Color32::from_rgb(0xed, 0x87, 0x96),
+                status_thinking: Color32::from_rgb(0xc6, 0xa0, 0xf6),
+                status_reading: Color32::from_rgb(0x91, 0xd7, 0xe3),
+                status_muted: Color32::from_rgb(0x93, 0x9a, 0xb7),
+                is_dark: true,
+            },
+            UiTheme::Frappe => Self {
+                canvas: Color32::from_rgb(0x23, 0x26, 0x34),
+                panel: Color32::from_rgb(0x29, 0x2c, 0x3c),
+                card: Color32::from_rgb(0x30, 0x34, 0x46),
+                elevated: Color32::from_rgb(0x41, 0x45, 0x59),
+                selected: Color32::from_rgb(0x48, 0x4f, 0x6b),
+                border_subtle: Color32::from_rgb(0x51, 0x57, 0x6d),
+                border_selected: Color32::from_rgb(0x8c, 0xaa, 0xee),
+                accent: Color32::from_rgb(0x8c, 0xaa, 0xee),
+                accent_hover: Color32::from_rgb(0xba, 0xbb, 0xf1),
+                on_accent: Color32::from_rgb(0x23, 0x26, 0x34),
+                text_primary: Color32::from_rgb(0xc6, 0xd0, 0xf5),
+                text_secondary: Color32::from_rgb(0xb5, 0xbf, 0xe2),
+                text_muted: Color32::from_rgb(0xa5, 0xad, 0xce),
+                status_working: Color32::from_rgb(0xa6, 0xd1, 0x89),
+                status_waiting: Color32::from_rgb(0xe5, 0xc8, 0x90),
+                status_done: Color32::from_rgb(0x81, 0xc8, 0xbe),
+                status_error: Color32::from_rgb(0xe7, 0x82, 0x84),
+                status_thinking: Color32::from_rgb(0xca, 0x9e, 0xe6),
+                status_reading: Color32::from_rgb(0x99, 0xd1, 0xdb),
+                status_muted: Color32::from_rgb(0x94, 0x9c, 0xbb),
+                is_dark: true,
+            },
+            UiTheme::Latte => Self {
+                canvas: Color32::from_rgb(0xef, 0xf1, 0xf5),
+                panel: Color32::from_rgb(0xe6, 0xe9, 0xef),
+                card: Color32::WHITE,
+                elevated: Color32::from_rgb(0xdc, 0xe0, 0xe8),
+                selected: Color32::from_rgb(0xd6, 0xe0, 0xff),
+                border_subtle: Color32::from_rgb(0xbc, 0xc0, 0xcc),
+                border_selected: Color32::from_rgb(0x1e, 0x66, 0xf5),
+                accent: Color32::from_rgb(0x1e, 0x66, 0xf5),
+                accent_hover: Color32::from_rgb(0x3b, 0x7b, 0xf7),
+                on_accent: Color32::WHITE,
+                text_primary: Color32::from_rgb(0x4c, 0x4f, 0x69),
+                text_secondary: Color32::from_rgb(0x5c, 0x5f, 0x77),
+                text_muted: Color32::from_rgb(0x6c, 0x6f, 0x85),
+                status_working: Color32::from_rgb(0x28, 0x7d, 0x26),
+                status_waiting: Color32::from_rgb(0xb8, 0x6a, 0x0b),
+                status_done: Color32::from_rgb(0x13, 0x79, 0x6f),
+                status_error: Color32::from_rgb(0xc5, 0x0f, 0x37),
+                status_thinking: Color32::from_rgb(0x7c, 0x33, 0xc9),
+                status_reading: Color32::from_rgb(0x04, 0x78, 0x99),
+                status_muted: Color32::from_rgb(0x7c, 0x7f, 0x93),
+                is_dark: false,
+            },
+        }
+    }
+
+    pub fn from_ctx(ctx: &egui::Context) -> Self {
+        let ui_theme = ctx
+            .data(|d| d.get_temp::<UiTheme>(egui::Id::new(CTX_THEME_KEY)))
+            .unwrap_or_default();
+        Self::for_theme(ui_theme)
+    }
+
+    pub fn state_color(self, state: AgentState) -> Color32 {
+        match state {
+            AgentState::Arriving | AgentState::Leaving => self.status_muted,
+            AgentState::Idle => self.status_muted,
+            AgentState::Thinking => self.status_thinking,
+            AgentState::Typing => self.status_working,
+            AgentState::Reading => self.status_reading,
+            AgentState::Running => self.accent,
+            AgentState::Delegating => self.status_thinking,
+            AgentState::NeedsYou => self.status_error,
+            AgentState::Queued => self.status_waiting,
+            AgentState::Done => self.status_done,
+            AgentState::Error => self.status_error,
+        }
+    }
+
+    pub fn alert_color(self, level: AlertLevel) -> Color32 {
+        match level {
+            AlertLevel::Info => self.accent,
+            AlertLevel::Warn => self.status_waiting,
+            AlertLevel::Critical => self.status_error,
+        }
+    }
+
+    pub fn banner_bg(self, level: AlertLevel) -> Color32 {
+        if self.is_dark {
+            match level {
+                AlertLevel::Critical => Color32::from_rgb(64, 22, 26),
+                AlertLevel::Warn => Color32::from_rgb(62, 48, 18),
+                AlertLevel::Info => Color32::from_rgb(24, 38, 66),
+            }
+        } else {
+            match level {
+                AlertLevel::Critical => Color32::from_rgb(252, 228, 232),
+                AlertLevel::Warn => Color32::from_rgb(254, 243, 214),
+                AlertLevel::Info => Color32::from_rgb(225, 236, 255),
+            }
+        }
+    }
+}
+
+/// Apply Phosphor icon fonts and the default Linear Obsidian theme once at startup.
 pub fn configure_visuals(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
@@ -87,86 +321,123 @@ pub fn configure_visuals(ctx: &egui::Context) {
     apply_ui_theme(ctx, UiTheme::default());
 }
 
-/// Apply the selected Catppuccin `UiTheme` to `ctx` with refined rounding.
+/// Apply the selected `UiTheme` to `ctx` with refined rounding and hairline strokes.
 pub fn apply_ui_theme(ctx: &egui::Context, ui_theme: UiTheme) {
-    catppuccin_egui::set_theme(ctx, ui_theme.catppuccin_theme());
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(CTX_THEME_KEY), ui_theme));
+    let pal = ThemePalette::for_theme(ui_theme);
+
+    if let Some(cat) = ui_theme.catppuccin_theme() {
+        catppuccin_egui::set_theme(ctx, cat);
+        ctx.style_mut(|style| {
+            style.visuals.window_rounding = Rounding::same(ROUNDING_LG);
+            style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border_subtle);
+        });
+        return;
+    }
+
+    // Linear Obsidian visual configuration.
     ctx.style_mut(|style| {
-        style.visuals.window_rounding = Rounding::same(ROUNDING_LG);
+        let mut v = egui::Visuals::dark();
+        v.dark_mode = true;
+        v.override_text_color = Some(pal.text_primary);
+        v.window_fill = pal.panel;
+        v.panel_fill = pal.panel;
+        v.faint_bg_color = pal.canvas;
+        v.extreme_bg_color = pal.canvas;
+        v.window_rounding = Rounding::same(ROUNDING_LG);
+        v.window_stroke = Stroke::new(1.0_f32, pal.border_subtle);
+        v.selection.bg_fill = pal.selected;
+        v.selection.stroke = Stroke::new(1.0_f32, pal.accent);
+
+        v.widgets.noninteractive.bg_fill = pal.panel;
+        v.widgets.noninteractive.weak_bg_fill = pal.card;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border_subtle);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text_secondary);
+        v.widgets.noninteractive.rounding = Rounding::same(ROUNDING_SM);
+
+        v.widgets.inactive.bg_fill = pal.card;
+        v.widgets.inactive.weak_bg_fill = pal.elevated;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border_subtle);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+        v.widgets.inactive.rounding = Rounding::same(ROUNDING_SM);
+
+        v.widgets.hovered.bg_fill = pal.elevated;
+        v.widgets.hovered.weak_bg_fill = pal.elevated;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.border_selected);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+        v.widgets.hovered.rounding = Rounding::same(ROUNDING_SM);
+
+        v.widgets.active.bg_fill = pal.selected;
+        v.widgets.active.weak_bg_fill = pal.selected;
+        v.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+        v.widgets.active.rounding = Rounding::same(ROUNDING_SM);
+
+        style.visuals = v;
     });
 }
 
-/// Build an `egui_dock::Style` derived from the active Catppuccin `egui` theme.
+/// Build an `egui_dock::Style` derived from the active `ThemePalette`.
 pub fn dock_style(ctx: &egui::Context) -> egui_dock::Style {
+    let pal = ThemePalette::from_ctx(ctx);
     let egui_style = ctx.style();
     let mut style = egui_dock::Style::from_egui(egui_style.as_ref());
-    let visuals = &egui_style.visuals;
-    style.tab_bar.bg_fill = visuals.faint_bg_color;
-    style.tab_bar.hline_color = visuals.widgets.noninteractive.bg_stroke.color;
-    style.tab.tab_body.bg_fill = visuals.panel_fill;
-    style.tab.tab_body.stroke = Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color);
-    style.tab.active.bg_fill = visuals.panel_fill;
-    style.tab.active.text_color = visuals.strong_text_color();
-    style.tab.focused.bg_fill = visuals.panel_fill;
-    style.tab.focused.text_color = visuals.selection.stroke.color;
-    style.tab.inactive.bg_fill = visuals.faint_bg_color;
-    style.tab.inactive.text_color = visuals.text_color();
-    style.tab.hovered.bg_fill = visuals.widgets.hovered.bg_fill;
-    style.tab.hovered.text_color = visuals.strong_text_color();
-    style.separator.color_idle = visuals.widgets.noninteractive.bg_stroke.color;
-    style.separator.color_hovered = visuals.selection.stroke.color;
-    style.separator.color_dragged = visuals.selection.stroke.color;
+    style.tab_bar.bg_fill = pal.canvas;
+    style.tab_bar.hline_color = pal.border_subtle;
+    style.tab.tab_body.bg_fill = pal.panel;
+    style.tab.tab_body.stroke = Stroke::new(1.0_f32, pal.border_subtle);
+    style.tab.active.bg_fill = pal.panel;
+    style.tab.active.text_color = pal.text_primary;
+    style.tab.focused.bg_fill = pal.panel;
+    style.tab.focused.text_color = pal.accent;
+    style.tab.inactive.bg_fill = pal.canvas;
+    style.tab.inactive.text_color = pal.text_muted;
+    style.tab.hovered.bg_fill = pal.elevated;
+    style.tab.hovered.text_color = pal.text_primary;
+    style.separator.color_idle = pal.border_subtle;
+    style.separator.color_hovered = pal.accent;
+    style.separator.color_dragged = pal.accent;
     style
 }
 
 pub fn state_badge_color(state: AgentState) -> Color32 {
-    match state {
-        AgentState::Arriving | AgentState::Leaving => Color32::from_rgb(120, 126, 138),
-        AgentState::Idle => STATUS_MUTED,
-        AgentState::Thinking => STATUS_THINKING,
-        AgentState::Typing => STATUS_WORKING,
-        AgentState::Reading => STATUS_READING,
-        AgentState::Running => ACCENT_PRIMARY,
-        AgentState::Delegating => Color32::from_rgb(218, 136, 245),
-        AgentState::NeedsYou => Color32::from_rgb(245, 110, 96),
-        AgentState::Queued => STATUS_WAITING,
-        AgentState::Done => STATUS_DONE,
-        AgentState::Error => STATUS_ERROR,
-    }
+    ThemePalette::for_theme(UiTheme::Linear).state_color(state)
 }
 
 pub fn kind_badge_color(kind: AgentKind) -> Color32 {
     match kind {
         AgentKind::Claude => Color32::from_rgb(0xE8, 0x77, 0x3A),
         AgentKind::ClaudeSub => Color32::from_rgb(0xF2, 0xB1, 0x34),
+        AgentKind::OpenCode => Color32::from_rgb(0x63, 0x8B, 0xFF),
+        AgentKind::OpenCodeSub => Color32::from_rgb(0xA8, 0x75, 0xE8),
         AgentKind::Agy => Color32::from_rgb(0x2E, 0xC4, 0xB6),
         AgentKind::Other => Color32::from_rgb(0x9A, 0xA0, 0xA6),
     }
 }
 
 pub fn alert_color(level: AlertLevel) -> Color32 {
-    match level {
-        AlertLevel::Info => ACCENT_PRIMARY,
-        AlertLevel::Warn => STATUS_WAITING,
-        AlertLevel::Critical => STATUS_ERROR,
-    }
+    ThemePalette::for_theme(UiTheme::Linear).alert_color(level)
 }
 
+#[allow(dead_code)]
 pub fn banner_bg(level: AlertLevel) -> Color32 {
-    match level {
-        AlertLevel::Critical => Color32::from_rgb(78, 26, 28),
-        AlertLevel::Warn => Color32::from_rgb(74, 58, 22),
-        AlertLevel::Info => Color32::from_rgb(28, 48, 76),
-    }
+    ThemePalette::for_theme(UiTheme::Linear).banner_bg(level)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn luma(c: Color32) -> f32 {
+        0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+    }
+
     #[test]
-    fn ui_theme_defaults_to_mocha_and_applies_all_variants() {
-        assert_eq!(UiTheme::default(), UiTheme::Mocha);
-        assert_eq!(UiTheme::ALL.len(), 4);
+    fn ui_theme_defaults_to_linear_and_applies_all_variants() {
+        assert_eq!(UiTheme::default(), UiTheme::Linear);
+        assert_eq!(UiTheme::ALL.len(), 5);
+        assert_eq!(UiTheme::from_key("latte"), UiTheme::Latte);
+        assert_eq!(UiTheme::from_key("unknown"), UiTheme::Linear);
 
         let ctx = egui::Context::default();
         configure_visuals(&ctx);
@@ -174,9 +445,22 @@ mod tests {
         for variant in UiTheme::ALL {
             apply_ui_theme(&ctx, variant);
             let style = dock_style(&ctx);
+            let pal = ThemePalette::from_ctx(&ctx);
             let expected_light = matches!(variant, UiTheme::Latte);
             assert_eq!(ctx.style().visuals.dark_mode, !expected_light);
-            assert_eq!(style.tab.active.bg_fill, ctx.style().visuals.panel_fill);
+            assert_eq!(pal.is_dark, !expected_light);
+            assert_eq!(style.tab.active.bg_fill, pal.panel);
         }
+    }
+
+    #[test]
+    fn linear_and_latte_palettes_maintain_text_contrast() {
+        let dark = ThemePalette::for_theme(UiTheme::Linear);
+        assert!(dark.is_dark);
+        assert!(luma(dark.text_primary) - luma(dark.card) > 160.0);
+
+        let light = ThemePalette::for_theme(UiTheme::Latte);
+        assert!(!light.is_dark);
+        assert!(luma(light.card) - luma(light.text_primary) > 130.0);
     }
 }

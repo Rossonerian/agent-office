@@ -254,11 +254,12 @@ Open the Command Center palette with `Space` and press `O` to open the **CEO Out
 
 ## Troubleshooting
 
-Run `office doctor`. It checks the config, hooks, socket, themes, `office-desktop`, audio backend,
+Run `office doctor`. It checks the config, hooks, OpenCode metadata plugin, socket, themes, `office-desktop`, audio backend,
 custom WAVs, CEO outfits, whiteboard JSON, `agy-route` router, and transcripts, and tells you what
 to fix. Common cases:
 
-- **Nothing appears**: run `office install-hooks`, then restart the Claude session.
+- **Claude or Antigravity agents do not appear**: run `office install-hooks`, then restart that agent session.
+- **OpenCode agents do not appear**: run `office install-hooks --opencode`, confirm the plugin check in `office doctor`, and restart OpenCode to load plugin updates. The plugin syncs recent sessions every 10 seconds, then follows planning, busy/retry/idle status, tool activity, approvals, and completion. OpenCode support is observe-only; it does not dispatch tasks or send replies.
 - **`office desktop` says `office-desktop not installed next to office`**: ensure `office-desktop` is installed in the same bin directory as `office` (re-run the installer, `brew upgrade office_mode`, or `cargo install --path crates/office-desktop`).
 - **No sound**: press `m` and listen for the test chime, then run `office doctor` to inspect the detected audio backend. On macOS, check `afplay /System/Library/Sounds/Glass.aiff`; on Linux, ensure one of `paplay`, `pw-play`, `aplay`, or `canberra-gtk-play` is in `PATH`.
 - **Approve / deny does nothing**: set `permission_timeout_s` above 0 in the config and run

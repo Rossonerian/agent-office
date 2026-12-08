@@ -1,23 +1,23 @@
-# office_mode v1.4.1 Release Notes
+# office_mode v2.0.0 Release Notes
 
-Pixel-art native desktop & terminal office for your AI coding agents (**Claude Code** & **Antigravity**).
+Pixel-art native desktop & terminal office for your AI coding agents (**Claude Code**, **Antigravity**, and **OpenCode**).
 
-## What's New in v1.4.1
+## What's New in v2.0.0
 
-- **Cross-Platform Desktop Packaging:**
-  - **macOS:** Release archives now bundle `Agent Office.app` (`Contents/MacOS/office-desktop`, `Info.plist`, `Resources/assets`), installed automatically to `~/Applications/` (or `/Applications/` with `sudo`) by `install.sh`.
-  - **Linux:** Release archives include `office-desktop.desktop` (XDG Desktop Entry), installed to `~/.local/share/applications/` (or `/usr/local/share/applications/` with `sudo`) by `install.sh`.
-  - **Windows:** Release archives include `Launch Agent Office.cmd` alongside `office-desktop.exe`, and `install.ps1` creates an **Agent Office** Start Menu shortcut when run interactively.
-- **Modular Native Desktop App (`office-desktop`):** Componentized `eframe`/`egui` UI with docked tabs for **Agents & Teams**, **Inbox & Reports**, **Whiteboard**, and **CEO Outfit & Themes**, plus dedicated **Security Desk**, **Credits & Quota**, **Free RAM**, and **Interactive Question** modals.
-- **Antigravity Native Team & Swarm Integration:** Automatically watches `~/.gemini/antigravity/brain/*/.system_generated/swarm/` and renders active swarm members on the floorplan and in the Teams view.
-- **Upgraded Structured Report System:** Read hand-off reports and Boss Inbox messages across `Summary`, `Full`, `Brief`, and `Raw` tabs with structured sections, search/filter, command-free summaries, clipboard copy (`y`), and Markdown export (`w`).
-- **Floorplan, Control & Hygiene:**
-  - **Desk Hiding:** Hide finished or noisy desks (`H`) and unhide all (`U`).
-  - **Interactive Permissions & Questions:** Approve/deny `PermissionRequest` prompts (`a` / `d` / `A`) and reply directly to `AskUserQuestion` prompts from inside the office.
-  - **`rosso-auto` Pipeline Monitor:** Track `auto` jobs and waves in the `Jobs` tab (`R` resume, `X` abort).
-  - **Security Desk & Credits Vault:** Inspect `agy-guard` allow/deny totals and recent blocks (`Space` → `S` or `S`) and local spend vs. budget (`Space` → `$` or `$`).
-  - **Free RAM & Cleanup:** Reclaim memory with the idle-agent killer (`K` / `D`), orphan `agy` reaper (`Space` → `R`), and brain directory pruner (`Space` → `B`).
-  - **Whiteboard & Custom Assets:** Interactive wall whiteboard checklist (`b`) and drag-and-drop or CLI (`office import`) support for custom themes, sprites, CEO outfits, and WAV sound slots.
+- **Linear Obsidian Aesthetic & Dynamic Themes:**
+  - New **Linear Obsidian** default desktop theme (`#010102` / `#0f1011` surfaces, `1px` hairlines, `#5e6ad2` primary accent) plus Catppuccin **Mocha**, **Macchiato**, **Frappe**, and fixed light-mode **Latte** (`ThemePalette` persisted in `[desktop]` config).
+- **Command Palette (`⌘K` / `Ctrl+K`) & Keyboard-First Desktop:**
+  - Instant zero-animation `⌘K` Command Palette searching actions, live agents, Swarm teams, and recent reports, plus `Tab` (next waiting/active agent), `1–7` (focus dock panes), `K` (Kill Switch), `D` (Clear Stale), `H`/`U` (Hide/Unhide), and `Esc`.
+- **3-Zone Command Bar, Pinned Triage Bar & Bottom Status Bar:**
+  - Slim 42px top bar (`AGENT OFFICE` + health pill, `⌘K` search trigger, `+ Dispatch` primary CTA, Security/Credits pills, and consolidated `⚙ Settings` popover).
+  - Pinned **Action Required** triage bar appears when agents wait on permissions (`Approve` / `Deny` / `Approve All`) or `AskUserQuestion` prompts.
+  - Quiet 24px bottom status bar with tabular metrics and a `--demo` fixture stress switcher (`Demo` / `Worst Case` / `Empty` / `Single`).
+- **Interactive Floorplan HUD & Live Activity Timeline:**
+  - Floorplan mouse-wheel zoom (`0.75×–3.0×`), drag-to-pan, `PointingHand` hover cursor, floating hover tooltips, and bottom-right HUD (`Fit`, `−`, `+`, `Labels`, `Zones`).
+  - New **Activity** dock pane (`DockPane::Activity`) combining chronological reports, Security Guard decisions, and alerts with source filters and click-to-inspect.
+  - Three dock workspace presets: **Command Center**, **Focus Mode**, and **Ops Dashboard**.
+- **TUI & Hygiene Parity:**
+  - Direct `D` and `Space` → `D` **Clear Stale** support in TUI mode (`K` also opens when only stale desks exist), plus consistent singular/plural count formatting.
 
 Includes `office`, `office_mode`, `office-hook`, and the native `office-desktop` GUI app (launch directly or via `office desktop`).
 

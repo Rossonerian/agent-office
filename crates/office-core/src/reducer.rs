@@ -907,6 +907,11 @@ impl Reducer {
                 self.scene.credits = status;
                 changed
             }
+            EventKind::OpenCodeUsage(snapshot) => {
+                let changed = self.scene.opencode_usage.as_ref() != Some(&snapshot);
+                self.scene.opencode_usage = Some(snapshot);
+                changed
+            }
             EventKind::Verdict { id, verdict } => self.set_verdict(&id, &verdict),
             EventKind::Failure { id, info } => {
                 if self.scene.agents.contains_key(&id) {
@@ -1975,6 +1980,22 @@ mod tests {
         assert!(r.apply(ev(1, EventKind::Credits(c.clone()))));
         assert!(!r.apply(ev(2, EventKind::Credits(c.clone()))));
         assert_eq!(r.scene().credits, c);
+    }
+
+    #[test]
+    fn opencode_usage_limits_update_only_on_change() {
+        use crate::model::{OpenCodeUsageLimits, UsageMeter};
+
+        let mut r = Reducer::new();
+        let usage = OpenCodeUsageLimits {
+            status: "available".into(),
+            rolling: Some(UsageMeter { percent: 100.0, limited: true, resets_at_ms: 1_800_000_000_000 }),
+            weekly: Some(UsageMeter { percent: 40.0, limited: false, resets_at_ms: 1_800_100_000_000 }),
+            monthly: Some(UsageMeter { percent: 20.0, limited: false, resets_at_ms: 1_800_200_000_000 }),
+        };
+        assert!(r.apply(ev(1, EventKind::OpenCodeUsage(usage.clone()))));
+        assert!(!r.apply(ev(2, EventKind::OpenCodeUsage(usage.clone()))));
+        assert_eq!(r.scene().opencode_usage, Some(usage));
     }
 
     #[test]

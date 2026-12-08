@@ -77,6 +77,43 @@ pub struct Config {
     /// Which overlay layers the office view shows (the `v` View menu).
     #[serde(default)]
     pub show: ShowConfig,
+    /// Persistent desktop UI preferences (theme, view mode, dock layout preset).
+    #[serde(default)]
+    pub desktop: DesktopConfig,
+}
+
+fn default_ui_theme() -> String {
+    "linear".into()
+}
+
+fn default_agents_view() -> String {
+    "cards".into()
+}
+
+fn default_layout_preset() -> String {
+    "command".into()
+}
+
+/// `[desktop]`: persistent preferences for the native desktop app (`office-desktop`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
+    #[serde(default = "default_agents_view")]
+    pub agents_view: String,
+    #[serde(default = "default_layout_preset")]
+    pub layout_preset: String,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        DesktopConfig {
+            ui_theme: default_ui_theme(),
+            agents_view: default_agents_view(),
+            layout_preset: default_layout_preset(),
+        }
+    }
 }
 
 /// `[show]`: display toggles for the office view (all on by default, `selected_only_labels` / `fill_viewport` / `scanlines` off).
@@ -337,6 +374,7 @@ impl Default for Config {
             cat: CatConfig::default(),
             ceo: CeoConfig::default(),
             show: ShowConfig::default(),
+            desktop: DesktopConfig::default(),
         }
     }
 }
@@ -540,5 +578,25 @@ provider_cmd = "claude-usage --json"
         assert!((custom.credits.daily_budget_usd - 35.5).abs() < 1e-9);
         assert!((custom.credits.monthly_budget_usd - 450.0).abs() < 1e-9);
         assert_eq!(custom.credits.provider_cmd.as_deref(), Some("claude-usage --json"));
+    }
+
+    #[test]
+    fn desktop_config_defaults_and_roundtrips() {
+        let legacy: Config = toml::from_str("fps = 12\n").unwrap();
+        assert_eq!(legacy.desktop, DesktopConfig::default());
+        assert_eq!(legacy.desktop.ui_theme, "linear");
+        assert_eq!(legacy.desktop.agents_view, "cards");
+        assert_eq!(legacy.desktop.layout_preset, "command");
+
+        let custom: Config = toml::from_str(
+            "[desktop]\nui_theme = \"latte\"\nagents_view = \"table\"\nlayout_preset = \"ops\"\n",
+        )
+        .unwrap();
+        assert_eq!(custom.desktop.ui_theme, "latte");
+        assert_eq!(custom.desktop.agents_view, "table");
+        assert_eq!(custom.desktop.layout_preset, "ops");
+        let encoded = toml::to_string(&custom).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.desktop, custom.desktop);
     }
 }

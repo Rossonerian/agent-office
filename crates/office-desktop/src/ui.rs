@@ -1,11 +1,14 @@
 //! Desktop UI state, pure coordinate & drag-and-drop helpers, and top-level `egui` layout orchestrator.
 
-use crate::dock::{default_dock_state, focus_pane, DockPane, OfficeDockViewer};
+use crate::components::{fmt_plural, keycap, primary_button, truncate_end};
+use crate::dock::{dock_state_for_preset, focus_pane, DockPane, LayoutPreset, OfficeDockViewer};
 use crate::modals::{
     CreditsModal, DispatchModal, FreeRamModal, ImportModal, QuestionModal, SecurityModal,
 };
-use crate::theme::{self, UiTheme};
-use eframe::egui::{self, Color32, RichText, Rounding, Stroke, TextureOptions};
+use crate::palette::CommandPaletteModal;
+use crate::stress::DemoFixtureMode;
+use crate::theme::{self, ThemePalette, UiTheme};
+use eframe::egui::{self, Color32, RichText, Rounding, Stroke, TextureOptions, Vec2};
 use egui_commonmark::CommonMarkCache;
 use egui_dock::{DockArea, DockState};
 use egui_phosphor::regular as icons;
@@ -15,8 +18,8 @@ use office::app::panels as app_panels;
 use office::app::state::{persist_config, serde_json, PRESET_ORDER};
 use office::render::{CAT_ID, CEO_ID, CREDITS_ID, SECURITY_ID, WHITEBOARD_ID};
 use office_core::assets::{sanitize_pack_name, SOUND_SLOTS, SPRITE_NAMES};
-use office_core::config::{CeoConfig, Config, ShowConfig, SoundsConfig, ThemeMix};
-use office_core::model::{AgentId, AlertLevel, Scene};
+use office_core::config::{CeoConfig, Config, DesktopConfig, ShowConfig, SoundsConfig, ThemeMix};
+use office_core::model::{AgentId, AgentState, AlertLevel, Scene};
 use office_core::paths;
 use office_core::whiteboard::Whiteboard;
 use std::collections::VecDeque;
@@ -53,6 +56,16 @@ pub enum AgentsViewMode {
     #[default]
     Cards,
     Table,
+}
+
+/// Filter for the Live Activity Timeline (`DockPane::Activity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityFilter {
+    #[default]
+    All,
+    Reports,
+    Security,
+    Alerts,
 }
 
 /// Rolling telemetry snapshot for the 30-minute Telemetry plots.
@@ -160,6 +173,7 @@ pub struct Toast {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     ApprovePermission { id: AgentId, request_id: String },
+    ApproveAllPermissions,
     DenyPermission { id: AgentId, request_id: String },
     ResolveQuestion { id: AgentId, request_id: String, answers: serde_json::Value },
     CancelAgent { id: AgentId, pid: u32 },
@@ -427,7 +441,17 @@ pub struct DesktopState {
     pub active_tab: DockTab,
     pub last_synced_tab: DockTab,
     pub ui_theme: UiTheme,
+    pub layout_preset: LayoutPreset,
     pub dock_state: DockState<DockPane>,
+
+    // Command Palette, Floorplan HUD & Demo Stress Switcher
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_sel: usize,
+    pub canvas_zoom: Option<f32>,
+    pub canvas_pan: Vec2,
+    pub demo_fixture: DemoFixtureMode,
+    pub activity_filter: ActivityFilter,
 
     // Agents filter/search & view mode
     pub agent_search: String,
@@ -524,11 +548,23 @@ impl DesktopState {
             hovered_id: None,
             active_tab: DockTab::Agents,
             last_synced_tab: DockTab::Agents,
-            ui_theme: UiTheme::default(),
-            dock_state: default_dock_state(),
+            ui_theme: UiTheme::from_key(&cfg.desktop.ui_theme),
+            layout_preset: LayoutPreset::from_key(&cfg.desktop.layout_preset),
+            dock_state: dock_state_for_preset(LayoutPreset::from_key(&cfg.desktop.layout_preset)),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_sel: 0,
+            canvas_zoom: None,
+            canvas_pan: Vec2::ZERO,
+            demo_fixture: DemoFixtureMode::Normal,
+            activity_filter: ActivityFilter::All,
             agent_search: String::new(),
             agent_status_filter: AgentStatusFilter::All,
-            agents_view_mode: AgentsViewMode::Cards,
+            agents_view_mode: if cfg.desktop.agents_view.eq_ignore_ascii_case("table") {
+                AgentsViewMode::Table
+            } else {
+                AgentsViewMode::Cards
+            },
             whiteboard,
             whiteboard_path,
             wb_new_title: String::new(),
@@ -616,11 +652,6 @@ impl DesktopState {
 
     pub fn expire_toasts(&mut self, now_ms: u64) {
         self.toasts.retain(|t| t.until_ms > now_ms);
-    }
-
-    /// Restore the default `egui_dock` 2-column split layout.
-    pub fn reset_dock_layout(&mut self) {
-        self.dock_state = default_dock_state();
     }
 
     /// Sample scene cost/activity/router metrics at most once every 5s into a 30-min rolling window.
@@ -856,6 +887,59 @@ impl DesktopState {
         Ok(())
     }
 
+    /// Restore the active `layout_preset` dock layout.
+    pub fn reset_dock_layout(&mut self) {
+        self.dock_state = dock_state_for_preset(self.layout_preset);
+        self.active_tab = DockTab::Agents;
+        self.last_synced_tab = DockTab::Agents;
+    }
+
+    /// Switch workspace layout preset, rebuild dock, and persist.
+    pub fn apply_layout_preset(&mut self, preset: LayoutPreset, now_ms: u64) {
+        self.layout_preset = preset;
+        self.dock_state = dock_state_for_preset(preset);
+        self.persist_now(now_ms);
+        self.push_toast(AlertLevel::Info, format!("Layout: {}", preset.label()), now_ms);
+    }
+
+    /// Hide idle/done/error agents without live PIDs, returning count cleared.
+    pub fn clear_stale_desks(&mut self, scene: &Scene, now_ms: u64) -> usize {
+        let stale_ids: Vec<String> = scene
+            .agents
+            .values()
+            .filter(|a| {
+                a.pid.is_none_or(|p| p <= 1)
+                    && matches!(a.state, AgentState::Idle | AgentState::Done | AgentState::Error)
+                    && !self.hidden_agents.contains(&a.id)
+            })
+            .map(|a| a.id.clone())
+            .collect();
+        let n = stale_ids.len();
+        for id in stale_ids {
+            if !self.hidden_agents.contains(&id) {
+                self.hidden_agents.push(id);
+            }
+        }
+        if self
+            .selected_agent
+            .as_ref()
+            .is_some_and(|s| self.hidden_agents.contains(s))
+        {
+            self.selected_agent = None;
+        }
+        if n > 0 {
+            self.persist_now(now_ms);
+            self.push_toast(
+                AlertLevel::Info,
+                format!("Cleared {}", fmt_plural(n, "stale desk", "stale desks")),
+                now_ms,
+            );
+        } else {
+            self.push_toast(AlertLevel::Info, "No stale desks without live PIDs", now_ms);
+        }
+        n
+    }
+
     pub fn persist_now(&mut self, now_ms: u64) {
         if let Some(ref path) = self.config_path {
             if let Err(e) = persist_config(
@@ -870,7 +954,19 @@ impl DesktopState {
             ) {
                 self.push_banner(AlertLevel::Warn, format!("Failed to save config: {e}"));
                 self.push_toast(AlertLevel::Warn, "Config save failed", now_ms);
+                return;
             }
+            let _ = persist_desktop_config(
+                path,
+                &DesktopConfig {
+                    ui_theme: self.ui_theme.key().into(),
+                    agents_view: match self.agents_view_mode {
+                        AgentsViewMode::Cards => "cards".into(),
+                        AgentsViewMode::Table => "table".into(),
+                    },
+                    layout_preset: self.layout_preset.key().into(),
+                },
+            );
         }
     }
 
@@ -910,6 +1006,9 @@ pub fn draw_desktop_ui(
     let mut actions = Vec::new();
     let mut vp_out = ViewportOutput::default();
 
+    // 0. Global keyboard shortcuts (Cmd/Ctrl+K Palette, Tab, 1-7, K, D, H, U, Esc).
+    handle_global_shortcuts(ctx, state, scene, now_ms, &mut actions);
+
     // 1. Record rolling telemetry & sync external `active_tab` changes into `dock_state`.
     state.record_telemetry(scene, now_ms);
     if state.active_tab != state.last_synced_tab {
@@ -928,17 +1027,19 @@ pub fn draw_desktop_ui(
         }
     }
 
-    // 3. Top toolbar.
+    // 3. Slim 3-zone Top Command Bar + Pinned Action-Required Triage Bar.
     draw_top_toolbar(ctx, state, scene, now_ms, &mut actions);
+    draw_triage_bar(ctx, state, scene, &mut actions);
 
     // 4. Dismissible non-fatal error/warning banners.
     if !state.banners.is_empty() {
+        let pal = ThemePalette::from_ctx(ctx);
         let mut to_dismiss = Vec::new();
         egui::TopBottomPanel::top("office_banners").show(ctx, |ui| {
             for b in &state.banners {
-                let col = theme::alert_color(b.level);
+                let col = pal.alert_color(b.level);
                 egui::Frame::none()
-                    .fill(theme::banner_bg(b.level))
+                    .fill(pal.banner_bg(b.level))
                     .stroke(Stroke::new(1.0_f32, col))
                     .rounding(Rounding::same(theme::ROUNDING_SM))
                     .inner_margin(egui::Margin::symmetric(8.0, 4.0))
@@ -949,7 +1050,7 @@ pub fn draw_desktop_ui(
                                     .strong()
                                     .color(col),
                             );
-                            ui.label(RichText::new(&b.message).color(theme::TEXT_PRIMARY));
+                            ui.label(RichText::new(&b.message).color(pal.text_primary));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button(format!("{} Dismiss", icons::X)).clicked() {
                                     to_dismiss.push(b.id);
@@ -963,6 +1064,9 @@ pub fn draw_desktop_ui(
             state.dismiss_banner(id);
         }
     }
+
+    // 4b. Quiet 24px Bottom Status Bar (must be added before CentralPanel / DockArea).
+    draw_status_bar(ctx, state, scene);
 
     // 5. Dockable multi-pane workspace (Floorplan + tabbed inspector).
     {
@@ -985,7 +1089,8 @@ pub fn draw_desktop_ui(
     // 6. Floating toasts (`egui_notify`).
     state.notify_toasts.show(ctx);
 
-    // 7. Modals
+    // 7. Modals & Command Palette (`⌘K`).
+    CommandPaletteModal::draw(ctx, state, scene, now_ms, &mut actions);
     ImportModal::draw(ctx, state, now_ms, &mut actions);
     QuestionModal::draw(ctx, state, scene, &mut actions);
     DispatchModal::draw(ctx, state, &mut actions);
@@ -996,6 +1101,111 @@ pub fn draw_desktop_ui(
     (actions, vp_out)
 }
 
+fn persist_desktop_config(path: &Path, desktop: &DesktopConfig) -> anyhow::Result<()> {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let mut doc: toml::Table = toml::from_str(&raw).unwrap_or_default();
+    let mut tbl = toml::Table::new();
+    tbl.insert("ui_theme".into(), toml::Value::String(desktop.ui_theme.clone()));
+    tbl.insert("agents_view".into(), toml::Value::String(desktop.agents_view.clone()));
+    tbl.insert("layout_preset".into(), toml::Value::String(desktop.layout_preset.clone()));
+    doc.insert("desktop".into(), toml::Value::Table(tbl));
+    let out = toml::to_string_pretty(&doc)?;
+    paths::atomic_write(path, out.as_bytes())?;
+    Ok(())
+}
+
+fn handle_global_shortcuts(
+    ctx: &egui::Context,
+    state: &mut DesktopState,
+    scene: &Scene,
+    now_ms: u64,
+    actions: &mut Vec<UiAction>,
+) {
+    let cmd_k = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K));
+    if cmd_k {
+        state.palette_open = !state.palette_open;
+        if !state.palette_open {
+            state.palette_query.clear();
+            state.palette_sel = 0;
+        }
+        return;
+    }
+
+    if state.palette_open || ctx.wants_keyboard_input() {
+        return;
+    }
+
+    ctx.input(|i| {
+        if i.key_pressed(egui::Key::Escape) {
+            state.show_dispatch_modal = false;
+            state.show_free_ram_modal = false;
+            state.show_security_modal = false;
+            state.show_credits_modal = false;
+            state.question_modal_open = false;
+        } else if i.key_pressed(egui::Key::Tab) {
+            let rows = fmt::agent_rows(scene);
+            let visible: Vec<String> = rows
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| !state.hidden_agents.contains(id))
+                .collect();
+            if let Some(urgent) = visible.iter().find(|id| {
+                scene
+                    .agents
+                    .get(*id)
+                    .is_some_and(|a| matches!(a.state, AgentState::NeedsYou | AgentState::Error))
+                    && state.selected_agent.as_ref() != Some(*id)
+            }) {
+                state.selected_agent = Some(urgent.clone());
+                focus_pane(&mut state.dock_state, DockPane::Agents);
+            } else if !visible.is_empty() {
+                let next_idx = state
+                    .selected_agent
+                    .as_ref()
+                    .and_then(|cur| visible.iter().position(|id| id == cur))
+                    .map(|idx| (idx + 1) % visible.len())
+                    .unwrap_or(0);
+                state.selected_agent = Some(visible[next_idx].clone());
+                focus_pane(&mut state.dock_state, DockPane::Agents);
+            }
+        } else if i.key_pressed(egui::Key::Num1) {
+            focus_pane(&mut state.dock_state, DockPane::Floorplan);
+        } else if i.key_pressed(egui::Key::Num2) {
+            focus_pane(&mut state.dock_state, DockPane::Agents);
+        } else if i.key_pressed(egui::Key::Num3) {
+            focus_pane(&mut state.dock_state, DockPane::Teams);
+        } else if i.key_pressed(egui::Key::Num4) {
+            focus_pane(&mut state.dock_state, DockPane::Reports);
+        } else if i.key_pressed(egui::Key::Num5) {
+            focus_pane(&mut state.dock_state, DockPane::Activity);
+        } else if i.key_pressed(egui::Key::Num6) {
+            focus_pane(&mut state.dock_state, DockPane::Telemetry);
+        } else if i.key_pressed(egui::Key::Num7) {
+            focus_pane(&mut state.dock_state, DockPane::Whiteboard);
+        } else if i.key_pressed(egui::Key::K) {
+            state.show_free_ram_modal = !state.show_free_ram_modal;
+        } else if i.key_pressed(egui::Key::D) {
+            let n = state.clear_stale_desks(scene, now_ms);
+            if n > 0 {
+                actions.push(UiAction::ApplyHiddenAgents);
+            }
+        } else if i.key_pressed(egui::Key::H) {
+            if let Some(id) = state.selected_agent.take() {
+                if !state.hidden_agents.contains(&id) {
+                    state.hidden_agents.push(id);
+                    state.persist_now(now_ms);
+                    actions.push(UiAction::ApplyHiddenAgents);
+                }
+            }
+        } else if i.key_pressed(egui::Key::U) && !state.hidden_agents.is_empty() {
+            state.hidden_agents.clear();
+            state.persist_now(now_ms);
+            actions.push(UiAction::ApplyHiddenAgents);
+            state.push_toast(AlertLevel::Info, "Unhid all desks", now_ms);
+        }
+    });
+}
+
 fn draw_top_toolbar(
     ctx: &egui::Context,
     state: &mut DesktopState,
@@ -1003,197 +1213,186 @@ fn draw_top_toolbar(
     now_ms: u64,
     actions: &mut Vec<UiAction>,
 ) {
+    let pal = ThemePalette::from_ctx(ctx);
+    let working_n = scene
+        .agents
+        .values()
+        .filter(|a| app_panels::is_active(a.state))
+        .count();
+    let needs_you_id = scene
+        .agents
+        .values()
+        .find(|a| a.state == AgentState::NeedsYou)
+        .map(|a| a.id.clone());
+    let needs_you_n = scene
+        .agents
+        .values()
+        .filter(|a| a.state == AgentState::NeedsYou)
+        .count();
+
     egui::TopBottomPanel::top("office_toolbar")
-        .exact_height(38.0)
+        .exact_height(42.0)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
+                // Zone 1: Brand + Live Health Pill
                 ui.label(
                     RichText::new(format!("{} AGENT OFFICE", icons::BUILDINGS))
                         .strong()
-                        .size(14.0)
-                        .color(theme::TEXT_PRIMARY),
+                        .size(13.5)
+                        .color(pal.text_primary),
                 );
                 if state.demo {
-                    ui.label(
-                        RichText::new("DEMO")
-                            .strong()
-                            .size(11.0)
-                            .color(Color32::from_rgb(24, 24, 28))
-                            .background_color(theme::STATUS_WAITING),
-                    );
+                    crate::components::badge(ui, "DEMO", pal.elevated, pal.status_waiting);
                 }
-                ui.separator();
-
-                ui.label(RichText::new(format!("{} Office:", icons::MAP_TRIFOLD)).color(theme::TEXT_SECONDARY));
-                let current_label = state.active_theme_label().to_string();
-                let mut picked_theme: Option<String> = None;
-                egui::ComboBox::from_id_salt("theme_preset_combo")
-                    .selected_text(&current_label)
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        for name in &state.available_themes {
-                            if ui.selectable_label(current_label == *name, name).clicked() {
-                                picked_theme = Some(name.clone());
-                            }
+                if needs_you_n > 0 {
+                    let lbl = format!("{} {} Needs You", icons::WARNING_CIRCLE, needs_you_n);
+                    if crate::components::action_button(ui, &lbl, pal.status_error).clicked() {
+                        if let Some(id) = needs_you_id {
+                            state.selected_agent = Some(id);
+                            focus_pane(&mut state.dock_state, DockPane::Agents);
                         }
-                    });
-                if let Some(name) = picked_theme {
-                    actions.extend(state.select_theme_preset(&name, now_ms));
-                }
-                if ui
-                    .button(format!("{} Next", icons::ARROW_RIGHT))
-                    .on_hover_text("Cycle to next office theme preset")
-                    .clicked()
-                {
-                    actions.extend(state.cycle_theme_preset(now_ms));
-                }
-                if ui
-                    .button(format!("{} Reload", icons::ARROWS_CLOCKWISE))
-                    .on_hover_text("Reload theme packs and sprites from disk")
-                    .clicked()
-                {
-                    actions.push(UiAction::ReloadThemes);
-                }
-
-                ui.separator();
-
-                ui.label(RichText::new(format!("{} UI:", icons::PALETTE)).color(theme::TEXT_SECONDARY));
-                let mut picked_ui_theme = state.ui_theme;
-                egui::ComboBox::from_id_salt("ui_theme_combo")
-                    .selected_text(state.ui_theme.label())
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
-                        for variant in UiTheme::ALL {
-                            ui.selectable_value(&mut picked_ui_theme, variant, variant.label());
-                        }
-                    });
-                if picked_ui_theme != state.ui_theme {
-                    state.ui_theme = picked_ui_theme;
-                    theme::apply_ui_theme(ctx, state.ui_theme);
-                    state.push_toast(
-                        AlertLevel::Info,
-                        format!("UI Theme: {}", state.ui_theme.label()),
-                        now_ms,
+                    }
+                } else {
+                    crate::components::status_pill(
+                        ui,
+                        &format!("{working_n} active"),
+                        if working_n > 0 { pal.status_working } else { pal.status_muted },
                     );
                 }
 
-                if ui
-                    .button(format!("{} Reset Layout", icons::LAYOUT))
-                    .on_hover_text("Restore default 2-column dock layout")
-                    .clicked()
-                {
-                    state.reset_dock_layout();
-                    state.push_toast(AlertLevel::Info, "Dock layout reset", now_ms);
+                ui.add_space(theme::SPACE_SM);
+
+                // Zone 2: Center Command Palette trigger (`⌘K`)
+                let palette_btn = egui::Button::new(
+                    RichText::new(format!("{} Search agents, commands…", icons::MAGNIFYING_GLASS))
+                        .size(11.5)
+                        .color(pal.text_muted),
+                )
+                .fill(pal.card)
+                .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                .rounding(Rounding::same(theme::ROUNDING_SM));
+                if ui.add(palette_btn).clicked() {
+                    state.palette_open = true;
                 }
+                keycap(ui, "⌘K");
 
-                ui.separator();
-
-                let sound_lbl = if state.sound {
-                    format!("{} Sound", icons::SPEAKER_HIGH)
-                } else {
-                    format!("{} Muted", icons::SPEAKER_SLASH)
-                };
-                if ui.selectable_label(state.sound, sound_lbl).clicked() {
-                    let next = !state.sound;
-                    state.sound = next;
-                    state.persist_now(now_ms);
-                    actions.push(UiAction::ToggleSound(next));
-                }
-
-                let notif_lbl = if state.notifications {
-                    format!("{} Notify", icons::BELL)
-                } else {
-                    format!("{} Quiet", icons::BELL_SLASH)
-                };
-                if ui.selectable_label(state.notifications, notif_lbl).clicked() {
-                    let next = !state.notifications;
-                    state.notifications = next;
-                    state.persist_now(now_ms);
-                    actions.push(UiAction::ToggleNotifications(next));
-                }
-
-                ui.separator();
-
-                ui.menu_button(format!("{} Import…", icons::DOWNLOAD_SIMPLE), |ui| {
-                    if ui.button("Theme Pack (folder)…").clicked() {
-                        ui.close_menu();
-                        if let Some(dir) = rfd::FileDialog::new().set_title("Import Theme Pack Folder").pick_folder() {
-                            if let Err(e) = state.open_import_modal(dir, Some(ImportKind::ThemePack)) {
-                                state.push_banner(AlertLevel::Warn, e);
-                            }
-                        }
-                    }
-                    if ui.button("CEO Outfit (PNG)…").clicked() {
-                        ui.close_menu();
-                        if let Some(file) = rfd::FileDialog::new()
-                            .set_title("Import CEO Outfit PNG")
-                            .add_filter("PNG Image", &["png"])
-                            .pick_file()
-                        {
-                            if let Err(e) = state.open_import_modal(file, Some(ImportKind::CeoOutfit)) {
-                                state.push_banner(AlertLevel::Warn, e);
-                            }
-                        }
-                    }
-                    if ui.button("CEO Outfit (folder)…").clicked() {
-                        ui.close_menu();
-                        if let Some(dir) = rfd::FileDialog::new().set_title("Import CEO Outfit Folder").pick_folder() {
-                            if let Err(e) = state.open_import_modal(dir, Some(ImportKind::CeoOutfit)) {
-                                state.push_banner(AlertLevel::Warn, e);
-                            }
-                        }
-                    }
-                    if ui.button("Sprite Override (PNG)…").clicked() {
-                        ui.close_menu();
-                        if let Some(file) = rfd::FileDialog::new()
-                            .set_title("Import Sprite Override PNG")
-                            .add_filter("PNG Image", &["png"])
-                            .pick_file()
-                        {
-                            if let Err(e) = state.open_import_modal(file, Some(ImportKind::SpriteOverride)) {
-                                state.push_banner(AlertLevel::Warn, e);
-                            }
-                        }
-                    }
-                    if ui.button("Sound WAV…").clicked() {
-                        ui.close_menu();
-                        if let Some(file) = rfd::FileDialog::new()
-                            .set_title("Import Custom Sound WAV")
-                            .add_filter("WAV Audio", &["wav"])
-                            .pick_file()
-                        {
-                            if let Err(e) = state.open_import_modal(file, Some(ImportKind::SoundWav)) {
-                                state.push_banner(AlertLevel::Warn, e);
-                            }
-                        }
-                    }
-                });
-
+                // Zone 3: Primary CTA + Compact Security/Credits + Settings Popover
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cost = fmt::fmt_cost(scene.total_cost_usd);
-                    let tokens = fmt::fmt_tokens(scene.total_tokens);
-                    ui.label(
-                        RichText::new(format!("{} agents · {} tok · known cost {}", scene.agents.len(), tokens, cost))
-                            .monospace()
-                            .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                    if ui
-                        .small_button(format!("{} {}/{}", icons::SHIELD_CHECK, scene.guard_allows, scene.guard_denials))
-                        .on_hover_text("Security Desk (guard allows/denials)")
-                        .clicked()
-                    {
-                        state.show_security_modal = !state.show_security_modal;
+                    ui.menu_button(format!("{} Settings", icons::GEAR_SIX), |ui| {
+                        ui.label(RichText::new("UI Theme").strong().size(11.5).color(pal.text_muted));
+                        for variant in UiTheme::ALL {
+                            if ui.selectable_label(state.ui_theme == variant, variant.label()).clicked() {
+                                state.ui_theme = variant;
+                                theme::apply_ui_theme(ctx, variant);
+                                state.persist_now(now_ms);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Workspace Layout").strong().size(11.5).color(pal.text_muted));
+                        for preset in LayoutPreset::ALL {
+                            if ui.selectable_label(state.layout_preset == preset, preset.label()).clicked() {
+                                state.apply_layout_preset(preset, now_ms);
+                                ui.close_menu();
+                            }
+                        }
+                        if ui.button(format!("{} Reset Layout", icons::LAYOUT)).clicked() {
+                            state.reset_dock_layout();
+                            state.push_toast(AlertLevel::Info, "Dock layout reset", now_ms);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button(format!("{} Office Pixel Theme ({})", icons::MAP_TRIFOLD, state.active_theme_label()), |ui| {
+                            for name in state.available_themes.clone() {
+                                if ui.selectable_label(state.active_theme_label() == name, &name).clicked() {
+                                    actions.extend(state.select_theme_preset(&name, now_ms));
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button(format!("{} Reload from Disk", icons::ARROWS_CLOCKWISE)).clicked() {
+                                actions.push(UiAction::ReloadThemes);
+                                ui.close_menu();
+                            }
+                        });
+                        if ui.checkbox(&mut state.sound, "Sound Chimes").changed() {
+                            state.persist_now(now_ms);
+                            actions.push(UiAction::ToggleSound(state.sound));
+                        }
+                        if ui.checkbox(&mut state.notifications, "Desktop Notifications").changed() {
+                            state.persist_now(now_ms);
+                            actions.push(UiAction::ToggleNotifications(state.notifications));
+                        }
+                        ui.separator();
+                        ui.menu_button(format!("{} Import Asset…", icons::DOWNLOAD_SIMPLE), |ui| {
+                            if ui.button("Theme Pack (folder)…").clicked() {
+                                ui.close_menu();
+                                if let Some(dir) = rfd::FileDialog::new().set_title("Import Theme Pack Folder").pick_folder() {
+                                    if let Err(e) = state.open_import_modal(dir, Some(ImportKind::ThemePack)) {
+                                        state.push_banner(AlertLevel::Warn, e);
+                                    }
+                                }
+                            }
+                            if ui.button("CEO Outfit (PNG)…").clicked() {
+                                ui.close_menu();
+                                if let Some(file) = rfd::FileDialog::new()
+                                    .set_title("Import CEO Outfit PNG")
+                                    .add_filter("PNG Image", &["png"])
+                                    .pick_file()
+                                {
+                                    if let Err(e) = state.open_import_modal(file, Some(ImportKind::CeoOutfit)) {
+                                        state.push_banner(AlertLevel::Warn, e);
+                                    }
+                                }
+                            }
+                            if ui.button("CEO Outfit (folder)…").clicked() {
+                                ui.close_menu();
+                                if let Some(dir) = rfd::FileDialog::new().set_title("Import CEO Outfit Folder").pick_folder() {
+                                    if let Err(e) = state.open_import_modal(dir, Some(ImportKind::CeoOutfit)) {
+                                        state.push_banner(AlertLevel::Warn, e);
+                                    }
+                                }
+                            }
+                            if ui.button("Sprite Override (PNG)…").clicked() {
+                                ui.close_menu();
+                                if let Some(file) = rfd::FileDialog::new()
+                                    .set_title("Import Sprite Override PNG")
+                                    .add_filter("PNG Image", &["png"])
+                                    .pick_file()
+                                {
+                                    if let Err(e) = state.open_import_modal(file, Some(ImportKind::SpriteOverride)) {
+                                        state.push_banner(AlertLevel::Warn, e);
+                                    }
+                                }
+                            }
+                            if ui.button("Sound WAV…").clicked() {
+                                ui.close_menu();
+                                if let Some(file) = rfd::FileDialog::new()
+                                    .set_title("Import Custom Sound WAV")
+                                    .add_filter("WAV Audio", &["wav"])
+                                    .pick_file()
+                                {
+                                    if let Err(e) = state.open_import_modal(file, Some(ImportKind::SoundWav)) {
+                                        state.push_banner(AlertLevel::Warn, e);
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                    if primary_button(ui, &format!("{} Dispatch", icons::PLUS)).clicked() {
+                        state.show_dispatch_modal = true;
                     }
+
                     let spend = if scene.credits.today_cost_usd > 0.0 {
                         scene.credits.today_cost_usd
                     } else {
                         scene.agents.values().filter_map(|a| a.cost_usd).sum()
                     };
                     let quota_col = if scene.credits.quota_exhausted {
-                        theme::STATUS_ERROR
+                        pal.status_error
                     } else {
-                        theme::STATUS_DONE
+                        pal.status_done
                     };
                     if ui
                         .small_button(RichText::new(format!("{} ${spend:.2}", icons::COINS)).color(quota_col))
@@ -1202,15 +1401,142 @@ fn draw_top_toolbar(
                     {
                         state.show_credits_modal = !state.show_credits_modal;
                     }
+                    if ui
+                        .small_button(format!("{} {}/{}", icons::SHIELD_CHECK, scene.guard_allows, scene.guard_denials))
+                        .on_hover_text("Security Desk (guard allows/denials)")
+                        .clicked()
+                    {
+                        state.show_security_modal = !state.show_security_modal;
+                    }
                 });
+            });
+        });
+}
+
+fn draw_triage_bar(
+    ctx: &egui::Context,
+    state: &mut DesktopState,
+    scene: &Scene,
+    actions: &mut Vec<UiAction>,
+) {
+    let pal = ThemePalette::from_ctx(ctx);
+    let perm_agents: Vec<_> = scene
+        .agents
+        .values()
+        .filter(|a| a.pending_permission.is_some())
+        .collect();
+    let q_agent = scene.agents.values().find(|a| a.pending_question.is_some());
+
+    if perm_agents.is_empty() && q_agent.is_none() {
+        return;
+    }
+
+    egui::TopBottomPanel::top("office_triage_bar").show(ctx, |ui| {
+        egui::Frame::none()
+            .fill(pal.banner_bg(AlertLevel::Warn))
+            .stroke(Stroke::new(1.0_f32, pal.status_waiting))
+            .rounding(Rounding::same(theme::ROUNDING_SM))
+            .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} ACTION REQUIRED", icons::WARNING))
+                            .strong()
+                            .size(11.5)
+                            .color(pal.status_waiting),
+                    );
+                    if let Some(a) = perm_agents.first() {
+                        if let Some(req_id) = a.pending_permission.as_deref() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    truncate_end(&a.label, 28),
+                                    truncate_end(&a.activity, 64)
+                                ))
+                                .size(11.5)
+                                .color(pal.text_primary),
+                            );
+                            if crate::components::action_button(ui, "Approve", pal.status_working).clicked() {
+                                actions.push(UiAction::ApprovePermission {
+                                    id: a.id.clone(),
+                                    request_id: req_id.to_string(),
+                                });
+                            }
+                            if crate::components::danger_button(ui, "Deny").clicked() {
+                                actions.push(UiAction::DenyPermission {
+                                    id: a.id.clone(),
+                                    request_id: req_id.to_string(),
+                                });
+                            }
+                            if perm_agents.len() > 1
+                                && crate::components::action_button(
+                                    ui,
+                                    &format!("Approve All ({})", perm_agents.len()),
+                                    pal.accent,
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::ApproveAllPermissions);
+                            }
+                        }
+                    } else if let Some(a) = q_agent {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} is waiting on a question",
+                                truncate_end(&a.label, 32)
+                            ))
+                            .size(11.5)
+                            .color(pal.text_primary),
+                        );
+                        if primary_button(ui, "Answer Question…").clicked() {
+                            state.selected_agent = Some(a.id.clone());
+                            state.question_agent = Some(a.id.clone());
+                            state.question_modal_open = true;
+                        }
+                    }
+                });
+            });
+    });
+}
+
+fn draw_status_bar(ctx: &egui::Context, state: &mut DesktopState, scene: &Scene) {
+    let pal = ThemePalette::from_ctx(ctx);
+    egui::TopBottomPanel::bottom("office_status_bar")
+        .exact_height(24.0)
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                let agents_txt = fmt_plural(scene.agents.len(), "agent", "agents");
+                let tokens = fmt::fmt_tokens(scene.total_tokens);
+                let cost = fmt::fmt_cost(scene.total_cost_usd);
+                let ram = scene
+                    .router
+                    .free_mb
+                    .map(|m| format!(" · {m} MB free"))
+                    .unwrap_or_default();
+                ui.label(
+                    RichText::new(format!("{agents_txt} · {tokens} tok · known {cost}{ram}"))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
+
+                if state.demo {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for mode in DemoFixtureMode::ALL.iter().rev() {
+                            ui.selectable_value(&mut state.demo_fixture, *mode, mode.label());
+                        }
+                        ui.label(RichText::new("Fixture:").size(10.5).color(pal.text_muted));
+                    });
+                }
             });
         });
 }
 
 /// Lightweight, clean Markdown preview renderer for Boss Inbox reports.
 pub(crate) fn render_markdown_preview(ui: &mut egui::Ui, body: &str) {
+    let pal = ThemePalette::from_ctx(ui.ctx());
     if body.trim().is_empty() {
-        ui.label(RichText::new("(empty report body)").italics().color(theme::TEXT_MUTED));
+        ui.label(RichText::new("(empty report body)").italics().color(pal.text_muted));
         return;
     }
     let mut in_code_block = false;
@@ -1225,23 +1551,23 @@ pub(crate) fn render_markdown_preview(ui: &mut egui::Ui, body: &str) {
                 RichText::new(line)
                     .monospace()
                     .size(11.5)
-                    .color(Color32::from_rgb(172, 224, 198)),
+                    .color(pal.status_done),
             );
         } else if let Some(h) = trimmed.strip_prefix("### ") {
-            ui.label(RichText::new(h).strong().size(12.5).color(Color32::from_rgb(218, 226, 242)));
+            ui.label(RichText::new(h).strong().size(12.5).color(pal.text_primary));
         } else if let Some(h) = trimmed.strip_prefix("## ") {
-            ui.label(RichText::new(h).strong().size(13.5).color(theme::TEXT_PRIMARY));
+            ui.label(RichText::new(h).strong().size(13.5).color(pal.text_primary));
         } else if let Some(h) = trimmed.strip_prefix("# ") {
-            ui.label(RichText::new(h).strong().size(14.5).color(Color32::WHITE));
+            ui.label(RichText::new(h).strong().size(14.5).color(pal.text_primary));
         } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("•").color(theme::ACCENT_PRIMARY));
-                ui.label(RichText::new(item).size(12.0));
+                ui.label(RichText::new("•").color(pal.accent));
+                ui.label(RichText::new(item).size(12.0).color(pal.text_primary));
             });
         } else if trimmed.is_empty() {
             ui.add_space(4.0);
         } else {
-            ui.label(RichText::new(line).size(12.0).color(theme::TEXT_SECONDARY));
+            ui.label(RichText::new(line).size(12.0).color(pal.text_secondary));
         }
     }
 }
@@ -1647,5 +1973,80 @@ mod tests {
         assert!(!comp_out.shapes.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draw_desktop_ui_renders_stress_fixtures_and_light_mode_without_panics() {
+        let ctx = egui::Context::default();
+        configure_visuals(&ctx);
+
+        let cfg = Config::default();
+        let mut state = DesktopState::new(
+            &cfg,
+            true,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            None,
+        );
+
+        for ui_theme in [UiTheme::Linear, UiTheme::Latte] {
+            theme::apply_ui_theme(&ctx, ui_theme);
+            for mode in [
+                DemoFixtureMode::Empty,
+                DemoFixtureMode::Single,
+                DemoFixtureMode::WorstCase,
+            ] {
+                let scene = crate::stress::build_fixture_scene(mode, 1_000_000);
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 720.0))),
+                        ..Default::default()
+                    },
+                    |c| {
+                        let _ = draw_desktop_ui(c, &mut state, &scene, None, 1_000_000);
+                    },
+                );
+                assert!(!out.shapes.is_empty(), "empty render for {ui_theme:?}/{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn activity_panel_renders_reports_security_and_alerts_across_filters() {
+        let ctx = egui::Context::default();
+        configure_visuals(&ctx);
+        let cfg = Config::default();
+        let mut state = DesktopState::new(
+            &cfg,
+            true,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            None,
+        );
+        let scene = crate::stress::build_fixture_scene(DemoFixtureMode::WorstCase, 1_000_000);
+        for filter in [
+            ActivityFilter::All,
+            ActivityFilter::Reports,
+            ActivityFilter::Security,
+            ActivityFilter::Alerts,
+        ] {
+            state.activity_filter = filter;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0))),
+                    ..Default::default()
+                },
+                |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        crate::panels::ActivityPanel::draw(ui, &mut state, &scene, 1_000_000);
+                    });
+                },
+            );
+            assert!(!out.shapes.is_empty());
+        }
     }
 }
