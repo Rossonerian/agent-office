@@ -1,8 +1,8 @@
-# office_mode v2.0.1 Release Notes
+# office_mode v2.0.0 Release Notes
 
 Pixel-art native desktop studio (`office-desktop`) and terminal office (`office` / `office_mode`) for your AI coding agents (**Claude Code**, **Antigravity**, and **OpenCode**).
 
-## What's New in v2.0.1
+## What's New in v2.0.0
 
 - **Source Archive Fix:** Bundled the OpenCode integration assets (`crates/office/src/integrations/`) that were missing from the `v2.0.0` source archive.
 
