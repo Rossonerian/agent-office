@@ -6,6 +6,7 @@
 use office_core::{assets, config::Config, paths, whiteboard};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Claude Code events we hook (PermissionRequest is added separately, only when enabled).
 pub const CLAUDE_EVENTS: &[&str] = &[
@@ -262,7 +263,7 @@ pub fn install_hooks(claude: bool, antigravity: bool, opencode: bool, uninstall:
     if claude {
         let path = claude_settings_path();
         let perm = permission && cfg.permission_timeout_s > 0;
-        let changed = update_claude_settings(&path, hook.as_deref(), perm, cfg.permission_timeout_s)?;
+        let changed = update_claude_settings(&path, hook.as_deref(), perm, cfg.permission_timeout_s, cfg.question_timeout_s)?;
         println!("claude: {} {}", if changed { "updated" } else { "unchanged" }, path.display());
         if permission && cfg.permission_timeout_s == 0 && !uninstall {
             println!("claude: PermissionRequest not installed (set permission_timeout_s > 0 in {})", paths::config_file().display());
@@ -272,8 +273,7 @@ pub fn install_hooks(claude: bool, antigravity: bool, opencode: bool, uninstall:
         let dir = gemini_plugins_dir().join(AG_PLUGIN);
         match &hook {
             None => {
-                if dir.exists() {
-                    std::fs::remove_dir_all(&dir)?;
+                if remove_antigravity_plugin(&dir)? {
                     println!("antigravity: removed {}", dir.display());
                 } else {
                     println!("antigravity: nothing to remove");
@@ -351,12 +351,7 @@ pub fn write_opencode_plugin(dir: &Path, hook: &Path) -> anyhow::Result<bool> {
     let protocol = dir.join("agent-office-protocol.mjs");
     let main_owned = managed_file(&main, OPENCODE_PLUGIN_MARKER)?;
     let protocol_owned = managed_file(&protocol, OPENCODE_PROTOCOL_MARKER)?;
-    let main_template = include_str!("integrations/opencode.ts");
-    let protocol_source = include_str!("integrations/opencode-protocol.mjs");
-    let main_source = main_template.replace("__OFFICE_HOOK_JSON__", &serde_json::to_string(&hook.to_string_lossy().to_string())?);
-    if main_source.contains("__OFFICE_HOOK_JSON__") {
-        anyhow::bail!("OpenCode plugin template was not fully rendered");
-    }
+    let (main_source, protocol_source) = render_opencode_plugin(hook)?;
     let created = if directory_exists { false } else { std::fs::create_dir_all(dir)?; true };
     #[cfg(unix)]
     if created {
@@ -395,7 +390,13 @@ fn hook_entry(cmd: String, timeout: u64) -> Value {
 
 /// Merge (or with `hook == None`, remove) our entries in a Claude settings.json. Returns true if written.
 /// Idempotent: our old entries are removed first, then re-added; other hooks are untouched.
-pub fn update_claude_settings(path: &Path, hook: Option<&Path>, permission: bool, permission_timeout_s: u64) -> anyhow::Result<bool> {
+pub fn update_claude_settings(
+    path: &Path,
+    hook: Option<&Path>,
+    permission: bool,
+    permission_timeout_s: u64,
+    question_timeout_s: u64,
+) -> anyhow::Result<bool> {
     let original = match std::fs::read_to_string(path) {
         Ok(s) => Some(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -413,7 +414,9 @@ pub fn update_claude_settings(path: &Path, hook: Option<&Path>, permission: bool
     if let Some(h) = hook {
         let base = hook_command("claude", h, "");
         for ev in CLAUDE_EVENTS {
-            push_group(hooks, ev, hook_entry(base.clone(), 5));
+            // PreToolUse may block on an AskUserQuestion answer for up to question_timeout_s.
+            let timeout = if *ev == "PreToolUse" && question_timeout_s > 0 { question_timeout_s + 5 } else { 5 };
+            push_group(hooks, ev, hook_entry(base.clone(), timeout));
         }
         if permission {
             push_group(
@@ -434,17 +437,9 @@ pub fn update_claude_settings(path: &Path, hook: Option<&Path>, permission: bool
     let orig_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
     if let Some(orig) = &original {
         let prefix = format!("{}.bak-office-", path.file_name().and_then(|s| s.to_str()).unwrap_or("settings.json"));
-        if let Some(dir) = path.parent() {
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for e in rd.flatten() {
-                    if e.file_name().to_string_lossy().starts_with(&prefix) {
-                        let _ = std::fs::remove_file(e.path());
-                    }
-                }
-            }
-        }
         let bak = path.with_file_name(format!("{prefix}{}", paths::now_ms() / 1000));
-        std::fs::write(&bak, orig)?;
+        write_backup(&bak, orig, orig_perms.as_ref())?;
+        prune_backups(path, &prefix);
     }
     if let Some(d) = target.parent() {
         std::fs::create_dir_all(d)?;
@@ -456,6 +451,45 @@ pub fn update_claude_settings(path: &Path, hook: Option<&Path>, permission: bool
     }
     std::fs::rename(&tmp, &target)?;
     Ok(true)
+}
+
+/// Write the backup copy, carrying over the original file's permissions (Unix).
+fn write_backup(bak: &Path, contents: &str, perms: Option<&std::fs::Permissions>) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(perms.map_or(0o600, |p| p.mode() & 0o777));
+    }
+    let mut f = opts.open(bak)?;
+    f.write_all(contents.as_bytes())?;
+    drop(f);
+    if let Some(p) = perms {
+        let _ = std::fs::set_permissions(bak, p.clone());
+    }
+    Ok(())
+}
+
+/// Keep at most two `<prefix><unix-seconds>` backups: the oldest (pristine) and the newest.
+fn prune_backups(path: &Path, prefix: &str) {
+    let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()).or(Some(Path::new("."))) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut baks: Vec<(u64, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ts = name.strip_prefix(prefix)?.parse::<u64>().ok()?;
+            Some((ts, e.path()))
+        })
+        .collect();
+    baks.sort();
+    if baks.len() > 2 {
+        for (_, p) in &baks[1..baks.len() - 1] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 fn push_group(hooks: &mut Map<String, Value>, ev: &str, group: Value) {
@@ -488,6 +522,14 @@ fn strip_ours(hooks: &mut Map<String, Value>) {
 
 /// ~/.gemini/config/plugins/agent-office/{plugin.json,hooks.json}, same shape as other plugins (e.g. pixtuoid).
 pub fn write_antigravity_plugin(dir: &Path, hook: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            anyhow::bail!("refusing non-directory or symlink Antigravity plugin directory {}", dir.display())
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     std::fs::create_dir_all(dir)?;
     let plugin = json!({ "name": AG_PLUGIN, "description": "Sends Antigravity CLI's session events to agent-office" });
     let mut events = Map::new();
@@ -500,40 +542,101 @@ pub fn write_antigravity_plugin(dir: &Path, hook: &Path) -> anyhow::Result<()> {
         events.insert(ev.to_string(), v);
     }
     let hooks = json!({ AG_PLUGIN: Value::Object(events) });
-    write_private(&dir.join("plugin.json"), &(serde_json::to_string_pretty(&plugin)? + "\n"))?;
-    write_private(&dir.join("hooks.json"), &(serde_json::to_string_pretty(&hooks)? + "\n"))?;
+    // atomic_write is private (0600), temp+rename, and refuses a symlinked destination.
+    paths::atomic_write(&dir.join("plugin.json"), (serde_json::to_string_pretty(&plugin)? + "\n").as_bytes())?;
+    paths::atomic_write(&dir.join("hooks.json"), (serde_json::to_string_pretty(&hooks)? + "\n").as_bytes())?;
     Ok(())
 }
 
-fn write_private(p: &Path, text: &str) -> anyhow::Result<()> {
-    std::fs::write(p, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+/// Remove only the two regular files we write, then the directory if that leaves it empty.
+/// A symlinked or non-directory plugin path is refused; symlinked files are left alone.
+pub fn remove_antigravity_plugin(dir: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            anyhow::bail!("refusing non-directory or symlink Antigravity plugin directory {}", dir.display())
+        }
+        Ok(_) => {}
     }
-    Ok(())
+    let mut removed = false;
+    for name in ["plugin.json", "hooks.json"] {
+        let f = dir.join(name);
+        if std::fs::symlink_metadata(&f).is_ok_and(|m| m.file_type().is_file()) {
+            std::fs::remove_file(&f)?;
+            removed = true;
+        }
+    }
+    // Fails (and is ignored) when the user keeps other files in the directory.
+    let _ = std::fs::remove_dir(dir);
+    Ok(removed)
 }
 
-fn extract_hook_bin(cmd: &str) -> Option<&str> {
-    let needle = if cfg!(windows) && cmd.contains("office-hook.exe") {
-        "office-hook.exe"
-    } else {
-        "office-hook"
-    };
-    let idx = cmd.find(needle)?;
-    let rest = &cmd[..idx + needle.len()];
-    let start = rest
-        .rfind(['\'', '"'])
-        .map(|i| i + 1)
-        .unwrap_or_else(|| rest.rfind(' ').map(|i| i + 1).unwrap_or(0));
-    Some(&rest[start..])
+/// Executable token of one of our hook commands, shell-unquoted (`'..'`, `"..."`, `'\''` joins),
+/// skipping leading `VAR=value` assignments. Handles `OFFICE_SOURCE=x '/p/office-hook' --flag`
+/// and Windows `"C:\\p\\office-hook.exe" --source x`.
+fn extract_hook_bin(cmd: &str) -> Option<String> {
+    let mut rest = cmd.trim_start();
+    loop {
+        let (tok, after, raw_assign) = next_shell_token(rest)?;
+        if raw_assign {
+            rest = after.trim_start();
+            continue;
+        }
+        return if tok.is_empty() { None } else { Some(tok) };
+    }
 }
 
-fn count_ours(settings: &Value) -> (usize, Vec<String>, Vec<String>) {
-    let mut n = 0;
-    let mut evs = Vec::new();
-    let mut missing_bins = Vec::new();
+/// (unquoted token, remainder, token starts with an unquoted `IDENT=`).
+fn next_shell_token(s: &str) -> Option<(String, &str, bool)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let ident_len = s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+    let assign = ident_len > 0
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s[ident_len..].starts_with('=');
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut end = s.len();
+    let mut it = s.char_indices();
+    while let Some((i, c)) = it.next() {
+        match quote {
+            None if c == '\\' && !cfg!(windows) => {
+                if let Some((_, n)) = it.next() {
+                    out.push(n);
+                }
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => out.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_whitespace() => {
+                end = i;
+                break;
+            }
+            None => out.push(c),
+        }
+    }
+    Some((out, &s[end..], assign))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+#[derive(Default)]
+struct OursReport {
+    n: usize,
+    events: Vec<String>,
+    missing_bins: Vec<String>,
+    /// Hook binaries that exist but are not `expected` (another install).
+    other_bins: Vec<String>,
+    bins: Vec<String>,
+}
+
+fn count_ours(settings: &Value, expected: Option<&Path>) -> OursReport {
+    let mut r = OursReport::default();
     if let Some(h) = settings.get("hooks").and_then(Value::as_object) {
         for (ev, groups) in h {
             let mut c = 0;
@@ -547,26 +650,205 @@ fn count_ours(settings: &Value) -> (usize, Vec<String>, Vec<String>) {
             {
                 c += 1;
                 if let Some(bin) = extract_hook_bin(cmd) {
-                    if !Path::new(bin).is_file() && !missing_bins.iter().any(|b| b == bin) {
-                        missing_bins.push(bin.to_string());
+                    if !r.bins.contains(&bin) {
+                        r.bins.push(bin.clone());
+                        if !Path::new(&bin).is_file() {
+                            r.missing_bins.push(bin);
+                        } else if expected.is_some_and(|e| !same_path(Path::new(&bin), e)) {
+                            r.other_bins.push(bin);
+                        }
                     }
                 }
             }
             if c > 0 {
-                n += c;
-                evs.push(ev.clone());
+                r.n += c;
+                r.events.push(ev.clone());
             }
         }
     }
-    (n, evs, missing_bins)
+    r
+}
+
+fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Every `bin` found on PATH, in PATH order (duplicates of the same file kept).
+fn find_all_in_path(bin: &str) -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).map(|d| d.join(bin)).filter(|c| c.is_file()).collect())
+        .unwrap_or_default()
+}
+
+fn distinct_installs(list: &[PathBuf]) -> usize {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for p in list {
+        let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if !seen.contains(&c) {
+            seen.push(c);
+        }
+    }
+    seen.len()
+}
+
+/// Run `<hook> --version` with stdin closed, killed after 1 s. Old hooks lack the flag and would
+/// read stdin, so stdin is null and the IPC endpoint points nowhere (no stray event reaches the office).
+fn probe_hook_version(hook: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let nowhere = std::env::temp_dir().join(format!("office-doctor-probe-{}", std::process::id()));
+    let mut child = Command::new(hook)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("OFFICE_SOCKET", nowhere.join("s"))
+        .env("OFFICE_RUNTIME_DIR", &nowhere)
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    out.trim().strip_prefix("office-hook ").map(|v| v.trim().to_string())
+}
+
+/// Print one audit line for a hook path embedded in an integration config.
+fn audit_embedded_hook(label: &str, bin: &str, active: Option<&Path>) {
+    let mut notes: Vec<String> = Vec::new();
+    let p = Path::new(bin);
+    if !p.is_file() {
+        notes.push("missing".into());
+    } else {
+        if let Some(a) = active {
+            if !same_path(p, a) {
+                notes.push(format!("differs from active hook {}", a.display()));
+            }
+        }
+        match probe_hook_version(p) {
+            Some(v) if v == env!("CARGO_PKG_VERSION") => {}
+            Some(v) => notes.push(format!("version {v} != office {}", env!("CARGO_PKG_VERSION"))),
+            None => notes.push("no --version answer (old install?)".into()),
+        }
+    }
+    let flag = if notes.is_empty() { "ok " } else { "-- " };
+    println!("{flag}hook in {label:<12} {bin}{}", if notes.is_empty() { String::new() } else { format!(" [{}]", notes.join("; ")) });
+}
+
+/// `OFFICE_HOOK` path from the rendered OpenCode plugin on disk.
+fn opencode_embedded_hook(main_src: &str) -> Option<String> {
+    let rest = main_src.lines().find_map(|l| l.strip_prefix("const OFFICE_HOOK = "))?;
+    serde_json::from_str::<String>(rest.trim()).ok()
+}
+
+/// First hook binary found in an Antigravity hooks.json.
+fn antigravity_embedded_hook(v: &Value) -> Option<String> {
+    fn walk(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(m) => {
+                if let Some(c) = m.get("command").and_then(Value::as_str) {
+                    if is_ours(c) {
+                        return extract_hook_bin(c);
+                    }
+                }
+                m.values().find_map(walk)
+            }
+            Value::Array(a) => a.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(v)
+}
+
+/// Host:port from OLLAMA_HOST-style input (`host`, `host:port`, `http://host:port/..`).
+fn parse_ollama_endpoint(raw: Option<&str>) -> (String, u16) {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("http://127.0.0.1:11434");
+    let no_scheme = raw.split_once("://").map_or(raw, |(_, r)| r);
+    let hostport = no_scheme.split(['/', '?']).next().unwrap_or("");
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(':') || h.starts_with('[') => (h, p.parse::<u16>().unwrap_or(11434)),
+        _ => (hostport, 11434),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = if host.is_empty() || host == "0.0.0.0" || host == "::" { "127.0.0.1" } else { host };
+    (host.to_string(), port)
+}
+
+fn ollama_reachable(host: &str, port: u16) -> bool {
+    use std::net::ToSocketAddrs;
+    (host, port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(300)).is_ok())
+}
+
+/// Render the OpenCode plugin pair for `hook`: (main plugin source, protocol source).
+pub fn render_opencode_plugin(hook: &Path) -> anyhow::Result<(String, &'static str)> {
+    let main_template = include_str!("integrations/opencode.ts");
+    let protocol_source = include_str!("integrations/opencode-protocol.mjs");
+    let main_source = main_template.replace("__OFFICE_HOOK_JSON__", &serde_json::to_string(&hook.to_string_lossy().to_string())?);
+    if main_source.contains("__OFFICE_HOOK_JSON__") {
+        anyhow::bail!("OpenCode plugin template was not fully rendered");
+    }
+    Ok((main_source, protocol_source))
 }
 
 pub fn doctor() -> anyhow::Result<()> {
     let cfg = Config::load();
     let ok = |b: bool| if b { "ok " } else { "-- " };
     println!("ROSSO office doctor");
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let exe = std::env::current_exe().ok();
+    match &exe {
+        Some(e) => println!("ok running      office {cur_ver} ({})", e.display()),
+        None => println!("-- running      office {cur_ver} (current_exe unavailable)"),
+    }
+    let office_on_path = find_all_in_path(&exe_name("office"));
+    let hooks_on_path = find_all_in_path(hook_bin_name());
+    for (label, list) in [("office", &office_on_path), ("office-hook", &hooks_on_path)] {
+        if list.is_empty() {
+            println!("-- PATH         no {label} found on PATH");
+            continue;
+        }
+        println!("   PATH         {label}: {}", list.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" > "));
+    }
+    if let (Some(first), Some(e)) = (office_on_path.first(), &exe) {
+        if !same_path(first, e) {
+            println!("-- PATH         first `office` on PATH ({}) is not the running binary ({}): stale or shadowed install", first.display(), e.display());
+        }
+    }
+    for (label, list) in [("office", &office_on_path), ("office-hook", &hooks_on_path)] {
+        let n = distinct_installs(list);
+        if n > 1 {
+            println!("-- PATH         {n} distinct `{label}` installs on PATH: remove the old ones");
+        }
+    }
+
     let cf = paths::config_file();
-    println!("{}config       {}{}", ok(cf.exists()), cf.display(), if cf.exists() { "" } else { " (defaults)" });
+    match std::fs::read_to_string(&cf) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("-- config       {} (defaults)", cf.display()),
+        Err(e) => println!("-- config       {} unreadable: {e}", cf.display()),
+        Ok(text) => match toml::from_str::<Config>(&text) {
+            Ok(_) => println!("ok config       {}", cf.display()),
+            Err(e) => println!("-- config       {} INVALID (defaults are used): {}", cf.display(), e.to_string().replace('\n', " | ")),
+        },
+    }
 
     let sock = paths::hook_socket();
     let state = {
@@ -603,17 +885,42 @@ pub fn doctor() -> anyhow::Result<()> {
     let bundled = themes.len().saturating_sub(1);
     println!("{}themes       {bundled} packs ({})", ok(bundled > 0), themes.join(", "));
 
-    match find_office_hook() {
+    let active_hook = find_office_hook();
+    match &active_hook {
         Some(h) => println!("ok office-hook  {}", h.display()),
         None => println!("-- office-hook  not found (cargo install --path crates/office-hook)"),
     }
+    let mut embedded: Vec<(&str, String)> = Vec::new();
 
     let op_dir = opencode_plugins_dir();
     let plugin = op_dir.join("agent-office.ts");
     let protocol = op_dir.join("agent-office-protocol.mjs");
     let plugin_ok = managed_file(&plugin, OPENCODE_PLUGIN_MARKER).unwrap_or(false)
         && managed_file(&protocol, OPENCODE_PROTOCOL_MARKER).unwrap_or(false);
-    println!("{}opencode     metadata plugin {}", ok(plugin_ok), if plugin_ok { "installed" } else { "not installed or invalid" });
+    let mut op_outdated = false;
+    if plugin_ok {
+        let main_disk = std::fs::read_to_string(&plugin).unwrap_or_default();
+        let proto_disk = std::fs::read_to_string(&protocol).unwrap_or_default();
+        if let Some(b) = opencode_embedded_hook(&main_disk) {
+            embedded.push(("opencode", b));
+        }
+        if let Some(h) = &active_hook {
+            if let Ok((main_new, proto_new)) = render_opencode_plugin(h) {
+                op_outdated = main_disk != main_new || proto_disk != proto_new;
+            }
+        }
+    }
+    println!(
+        "{}opencode     metadata plugin {}",
+        ok(plugin_ok && !op_outdated),
+        if !plugin_ok {
+            "not installed or invalid"
+        } else if op_outdated {
+            "outdated \u{2014} run `office install-hooks --opencode`"
+        } else {
+            "installed"
+        }
+    );
 
     match find_office_desktop() {
         Some(p) => println!("ok office-desktop {}", p.display()),
@@ -688,16 +995,22 @@ pub fn doctor() -> anyhow::Result<()> {
         Ok(s) => match serde_json::from_str::<Value>(&s) {
             Err(e) => println!("-- claude hooks {} invalid JSON: {e}", sp.display()),
             Ok(v) => {
-                let (n, evs, missing_bins) = count_ours(&v);
+                let rep = count_ours(&v, active_hook.as_deref());
+                let (n, evs, missing_bins) = (rep.n, rep.events, rep.missing_bins);
+                for b in &rep.bins {
+                    embedded.push(("claude", b.clone()));
+                }
                 let missing: Vec<&str> = CLAUDE_EVENTS.iter().copied().filter(|e| !evs.iter().any(|x| x == e)).collect();
-                let bin_note = if missing_bins.is_empty() {
-                    String::new()
-                } else {
-                    format!(", missing hook binary: {}", missing_bins.join(", "))
-                };
+                let mut bin_note = String::new();
+                if !missing_bins.is_empty() {
+                    bin_note.push_str(&format!(", missing hook binary: {}", missing_bins.join(", ")));
+                }
+                if !rep.other_bins.is_empty() {
+                    bin_note.push_str(&format!(", points to other install: {}", rep.other_bins.join(", ")));
+                }
                 println!(
                     "{}claude hooks {} [{n} entries{}{}{}]",
-                    ok(missing.is_empty() && missing_bins.is_empty()),
+                    ok(missing.is_empty() && missing_bins.is_empty() && rep.other_bins.is_empty()),
                     sp.display(),
                     if missing.is_empty() { String::new() } else { format!(", missing: {}", missing.join(",")) },
                     if evs.iter().any(|e| e == "PermissionRequest") { ", PermissionRequest on" } else { "" },
@@ -713,6 +1026,9 @@ pub fn doctor() -> anyhow::Result<()> {
         Ok(s) => match serde_json::from_str::<Value>(&s) {
             Err(e) => println!("-- antigravity  {} invalid JSON: {e}", ag.display()),
             Ok(v) => {
+                if let Some(b) = antigravity_embedded_hook(&v) {
+                    embedded.push(("antigravity", b));
+                }
                 let events = v.get(AG_PLUGIN).and_then(Value::as_object);
                 let present = events.map(|m| m.len()).unwrap_or(0);
                 let missing: Vec<&str> = AG_EVENTS
@@ -730,6 +1046,18 @@ pub fn doctor() -> anyhow::Result<()> {
             }
         },
     }
+
+    for (label, bin) in &embedded {
+        audit_embedded_hook(label, bin, active_hook.as_deref());
+    }
+
+    let codex_dir = std::env::var_os("OFFICE_CODEX_SESSIONS")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".codex/sessions"));
+    println!("   codex        sessions dir {} [{}]", codex_dir.display(), if codex_dir.is_dir() { "present" } else { "absent" });
+    let (oh, op) = parse_ollama_endpoint(std::env::var("OLLAMA_HOST").ok().as_deref());
+    println!("   ollama       {oh}:{op} [{}]", if ollama_reachable(&oh, op) { "reachable" } else { "not running" });
 
     let route = Path::new(&cfg.agy_route);
     if route.exists() {
@@ -872,26 +1200,163 @@ mod tests {
         });
         std::fs::write(&p, serde_json::to_string_pretty(&orig).unwrap()).unwrap();
         let hook = Path::new("/opt/x/office-hook");
-        assert!(update_claude_settings(&p, Some(hook), false, 0).unwrap());
+        assert!(update_claude_settings(&p, Some(hook), false, 0, 0).unwrap());
         let backups = std::fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".bak-office-")).count();
         assert_eq!(backups, 1);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        assert_eq!(count_ours(&v).0, CLAUDE_EVENTS.len());
+        assert_eq!(count_ours(&v, None).n, CLAUDE_EVENTS.len());
         assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "pixtuoid-hook Stop");
         assert_eq!(v["hooks"]["PreToolUse"][1]["hooks"][0]["command"], hook_command("claude", hook, ""));
         assert!(v["hooks"].get("PermissionRequest").is_none());
         // idempotent
-        assert!(!update_claude_settings(&p, Some(hook), false, 0).unwrap());
+        assert!(!update_claude_settings(&p, Some(hook), false, 0, 0).unwrap());
         // permission entry
-        assert!(update_claude_settings(&p, Some(hook), true, 30).unwrap());
+        assert!(update_claude_settings(&p, Some(hook), true, 30, 0).unwrap());
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"], 35);
-        assert_eq!(count_ours(&v).0, CLAUDE_EVENTS.len() + 1);
+        assert_eq!(count_ours(&v, None).n, CLAUDE_EVENTS.len() + 1);
         // uninstall restores the original hooks
-        assert!(update_claude_settings(&p, None, false, 0).unwrap());
+        assert!(update_claude_settings(&p, None, false, 0, 0).unwrap());
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v, orig);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn question_timeout_extends_pretooluse_hook_timeout() {
+        let d = tmpdir("qtimeout");
+        let p = d.join("settings.json");
+        let hook = Path::new("/opt/x/office-hook");
+        assert!(update_claude_settings(&p, Some(hook), true, 30, 120).unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 125);
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["timeout"], 5);
+        assert_eq!(v["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"], 35);
+        assert!(!update_claude_settings(&p, Some(hook), true, 30, 120).unwrap());
+        assert!(update_claude_settings(&p, Some(hook), true, 30, 0).unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn backups_keep_oldest_and_newest_only() {
+        let d = tmpdir("bakprune");
+        let p = d.join("settings.json");
+        std::fs::write(&p, "{}").unwrap();
+        for ts in [100u64, 200, 300, 400] {
+            std::fs::write(d.join(format!("settings.json.bak-office-{ts}")), "x").unwrap();
+        }
+        prune_backups(&p, "settings.json.bak-office-");
+        let mut left: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".bak-office-"))
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["settings.json.bak-office-100", "settings.json.bak-office-400"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_copies_original_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("bakperm");
+        let p = d.join("settings.json");
+        std::fs::write(&p, "{}").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(update_claude_settings(&p, Some(Path::new("/opt/x/office-hook")), false, 0, 0).unwrap());
+        let bak = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains(".bak-office-"))
+            .unwrap();
+        assert_eq!(bak.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extract_hook_bin_parses_quoted_executable() {
+        assert_eq!(
+            extract_hook_bin("OFFICE_SOURCE=claude '/home/u/office-hook-src/target/release/office-hook' --permission").as_deref(),
+            Some("/home/u/office-hook-src/target/release/office-hook")
+        );
+        assert_eq!(
+            extract_hook_bin("OFFICE_SOURCE=claude '/a b/it'\\''s/office-hook'").as_deref(),
+            Some("/a b/it's/office-hook")
+        );
+        assert_eq!(
+            extract_hook_bin("\"C:\\Program Files\\office-hook.exe\" --source claude").as_deref(),
+            Some("C:\\Program Files\\office-hook.exe")
+        );
+        let cmd = hook_command("claude", Path::new("/home/u/office-hook-src/bin/office-hook"), " --permission");
+        assert_eq!(extract_hook_bin(&cmd).as_deref(), Some("/home/u/office-hook-src/bin/office-hook"));
+    }
+
+    #[test]
+    fn count_ours_flags_other_install() {
+        let d = tmpdir("otherinstall");
+        let mine = d.join("office-hook");
+        let other = d.join("other-office-hook");
+        std::fs::write(&mine, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let v = json!({ "hooks": { "Stop": [
+            { "hooks": [ { "type": "command", "command": hook_command("claude", &other, "") } ] }
+        ] } });
+        let r = count_ours(&v, Some(&mine));
+        assert_eq!(r.n, 1);
+        assert_eq!(r.other_bins.len(), 1);
+        assert!(r.missing_bins.is_empty());
+        assert!(count_ours(&v, Some(&other)).other_bins.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn opencode_render_matches_installed_files_and_detects_drift() {
+        let d = tmpdir("opencode-render");
+        let hook = Path::new("/opt/x/office-hook");
+        write_opencode_plugin(&d, hook).unwrap();
+        let (main, proto) = render_opencode_plugin(hook).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("agent-office.ts")).unwrap(), main);
+        assert_eq!(std::fs::read_to_string(d.join("agent-office-protocol.mjs")).unwrap(), proto);
+        assert_eq!(opencode_embedded_hook(&main).as_deref(), Some("/opt/x/office-hook"));
+        let (other, _) = render_opencode_plugin(Path::new("/elsewhere/office-hook")).unwrap();
+        assert_ne!(main, other);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ollama_endpoint_parsing() {
+        assert_eq!(parse_ollama_endpoint(None), ("127.0.0.1".into(), 11434));
+        assert_eq!(parse_ollama_endpoint(Some("http://example.com:9999/x")), ("example.com".into(), 9999));
+        assert_eq!(parse_ollama_endpoint(Some("0.0.0.0:11500")), ("127.0.0.1".into(), 11500));
+        assert_eq!(parse_ollama_endpoint(Some("myhost")), ("myhost".into(), 11434));
+        assert_eq!(parse_ollama_endpoint(Some("[::1]:1234")), ("::1".into(), 1234));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_install_refuses_symlink_dir_and_uninstall_is_scoped() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("ag-safe");
+        let real = d.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("hooks.json"), "keep").unwrap();
+        let link = d.join("link");
+        symlink(&real, &link).unwrap();
+        assert!(write_antigravity_plugin(&link, Path::new("/x/office-hook")).is_err());
+        assert!(remove_antigravity_plugin(&link).is_err());
+        assert_eq!(std::fs::read_to_string(real.join("hooks.json")).unwrap(), "keep");
+
+        let dir = d.join("plugin");
+        write_antigravity_plugin(&dir, Path::new("/x/office-hook")).unwrap();
+        std::fs::write(dir.join("user.txt"), "mine").unwrap();
+        assert!(remove_antigravity_plugin(&dir).unwrap());
+        assert!(!dir.join("hooks.json").exists());
+        assert!(dir.join("user.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

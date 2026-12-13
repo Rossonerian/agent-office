@@ -14,6 +14,12 @@ pub enum AgentKind {
     OpenCode,
     /// An OpenCode child session (for example a delegated subagent).
     OpenCodeSub,
+    /// A top-level OpenAI Codex CLI/app session.
+    Codex,
+    /// A Codex child session (spawned thread / subagent).
+    CodexSub,
+    /// A model loaded in a local Ollama server.
+    Ollama,
     /// An agy (Antigravity CLI) call routed through ~/.claude/bin/agy-route; `role`/`model`/`slot` set.
     Agy,
     /// Anything else that speaks the hook protocol.

@@ -359,10 +359,113 @@ pub fn decode_line(line: &str, now: u64) -> Vec<Event> {
     let hook_event = s(&v, &["hook_event"]).map(str::to_string);
     let request_id = s(&v, &["request_id"]).map(str::to_string);
     match s(&v, &["source"]).unwrap_or("claude") {
+        "claude" => decode_claude(&payload, hook_event.as_deref(), request_id, at),
         "antigravity" | "agy" | "gemini" => decode_antigravity(&payload, hook_event.as_deref(), request_id, at),
         "opencode" => decode_opencode(&payload, at),
-        _ => decode_claude(&payload, hook_event.as_deref(), request_id, at),
+        "codex" => decode_generic("codex", &payload, at),
+        other => {
+            // Back-compat: unknown sources that send Claude-style payloads keep the Claude decoder.
+            if hook_event.is_some() || payload.get("hook_event_name").is_some() {
+                decode_claude(&payload, hook_event.as_deref(), request_id, at)
+            } else {
+                decode_generic(other, &payload, at)
+            }
+        }
     }
+}
+
+/// Generic hook protocol: any tool can report with `{event, session_id, ...}` metadata. Message
+/// text and tool arguments are never part of the protocol; strings are clamped.
+fn decode_generic(source: &str, p: &Value, at: u64) -> Vec<Event> {
+    let Some(session) = s(p, &["session_id"]) else { return vec![] };
+    let src = SourceKind::GenericHook;
+    let slug = paths::sanitize_id(source);
+    let (prefix, sub_prefix, prefix_label, kind_top, kind_sub) = match source {
+        "codex" => ("cx".to_string(), "cx-sub".to_string(), "cx".to_string(), AgentKind::Codex, AgentKind::CodexSub),
+        "ollama" => ("ol".to_string(), "ol-sub".to_string(), "ol".to_string(), AgentKind::Ollama, AgentKind::Ollama),
+        _ => (
+            slug.clone(),
+            format!("{slug}-sub"),
+            slug.chars().take(3).collect::<String>(),
+            AgentKind::Other,
+            AgentKind::Other,
+        ),
+    };
+    let sess = paths::sanitize_id(session);
+    let parent = s(p, &["parent_session_id"]).map(|ps| format!("{prefix}:{}", paths::sanitize_id(ps)));
+    let child = parent.is_some();
+    let id = if child { format!("{sub_prefix}:{sess}") } else { format!("{prefix}:{sess}") };
+    let cwd = s(p, &["cwd"]).map(|c| short(c, 300));
+    let model = s(p, &["model"]).map(|m| short(m, 80));
+    let role = s(p, &["agent"]).map(|r| short(r, 40));
+    let pid = p.get("pid").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let label = format!("{prefix_label}·{}", short(&cwd.as_deref().map(basename).unwrap_or_else(|| slug.clone()), 24));
+    let mut out = vec![ev(
+        at,
+        src,
+        EventKind::AgentSeen {
+            id: id.clone(),
+            kind: if child { kind_sub } else { kind_top },
+            label: Some(label),
+            parent,
+            cwd,
+            role,
+            model: model.clone(),
+            slot: None,
+            pid,
+            resume_id: None,
+        },
+    )];
+    let summary = s(p, &["summary"]).map(|x| short(x, 80));
+    let state = |state: AgentState, activity: Option<String>| EventKind::State { id: id.clone(), state, activity };
+    match s(p, &["event"]).unwrap_or("") {
+        "start" => {
+            out.push(ev(
+                at,
+                src,
+                match summary {
+                    Some(sm) => state(AgentState::Thinking, Some(sm)),
+                    None => state(AgentState::Idle, None),
+                },
+            ));
+        }
+        "thinking" => out.push(ev(at, src, state(AgentState::Thinking, summary))),
+        "tool_start" => {
+            let Some(tool) = s(p, &["tool"]).map(|t| short(t, 60)) else { return out };
+            let summary = summary.unwrap_or_else(|| short(&tool, 40));
+            out.push(ev(at, src, EventKind::ToolStart { id: id.clone(), tool, summary }));
+        }
+        "tool_end" => {
+            let Some(tool) = s(p, &["tool"]).map(|t| short(t, 60)) else { return out };
+            let ok = p.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            out.push(ev(at, src, EventKind::ToolEnd { id: id.clone(), tool, ok }));
+        }
+        "needs_input" => out.push(ev(at, src, state(AgentState::NeedsYou, Some(summary.unwrap_or_else(|| "input needed".into()))))),
+        "idle" => out.push(ev(at, src, state(AgentState::Idle, summary))),
+        "done" => out.push(ev(at, src, state(AgentState::Done, summary))),
+        "error" => out.push(ev(at, src, state(AgentState::Error, Some(summary.unwrap_or_else(|| "failed".into()))))),
+        "usage" => {
+            let tokens = p.get("tokens").unwrap_or(&Value::Null);
+            let n = |k: &str| tokens.get(k).and_then(Value::as_u64).unwrap_or(0);
+            out.push(ev(
+                at,
+                src,
+                EventKind::Usage {
+                    id: id.clone(),
+                    tokens_in: n("input"),
+                    tokens_out: n("output"),
+                    tokens_cache_read: n("cache_read"),
+                    tokens_cache_write: n("cache_write"),
+                    cost_usd: p.get("cost_usd").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0),
+                    context_pct: None,
+                    model,
+                },
+            ));
+        }
+        "end" => out.push(ev(at, src, EventKind::Gone { id: id.clone() })),
+        _ => {}
+    }
+    out
 }
 
 /// Decode the allowlisted metadata emitted by the OpenCode server plugin. The plugin never
@@ -856,6 +959,49 @@ mod tests {
             _ => unreachable!(),
         }
         assert_eq!(evs[1].at_ms, 5);
+    }
+
+    #[test]
+    fn generic_codex_and_sub() {
+        let top = r#"{"source":"codex","ts":3,"payload":{"event":"tool_start","session_id":"s1","cwd":"/w/app","tool":"shell","summary":"ls"}}"#;
+        let evs = decode_line(top, 0);
+        assert_eq!(kinds(&evs), vec!["AgentSeen", "ToolStart"]);
+        assert!(matches!(&evs[0].kind, EventKind::AgentSeen { id, kind: AgentKind::Codex, label: Some(l), .. }
+            if id == "cx:s1" && l == "cx·app"));
+        let sub = r#"{"source":"codex","payload":{"event":"start","session_id":"c2","parent_session_id":"s1","agent":"worker"}}"#;
+        let evs = decode_line(sub, 0);
+        assert!(matches!(&evs[0].kind, EventKind::AgentSeen { id, kind: AgentKind::CodexSub, parent: Some(p), role: Some(r), .. }
+            if id == "cx-sub:c2" && p == "cx:s1" && r == "worker"));
+        assert!(matches!(&evs[1].kind, EventKind::State { state: AgentState::Idle, .. }));
+    }
+
+    #[test]
+    fn generic_other_source_events() {
+        let mk = |body: &str| format!(r#"{{"source":"my tool","payload":{{"session_id":"a/b",{body}}}}}"#);
+        let evs = decode_line(&mk(r#""event":"usage","model":"m","tokens":{"input":5,"output":6,"cache_read":7,"cache_write":8},"cost_usd":0.5"#), 0);
+        assert!(matches!(&evs[0].kind, EventKind::AgentSeen { id, kind: AgentKind::Other, label: Some(l), .. }
+            if id == "my_tool:a_b" && l == "my_·my_tool"));
+        assert!(matches!(&evs[1].kind, EventKind::Usage { tokens_in: 5, tokens_out: 6, tokens_cache_read: 7, tokens_cache_write: 8, cost_usd: Some(c), .. } if *c == 0.5));
+        let evs = decode_line(&mk(r#""event":"tool_end","tool":"x","ok":false"#), 0);
+        assert!(matches!(&evs[1].kind, EventKind::ToolEnd { ok: false, .. }));
+        for (name, want) in [("needs_input", AgentState::NeedsYou), ("done", AgentState::Done), ("error", AgentState::Error), ("idle", AgentState::Idle), ("thinking", AgentState::Thinking)] {
+            let evs = decode_line(&mk(&format!(r#""event":"{name}""#)), 0);
+            assert!(matches!(&evs[1].kind, EventKind::State { state, .. } if *state == want), "{name}");
+        }
+        let evs = decode_line(&mk(r#""event":"end""#), 0);
+        assert!(matches!(&evs[1].kind, EventKind::Gone { .. }));
+        let evs = decode_line(&mk(r#""event":"start","summary":"planning""#), 0);
+        assert!(matches!(&evs[1].kind, EventKind::State { state: AgentState::Thinking, activity: Some(a), .. } if a == "planning"));
+    }
+
+    #[test]
+    fn generic_requires_session_and_claude_style_unknown_source_back_compat() {
+        assert!(decode_line(r#"{"source":"foo","payload":{"event":"start"}}"#, 0).is_empty());
+        let evs = decode_line(
+            r#"{"source":"foo","payload":{"session_id":"s1","cwd":"/a/DICE","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}}"#,
+            0,
+        );
+        assert!(matches!(&evs[0].kind, EventKind::AgentSeen { id, .. } if id == "cc:s1"));
     }
 
     #[test]

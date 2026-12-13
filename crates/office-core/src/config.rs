@@ -42,6 +42,40 @@ impl Default for CreditsConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// `[codex]`: read-only tailer of Codex rollout files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexConfig {
+    pub enabled: bool,
+    /// Override of `~/.codex/sessions` (env `OFFICE_CODEX_SESSIONS` wins).
+    pub sessions_dir: Option<String>,
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        CodexConfig { enabled: true, sessions_dir: None }
+    }
+}
+
+/// `[ollama]`: poll the local Ollama server for loaded models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OllamaConfig {
+    pub enabled: bool,
+    /// Base url (env `OLLAMA_HOST` wins). Only plain http is supported.
+    pub url: String,
+}
+
+impl Default for OllamaConfig {
+    fn default() -> Self {
+        OllamaConfig { enabled: default_true(), url: "http://127.0.0.1:11434".into() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -80,6 +114,10 @@ pub struct Config {
     /// Persistent desktop UI preferences (theme, view mode, dock layout preset).
     #[serde(default)]
     pub desktop: DesktopConfig,
+    #[serde(default)]
+    pub codex: CodexConfig,
+    #[serde(default)]
+    pub ollama: OllamaConfig,
 }
 
 fn default_ui_theme() -> String {
@@ -375,6 +413,8 @@ impl Default for Config {
             ceo: CeoConfig::default(),
             show: ShowConfig::default(),
             desktop: DesktopConfig::default(),
+            codex: CodexConfig::default(),
+            ollama: OllamaConfig::default(),
         }
     }
 }

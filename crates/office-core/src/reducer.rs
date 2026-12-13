@@ -152,6 +152,10 @@ pub struct Reducer {
     detector: Detector,
     /// When each Leaving agent started leaving.
     leaving_since: BTreeMap<AgentId, u64>,
+    /// Per-agent ordering watermark for lifecycle events (State/ToolStart/ToolEnd/permission/Gone).
+    /// Metadata-only events (AgentSeen, Usage, Resources) bump `last_event_ms` but never this,
+    /// so a hook event stamped slightly before a poller's "now" is not dropped as stale.
+    last_state_ms: BTreeMap<AgentId, u64>,
     /// Tokens/cost of agents already removed, so totals never go backwards.
     retired_tokens: u64,
     retired_cost: f64,
@@ -539,6 +543,8 @@ impl Reducer {
         }
         if let Some(a) = self.scene.agents.get_mut(id) {
             a.state = state;
+            let w = self.last_state_ms.entry(id.to_string()).or_insert(0);
+            *w = (*w).max(at);
             if state == AgentState::Leaving {
                 self.leaving_since.entry(id.to_string()).or_insert(at);
             } else {
@@ -716,7 +722,7 @@ impl Reducer {
                 true
             }
             EventKind::State { id, state, activity } => {
-                if self.scene.agents.get(&id).is_some_and(|a| at < a.last_event_ms) {
+                if self.last_state_ms.get(&id).is_some_and(|&w| at < w) {
                     false
                 } else {
                     let a = self.ensure(&id, at);
@@ -733,7 +739,7 @@ impl Reducer {
                 }
             }
             EventKind::ToolStart { id, tool, summary } => {
-                if self.scene.agents.get(&id).is_some_and(|a| at < a.last_event_ms) {
+                if self.last_state_ms.get(&id).is_some_and(|&w| at < w) {
                     false
                 } else {
                     let a = self.ensure(&id, at);
@@ -748,7 +754,7 @@ impl Reducer {
                 }
             }
             EventKind::ToolEnd { id, tool, ok } => {
-                if self.scene.agents.get(&id).is_some_and(|a| at < a.last_event_ms) {
+                if self.last_state_ms.get(&id).is_some_and(|&w| at < w) {
                     false
                 } else {
                     let a = self.ensure(&id, at);
@@ -1073,6 +1079,7 @@ impl Reducer {
             self.scene.dispatch_modes.remove(&id);
             self.retire_agent(id.clone(), now_ms);
             self.leaving_since.remove(&id);
+            self.last_state_ms.remove(&id);
             changed = true;
         }
         let alerts = self.detector.tick(&self.scene, now_ms);
@@ -1116,6 +1123,37 @@ mod tests {
     }
     fn codes(r: &Reducer) -> Vec<String> {
         r.scene().alerts.iter().map(|a| a.code.clone()).collect()
+    }
+
+    #[test]
+    fn metadata_event_does_not_block_earlier_hook_state() {
+        let mut r = Reducer::new();
+        assert!(r.apply(ev(100, seen("cc:a", None, None))));
+        assert!(r.apply(ev(
+            200,
+            EventKind::Usage {
+                id: "cc:a".into(),
+                tokens_in: 1,
+                tokens_out: 1,
+                tokens_cache_read: 0,
+                tokens_cache_write: 0,
+                cost_usd: None,
+                context_pct: None,
+                model: None,
+            }
+        )));
+        assert!(r.apply(ev(150, EventKind::State { id: "cc:a".into(), state: AgentState::Idle, activity: None })));
+        assert_eq!(r.scene().agents["cc:a"].state, AgentState::Idle);
+        assert_eq!(r.scene().agents["cc:a"].last_event_ms, 200);
+    }
+
+    #[test]
+    fn older_state_after_newer_state_still_dropped() {
+        let mut r = Reducer::new();
+        assert!(r.apply(ev(100, seen("cc:a", None, None))));
+        assert!(r.apply(ev(200, EventKind::State { id: "cc:a".into(), state: AgentState::Thinking, activity: None })));
+        assert!(!r.apply(ev(150, EventKind::State { id: "cc:a".into(), state: AgentState::Idle, activity: None })));
+        assert_eq!(r.scene().agents["cc:a"].state, AgentState::Thinking);
     }
 
     #[test]

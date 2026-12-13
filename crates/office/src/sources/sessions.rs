@@ -28,15 +28,28 @@ pub fn sessions_dir() -> PathBuf {
     }
 }
 
+/// Sort by mtime descending (ties broken by path for determinism), keep at most `max` paths.
+fn newest_first(mut entries: Vec<(std::time::SystemTime, PathBuf)>, max: usize) -> Vec<PathBuf> {
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.into_iter().take(max).map(|(_, p)| p).collect()
+}
+
 /// Parsed metadata for every readable session file in `dir`.
 pub fn scan_meta(dir: &Path) -> Vec<SessionMeta> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
-    for e in rd.flatten().take(MAX_FILES) {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("json") {
-            continue;
-        }
+    let entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                return None;
+            }
+            let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    for p in newest_first(entries, MAX_FILES) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
         let Some(sid) = v.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
@@ -158,35 +171,80 @@ fn is_claude_cmd(cmd: &str) -> bool {
     super::control::is_killable_agent_cmd("", cmd) && (cmd.contains("claude") || cmd.contains("Claude"))
 }
 
-/// Resolve a live PID for `meta`: returns `meta.pid` when it is alive in `rss`, otherwise
-/// searches `cmds` for a live Claude process whose command line contains `meta.id` or `meta.cwd`.
-pub fn resolve_live_pid(meta: &SessionMeta, cmds: &[(u32, String)], rss: &HashMap<u32, u32>) -> u32 {
-    if meta.pid > 1 && rss.contains_key(&meta.pid) {
+/// True when `cmd` contains `cwd` as a whole path token (optionally after `--flag=` and quotes,
+/// ignoring a trailing slash). Substring matches such as `/a/repo` in `/a/repo-two` do not count.
+fn cmd_has_cwd_token(cmd: &str, cwd: &str) -> bool {
+    let want = cwd.trim_end_matches('/');
+    if want.is_empty() {
+        return false;
+    }
+    cmd.split_whitespace().any(|tok| {
+        let tok = tok.split_once('=').map_or(tok, |(_, v)| v);
+        tok.trim_matches(|c| c == '"' || c == '\'').trim_end_matches('/') == want
+    })
+}
+
+fn is_live_claude(pid: u32, cmds: &[(u32, String)], rss: &HashMap<u32, u32>) -> bool {
+    pid > 1 && rss.contains_key(&pid) && cmds.iter().any(|(p, cmd)| *p == pid && is_claude_cmd(cmd))
+}
+
+/// Like `resolve_live_pid`, but never returns a pid in `claimed`.
+fn resolve_live_pid_excluding(
+    meta: &SessionMeta,
+    cmds: &[(u32, String)],
+    rss: &HashMap<u32, u32>,
+    claimed: &HashSet<u32>,
+) -> u32 {
+    let usable = |pid: u32| !claimed.contains(&pid) && is_live_claude(pid, cmds, rss);
+    if usable(meta.pid) {
         return meta.pid;
     }
     if !meta.id.is_empty() {
-        if let Some((pid, _)) = cmds
-            .iter()
-            .find(|(pid, cmd)| *pid > 1 && rss.contains_key(pid) && is_claude_cmd(cmd) && cmd.contains(&meta.id))
-        {
+        if let Some((pid, _)) = cmds.iter().find(|(pid, cmd)| usable(*pid) && cmd.contains(&meta.id)) {
             return *pid;
         }
     }
-    if let Some(cwd) = meta.cwd.as_deref().filter(|c| c.len() > 1) {
-        if let Some((pid, _)) = cmds
-            .iter()
-            .find(|(pid, cmd)| *pid > 1 && rss.contains_key(pid) && is_claude_cmd(cmd) && cmd.contains(cwd))
-        {
+    if let Some(cwd) = meta.cwd.as_deref().filter(|c| c.len() > 1 && !c.trim_end_matches('/').is_empty()) {
+        if let Some((pid, _)) = cmds.iter().find(|(pid, cmd)| usable(*pid) && cmd_has_cwd_token(cmd, cwd)) {
             return *pid;
         }
     }
     0
 }
 
+/// Resolve a live PID for `meta`: returns `meta.pid` when it is alive in `rss` and its command line
+/// is a Claude process (guards against pid reuse), otherwise searches `cmds` for a live Claude
+/// process whose command line contains `meta.id` or the exact `meta.cwd` path token.
+pub fn resolve_live_pid(meta: &SessionMeta, cmds: &[(u32, String)], rss: &HashMap<u32, u32>) -> u32 {
+    resolve_live_pid_excluding(meta, cmds, rss, &HashSet::new())
+}
+
+/// Assign a live pid to each meta (0 = none) so that no pid is mapped to two sessions.
+/// Direct pid matches are claimed first (earlier metas win); fallbacks only use unclaimed pids.
+fn assign_pids(metas: &[SessionMeta], cmds: &[(u32, String)], rss: &HashMap<u32, u32>) -> Vec<u32> {
+    let mut claimed = HashSet::new();
+    let mut out = vec![0u32; metas.len()];
+    for (i, m) in metas.iter().enumerate() {
+        if is_live_claude(m.pid, cmds, rss) && claimed.insert(m.pid) {
+            out[i] = m.pid;
+        }
+    }
+    for (i, m) in metas.iter().enumerate() {
+        if out[i] == 0 {
+            let pid = resolve_live_pid_excluding(m, cmds, rss, &claimed);
+            if pid != 0 {
+                claimed.insert(pid);
+                out[i] = pid;
+            }
+        }
+    }
+    out
+}
+
 pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
     let dir = sessions_dir();
     std::thread::Builder::new().name("sessions".into()).spawn(move || {
-        let mut seen_live: HashMap<u32, String> = HashMap::new();
+        let mut seen_live: HashMap<String, u32> = HashMap::new();
         loop {
             let metas = scan_meta(&dir);
             if !metas.is_empty() || !seen_live.is_empty() {
@@ -200,9 +258,9 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
                         let ps_text = String::from_utf8_lossy(&out.stdout);
                         let rss = rss_by_pid(&ps_text);
                         let cmds = parse_ps_commands(&ps_text);
-                        for meta in metas {
+                        let pids = assign_pids(&metas, &cmds, &rss);
+                        for (meta, pid) in metas.into_iter().zip(pids) {
                             let id = format!("cc:{}", meta.id);
-                            let pid = resolve_live_pid(&meta, &cmds, &rss);
                             if pid > 1 && rss.contains_key(&pid) {
                                 let rss_mb = rss[&pid];
                                 if tx
@@ -241,7 +299,7 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
                                 {
                                     return;
                                 }
-                                seen_live.insert(pid, id);
+                                seen_live.insert(id, pid);
                             } else if pid == 0
                                 && !meta.entrypoint.is_empty()
                                 && tx
@@ -255,13 +313,13 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
                             }
                         }
 
-                        let gone: Vec<(u32, String)> = seen_live
+                        let gone: Vec<String> = seen_live
                             .iter()
-                            .filter(|(pid, _)| !rss.contains_key(pid))
-                            .map(|(pid, id)| (*pid, id.clone()))
+                            .filter(|(_, pid)| !rss.contains_key(pid))
+                            .map(|(id, _)| id.clone())
                             .collect();
-                        for (pid, id) in gone {
-                            seen_live.remove(&pid);
+                        for id in gone {
+                            seen_live.remove(&id);
                             if tx.send(Event::now(SourceKind::ClaudeHook, EventKind::Gone { id })).is_err() {
                                 return;
                             }
@@ -394,5 +452,43 @@ mod tests {
         let mut rss_with_1 = non_claude_rss;
         rss_with_1.insert(1, 500);
         assert_eq!(resolve_live_pid(&init_pid, &non_claude_cmds, &rss_with_1), 0);
+    }
+
+    #[test]
+    fn newest_first_keeps_most_recent() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let e: Vec<_> = (0..5u64).map(|i| (UNIX_EPOCH + Duration::from_secs(i), PathBuf::from(format!("{i}.json")))).collect();
+        assert_eq!(newest_first(e, 2), vec![PathBuf::from("4.json"), PathBuf::from("3.json")]);
+    }
+
+    #[test]
+    fn cwd_token_is_exact() {
+        assert!(cmd_has_cwd_token("claude --cwd /a/repo", "/a/repo"));
+        assert!(cmd_has_cwd_token("claude --cwd=/a/repo/", "/a/repo"));
+        assert!(!cmd_has_cwd_token("claude --cwd /a/repo-two", "/a/repo"));
+        assert!(!cmd_has_cwd_token("claude /a/repo/sub", "/a/repo"));
+        assert!(!cmd_has_cwd_token("claude /", "/"));
+    }
+
+    #[test]
+    fn reused_pid_with_non_claude_cmd_rejected() {
+        let ps = "  300     1  1024 /usr/bin/vim notes.txt\n";
+        let rss = rss_by_pid(ps);
+        let cmds = parse_ps_commands(ps);
+        let m = SessionMeta { id: "s".into(), pid: 300, entrypoint: "cli".into(), cwd: None };
+        assert_eq!(resolve_live_pid(&m, &cmds, &rss), 0);
+    }
+
+    #[test]
+    fn one_pid_never_maps_to_two_sessions() {
+        let ps = "  400     1  2048 /opt/homebrew/bin/claude --cwd /w/proj\n";
+        let rss = rss_by_pid(ps);
+        let cmds = parse_ps_commands(ps);
+        let a = SessionMeta { id: "a".into(), pid: 0, entrypoint: "cli".into(), cwd: Some("/w/proj".into()) };
+        let b = SessionMeta { id: "b".into(), pid: 0, entrypoint: "cli".into(), cwd: Some("/w/proj".into()) };
+        assert_eq!(assign_pids(&[a.clone(), b.clone()], &cmds, &rss), vec![400, 0]);
+        // direct pid owner beats an earlier cwd-fallback claimant
+        let c = SessionMeta { id: "c".into(), pid: 400, ..b };
+        assert_eq!(assign_pids(&[a, c], &cmds, &rss), vec![0, 400]);
     }
 }

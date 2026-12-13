@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { officePayload, sessionSnapshot, usageLimitSnapshot } from "../src/integrations/opencode-protocol.mjs"
+import { freshSnapshot, officePayload, sessionSnapshot, usageLimitSnapshot } from "../src/integrations/opencode-protocol.mjs"
 
 test("OpenCode session snapshots make current root and child sessions visible without private fields", () => {
   const payloads = sessionSnapshot([
@@ -9,11 +9,11 @@ test("OpenCode session snapshots make current root and child sessions visible wi
   ], 100_000)
 
   assert.deepEqual(payloads, [
-    { event: "session.created", session_id: "root-1", agent: "team-lead", model: "local/coder" },
-    { event: "session.execution.started", session_id: "root-1", agent: "team-lead", model: "local/coder", phase: "planning" },
-    { event: "session.created", session_id: "child-1", parent_session_id: "root-1", agent: "architect" },
+    { event: "session.created", session_id: "root-1", cwd: "/private/project", agent: "team-lead", model: "local/coder" },
+    { event: "session.execution.started", session_id: "root-1", cwd: "/private/project", agent: "team-lead", model: "local/coder", phase: "planning" },
+    { event: "session.created", session_id: "child-1", cwd: "/private/project", parent_session_id: "root-1", agent: "architect" },
   ])
-  assert.doesNotMatch(JSON.stringify(payloads), /PRIVATE_|directory|\/private\/project/)
+  assert.doesNotMatch(JSON.stringify(payloads), /PRIVATE_|"directory"/)
 })
 
 test("OpenCode tool events export the tool name but omit tool input and content", () => {
@@ -36,6 +36,9 @@ test("OpenCode tool events export the tool name but omit tool input and content"
     tool_name: "write",
   })
   assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_(SOURCE|PROMPT)|\/work\/project|cwd/)
+
+  const withCwd = officePayload(event, { cwd: "/work/project", agent: "local-coder" })
+  assert.equal(withCwd.cwd, "/work/project")
 })
 
 test("OpenCode usage event exports only cumulative token and cost fields", () => {
@@ -118,4 +121,39 @@ test("OpenCode usage limits keep only bounded meters and omit workspace identity
     monthly: { percent: 20, limited: false, resets_at_ms: 1_800_200_000_000 },
   })
   assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_|\/private\/project|usageURL/)
+})
+
+test("sessionSnapshot falls back to cwd argument and prefers session.directory", () => {
+  const payloads = sessionSnapshot([
+    { id: "a", directory: "/own/dir", time: { updated: 100_000 } },
+    { id: "b", time: { updated: 100_000 } },
+  ], 100_000, 120_000, { cwd: "/fallback" })
+  const created = payloads.filter((p) => p.event === "session.created")
+  assert.equal(created[0].cwd, "/own/dir")
+  assert.equal(created[1].cwd, "/fallback")
+})
+
+test("sessionSnapshot drops sessions outside the recency window and caps at 30", () => {
+  const now = 10_000_000
+  const stale = { id: "old", time: { updated: now - 31 * 60_000 } }
+  const fresh = { id: "new", time: { updated: now - 10 * 60_000 } }
+  const noTime = { id: "none" }
+  const out = sessionSnapshot([stale, fresh, noTime], now)
+  assert.deepEqual(out.map((p) => p.session_id), ["new"])
+  assert.deepEqual(sessionSnapshot([stale], now, 120_000, { recentWindowMs: 60 * 60_000 }).map((p) => p.session_id), ["old"])
+  const many = Array.from({ length: 40 }, (_, i) => ({ id: `s${i}`, time: { updated: now } }))
+  assert.equal(sessionSnapshot(many, now).filter((p) => p.event === "session.created").length, 30)
+})
+
+test("freshSnapshot announces each session once and respects removals", () => {
+  const now = 1_000_000
+  const sessions = [{ id: "x", time: { updated: now } }, { id: "y", time: { updated: now - 5 * 60_000 } }]
+  const announced = new Set(["x"])
+  const first = freshSnapshot(sessions, announced, { now, cwd: "/w" })
+  assert.deepEqual(first, [{ event: "session.created", session_id: "y", cwd: "/w" }])
+  assert.ok(announced.has("y"))
+  assert.deepEqual(freshSnapshot(sessions, announced, { now }), [])
+  announced.delete("x")
+  const again = freshSnapshot(sessions, announced, { now })
+  assert.deepEqual(again.map((p) => p.event), ["session.created", "session.execution.started"])
 })

@@ -7,8 +7,10 @@ pub mod agy_guard;
 pub mod agy_router;
 pub mod agy_swarm;
 pub mod claude_transcripts;
+pub mod codex_transcripts;
 pub mod control;
 pub mod hook_socket;
+pub mod ollama;
 pub mod reports;
 pub mod rosso;
 pub mod sessions;
@@ -40,6 +42,16 @@ pub fn spawn_all(cfg: &Config, tx: Sender<Event>) -> Option<hook_socket::SocketG
     }
     if let Err(e) = sessions::spawn(cfg, tx.clone()) {
         source_alert(&tx, SourceKind::ClaudeHook, "sessions", format!("session metadata watcher failed: {e}"));
+    }
+    if cfg.codex.enabled {
+        if let Err(e) = codex_transcripts::spawn(cfg, tx.clone()) {
+            source_alert(&tx, SourceKind::CodexTranscript, "codex", format!("codex tailer failed: {e}"));
+        }
+    }
+    if cfg.ollama.enabled {
+        if let Err(e) = ollama::spawn(cfg, tx.clone()) {
+            source_alert(&tx, SourceKind::Ollama, "ollama", format!("ollama poller failed: {e}"));
+        }
     }
     guard
 }

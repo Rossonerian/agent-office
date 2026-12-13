@@ -9,6 +9,8 @@ pub fn now_ms() -> u64 {
 }
 
 /// Runtime dir for the hook socket / IPC descriptor: $TMPDIR/agent-office-<uid>/ (0700 on Unix).
+/// On Unix the default location is verified (not a symlink, owned by us, no group/other access);
+/// if it is not, `$XDG_RUNTIME_DIR/agent-office` or a dir under the user cache dir is used instead.
 pub fn runtime_dir() -> PathBuf {
     if let Ok(p) = std::env::var("OFFICE_RUNTIME_DIR") {
         if !p.is_empty() {
@@ -25,7 +27,48 @@ pub fn runtime_dir() -> PathBuf {
         .map(|s| sanitize_id(&s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "u".into());
-    std::env::temp_dir().join(format!("agent-office-{uid}"))
+    let primary = std::env::temp_dir().join(format!("agent-office-{uid}"));
+    #[cfg(unix)]
+    {
+        if private_dir_ok(&primary) {
+            return primary;
+        }
+        let mut fallbacks = Vec::new();
+        if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
+            fallbacks.push(PathBuf::from(x).join("agent-office"));
+        }
+        if let Some(c) = dirs::cache_dir() {
+            fallbacks.push(c.join("agent-office").join("run"));
+        }
+        if let Some(f) = fallbacks.iter().find(|f| private_dir_ok(f)) {
+            return f.clone();
+        }
+        if let Some(f) = fallbacks.pop() {
+            return f;
+        }
+    }
+    primary
+}
+
+/// Unix: true if `p` is absent (it will be created 0700) or is a real directory owned by the
+/// effective uid with no group/other access (a loose mode on our own dir is fixed with chmod 0700).
+#[cfg(unix)]
+fn private_dir_ok(p: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return false;
+    }
+    if meta.mode() & 0o077 != 0 {
+        if std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
+        return std::fs::symlink_metadata(p).map(|m| m.mode() & 0o077 == 0).unwrap_or(false);
+    }
+    true
 }
 
 /// Unix socket the TUI listens on; office-hook writes one JSON line per hook event.
@@ -98,6 +141,12 @@ pub fn ensure_runtime_dir() -> std::io::Result<PathBuf> {
     {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        if !private_dir_ok(&dir) || std::fs::symlink_metadata(&dir).is_err() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("runtime dir {} is not a private directory owned by this user", dir.display()),
+            ));
+        }
     }
     #[cfg(not(unix))]
     {
@@ -282,6 +331,28 @@ mod tests {
         // Deduplicated
         let unique: std::collections::HashSet<&PathBuf> = dirs.iter().collect();
         assert_eq!(unique.len(), dirs.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_ok_checks_symlink_mode_and_fixes_loose_perms() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = test_dir("private");
+        let missing = base.join("missing");
+        assert!(private_dir_ok(&missing));
+        let loose = base.join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir_ok(&loose));
+        let mode = std::fs::metadata(&loose).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&loose, &link).unwrap();
+        assert!(!private_dir_ok(&link));
+        let file = base.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!private_dir_ok(&file));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn test_dir(tag: &str) -> PathBuf {

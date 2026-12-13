@@ -232,6 +232,9 @@ pub fn kind_color(k: AgentKind) -> Color {
         AgentKind::ClaudeSub => Color::Rgb(0xF2, 0xB1, 0x34), // amber
         AgentKind::OpenCode => Color::Rgb(0x61, 0xA9, 0xF5), // blue
         AgentKind::OpenCodeSub => Color::Rgb(0x8D, 0xC8, 0xFF), // light blue
+        AgentKind::Codex => Color::Rgb(0x10, 0xA3, 0x7F),     // green
+        AgentKind::CodexSub => Color::Rgb(0x6F, 0xD9, 0xB8),  // light green
+        AgentKind::Ollama => Color::Rgb(0xF0, 0xE6, 0xD2),    // warm white
         AgentKind::Agy => Color::Rgb(0x2F, 0xB3, 0xA8),       // teal
         AgentKind::Other => Color::Gray,
     }
@@ -272,6 +275,9 @@ pub fn kind_counts(scene: &Scene) -> (usize, usize, usize, usize) {
             AgentKind::ClaudeSub => c.1 += 1,
             AgentKind::OpenCode => c.0 += 1,
             AgentKind::OpenCodeSub => c.1 += 1,
+            AgentKind::Codex => c.0 += 1,
+            AgentKind::CodexSub => c.1 += 1,
+            AgentKind::Ollama => c.3 += 1,
             AgentKind::Agy => c.2 += 1,
             AgentKind::Other => c.3 += 1,
         }

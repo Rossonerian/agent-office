@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 const MAX_STDIN: u64 = 1 << 20;
 const TOTAL_BUDGET: Duration = Duration::from_millis(280);
-const STDIN_TIMEOUT: Duration = Duration::from_millis(150);
+// read_to_end returns as soon as the writer closes stdin, so this only costs time when stdin stays open.
+const STDIN_TIMEOUT: Duration = Duration::from_millis(1000);
 const SEND_CAP: Duration = Duration::from_millis(120);
 const STALE_DECISION_AGE: Duration = Duration::from_secs(3600);
 
@@ -85,15 +86,27 @@ fn is_ask_user_question(question_flag: bool, hook_event: Option<&str>, payload: 
     is_pre_tool_use && payload.get("tool_name").and_then(|v| v.as_str()) == Some("AskUserQuestion")
 }
 
+/// Wait for a decision only when the payload identifies a session (and, for permission, a tool).
+/// A timed-out/garbled stdin yields a Null payload: nobody could answer, so fall back to Claude's prompt.
+fn can_wait_for_decision(payload: &Value, permission: bool) -> bool {
+    let nonempty = |k: &str| payload.get(k).and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
+    nonempty("session_id") && (!permission || nonempty("tool_name"))
+}
+
 fn run() {
-    let start = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("office-hook {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let permission = args.iter().any(|a| a == "--permission");
     let question_flag = args.iter().any(|a| a == "--question");
     let hook_event = args.iter().position(|a| a == "--hook-event").and_then(|i| args.get(i + 1)).cloned();
     let source_arg = args.iter().position(|a| a == "--source").and_then(|i| args.get(i + 1)).cloned();
 
     let raw = read_stdin(STDIN_TIMEOUT).unwrap_or_default();
+    // The send budget starts after stdin so a slow writer does not drop the event.
+    let start = Instant::now();
     let payload: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(_) if raw.is_empty() || raw.len() as u64 >= MAX_STDIN => Value::Null,
@@ -104,7 +117,9 @@ fn run() {
         .or_else(|| std::env::var("OFFICE_SOURCE").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "claude".into());
 
-    let question = !permission && is_ask_user_question(question_flag, hook_event.as_deref(), &payload);
+    let waitable = can_wait_for_decision(&payload, permission);
+    let question = waitable && !permission && is_ask_user_question(question_flag, hook_event.as_deref(), &payload);
+    let permission = permission && waitable;
 
     let mut line = json!({ "source": source, "payload": payload, "ts": paths::now_ms() });
     if let Some(e) = &hook_event {
@@ -265,6 +280,16 @@ fn question_decision_json(questions: Value, answers: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decision_wait_requires_session_and_tool() {
+        assert!(!can_wait_for_decision(&Value::Null, true));
+        assert!(!can_wait_for_decision(&json!({}), false));
+        assert!(!can_wait_for_decision(&json!({ "session_id": "" , "tool_name": "Bash" }), true));
+        assert!(!can_wait_for_decision(&json!({ "session_id": "s" }), true));
+        assert!(can_wait_for_decision(&json!({ "session_id": "s" }), false));
+        assert!(can_wait_for_decision(&json!({ "session_id": "s", "tool_name": "Bash" }), true));
+    }
+
     #[test]
     fn decision_shapes() {
         let a = decision_json(true);

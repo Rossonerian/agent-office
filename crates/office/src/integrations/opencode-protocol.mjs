@@ -20,6 +20,8 @@ export function officePayload(event, meta = {}) {
   const parent = text(meta.parentID ?? data.parentID)
   const agent = text(meta.agent)
   const model = text(meta.model)
+  const cwd = text(meta.cwd)
+  if (cwd) out.cwd = cwd
   if (session) out.session_id = session
   if (parent) out.parent_session_id = parent
   if (agent) out.agent = agent
@@ -48,15 +50,23 @@ export function officePayload(event, meta = {}) {
 }
 
 // A bounded, metadata-only snapshot closes the gap left by OpenCode's non-replaying event stream.
-// Recent sessions are shown as planning; older ones are registered as idle until live events arrive.
-export function sessionSnapshot(sessions, now = Date.now(), activeWindowMs = 120_000) {
+// Only sessions updated within `recentWindowMs` are listed (max 30). Very recent ones are shown as
+// planning; older ones are registered as idle until live events arrive.
+export function sessionSnapshot(sessions, now = Date.now(), activeWindowMs = 120_000, opts = {}) {
   if (!Array.isArray(sessions)) return []
+  const recentWindowMs = opts?.recentWindowMs ?? 30 * 60_000
   const out = []
-  for (const session of sessions.slice(0, 30)) {
+  let kept = 0
+  for (const session of sessions) {
+    if (kept >= 30) break
     const id = text(session?.id)
     if (!id) continue
+    const updated = session?.time?.updated
+    if (typeof updated !== "number" || updated > now + 30_000 || now - updated > recentWindowMs) continue
+    kept += 1
     const meta = Object.fromEntries(Object.entries({
       session_id: id,
+      cwd: text(session.directory) ?? text(opts?.cwd),
       parent_session_id: text(session.parentID),
       agent: text(session.agent),
       model: typeof session.model === "string"
@@ -66,12 +76,20 @@ export function sessionSnapshot(sessions, now = Date.now(), activeWindowMs = 120
           : undefined,
     }).filter(([, value]) => value !== undefined))
     out.push({ event: "session.created", ...meta })
-    const updated = session?.time?.updated
-    if (typeof updated === "number" && updated <= now + 30_000 && now - updated <= activeWindowMs) {
+    if (now - updated <= activeWindowMs) {
       out.push({ event: "session.execution.started", ...meta, phase: "planning" })
     }
   }
   return out
+}
+
+// Snapshot only sessions not yet announced; records the announced IDs in the `announced` Set.
+export function freshSnapshot(sessions, announced, opts = {}) {
+  if (!Array.isArray(sessions)) return []
+  const unseen = announced ? sessions.filter((s) => { const id = text(s?.id); return id && !announced.has(id) }) : sessions
+  const payloads = sessionSnapshot(unseen, opts.now ?? Date.now(), opts.activeWindowMs ?? 120_000, opts)
+  if (announced) for (const p of payloads) if (p.session_id) announced.add(p.session_id)
+  return payloads
 }
 
 // Keep only public quota fields; workspace names, IDs, model names, and API URLs stay local.

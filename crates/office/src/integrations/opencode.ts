@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin"
 import { spawn } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { officePayload, sessionSnapshot, usageLimitSnapshot } from "./agent-office-protocol.mjs"
+import { freshSnapshot, officePayload, usageLimitSnapshot } from "./agent-office-protocol.mjs"
 
 const OFFICE_HOOK = __OFFICE_HOOK_JSON__
 const TYPES = [
@@ -41,6 +41,8 @@ function runJsonCommand(command, args) {
   })
 }
 
+let workingUsageCommand
+
 async function readUsageLimits() {
   const candidates = [
     process.env.OPENCODE_CLI_PATH,
@@ -49,9 +51,14 @@ async function readUsageLimits() {
     "opencode-cli",
     "opencode",
   ].filter(Boolean)
-  for (const command of [...new Set(candidates)]) {
-    try { return await runJsonCommand(command, ["api", "GET", "/api/experimental/usage/limits"]) }
-    catch { /* Try the next installed OpenCode CLI location. */ }
+  const ordered = [...new Set(workingUsageCommand ? [workingUsageCommand, ...candidates] : candidates)]
+  for (const command of ordered) {
+    try {
+      const result = await runJsonCommand(command, ["api", "GET", "/api/experimental/usage/limits"])
+      workingUsageCommand = command
+      return result
+    }
+    catch { if (command === workingUsageCommand) workingUsageCommand = undefined /* Try the next installed OpenCode CLI location. */ }
   }
   return undefined
 }
@@ -62,12 +69,14 @@ export const AgentOffice = Plugin.define({
     const metadata = new Map()
     const toolByCall = new Map()
     const children = new Set()
+    const announced = new Set()
     const abort = new AbortController()
     let closed = false
     let snapshotBusy = false
 
     function send(payload) {
       if (closed || !payload) return
+      if (children.size >= 16) return // best-effort telemetry: drop under bursts
       let child
       try {
         child = spawn(OFFICE_HOOK, ["--source", "opencode", "--hook-event", payload.event], {
@@ -91,10 +100,12 @@ export const AgentOffice = Plugin.define({
       if (!meta && event.type === "session.created") {
         try {
           const session = await ctx.session.get({ sessionID: id })
-          meta = { parentID: session.parentID, agent: session.agent, model: modelName(session.model) }
+          meta = { parentID: session.parentID, agent: session.agent, model: modelName(session.model), cwd: session.directory }
         } catch { meta = {} }
       }
       meta ??= {}
+      if (event.type === "session.created") announced.add(id)
+      if (event.type === "session.deleted") announced.delete(id)
       if (event.type === "session.created") {
         meta = { ...meta, parentID: data.parentID ?? meta.parentID, agent: data.agent ?? meta.agent, model: modelName(data.model) ?? meta.model }
       }
@@ -103,6 +114,7 @@ export const AgentOffice = Plugin.define({
       }
       if (event.type === "session.agent.selected") meta = { ...meta, agent: data.agent ?? meta.agent }
       if (event.type === "session.model.selected") meta = { ...meta, model: modelName(data.model) ?? meta.model }
+      meta.cwd ??= ctx.location.directory
       metadata.set(id, meta)
 
       if (event.type === "session.tool.input.started" && typeof data.id === "string" && typeof data.name === "string") toolByCall.set(data.id, data.name)
@@ -119,7 +131,10 @@ export const AgentOffice = Plugin.define({
       try {
         const page = await ctx.session.list({ directory: ctx.location.directory, limit: 30 })
         const sessions = Array.isArray(page) ? page : page.items ?? page.sessions ?? page.data ?? []
-        for (const payload of sessionSnapshot(sessions)) send(payload)
+        for (const payload of freshSnapshot(sessions, announced, { cwd: ctx.location.directory })) {
+          if (payload.event === "session.created" && payload.cwd && !metadata.has(payload.session_id)) metadata.set(payload.session_id, { cwd: payload.cwd })
+          send(payload)
+        }
       } catch {
         // Snapshot reconciliation is best-effort; the live event stream remains independent.
       } finally {
@@ -148,6 +163,7 @@ export const AgentOffice = Plugin.define({
       children.clear()
       metadata.clear()
       toolByCall.clear()
+      announced.clear()
       }
     }
     void consume()

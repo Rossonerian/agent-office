@@ -15,6 +15,12 @@ pub enum SourceKind {
     AgyHook,
     /// OpenCode server plugin events (via office-hook over the local socket).
     OpenCodeHook,
+    /// Codex rollout transcript tail (~/.codex/sessions).
+    CodexTranscript,
+    /// Local Ollama server poll (/api/ps).
+    Ollama,
+    /// Generic hook protocol (any other `source` name).
+    GenericHook,
     /// agy-route: process scan, lock files, audit log, dry-run capacity.
     AgyRouter,
     /// ROSSO job logbook / mailroom tail.

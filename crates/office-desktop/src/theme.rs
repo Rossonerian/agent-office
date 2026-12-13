@@ -410,6 +410,9 @@ pub fn kind_badge_color(kind: AgentKind) -> Color32 {
         AgentKind::ClaudeSub => Color32::from_rgb(0xF2, 0xB1, 0x34),
         AgentKind::OpenCode => Color32::from_rgb(0x63, 0x8B, 0xFF),
         AgentKind::OpenCodeSub => Color32::from_rgb(0xA8, 0x75, 0xE8),
+        AgentKind::Codex => Color32::from_rgb(0x10, 0xA3, 0x7F),
+        AgentKind::CodexSub => Color32::from_rgb(0x6F, 0xD9, 0xB8),
+        AgentKind::Ollama => Color32::from_rgb(0xF0, 0xE6, 0xD2),
         AgentKind::Agy => Color32::from_rgb(0x2E, 0xC4, 0xB6),
         AgentKind::Other => Color32::from_rgb(0x9A, 0xA0, 0xA6),
     }

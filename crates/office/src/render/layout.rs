@@ -208,7 +208,7 @@ fn session_of<'a>(scene: &'a Scene, a: &'a Agent) -> Option<&'a AgentId> {
     for _ in 0..8 {
         let Some(p) = &cur.parent else { return None };
         let pa = scene.agents.get(p)?;
-        if matches!(pa.kind, AgentKind::Claude | AgentKind::OpenCode) && pa.parent.is_none() {
+        if matches!(pa.kind, AgentKind::Claude | AgentKind::OpenCode | AgentKind::Codex) && pa.parent.is_none() {
             return Some(&pa.id);
         }
         cur = pa;
@@ -248,12 +248,12 @@ pub fn groups_filtered(scene: &Scene, hidden: &HashSet<String>) -> Vec<(AgentId,
     let sessions: Vec<&Agent> = agents
         .iter()
         .copied()
-        .filter(|a| matches!(a.kind, AgentKind::Claude | AgentKind::OpenCode) && a.parent.is_none())
+        .filter(|a| matches!(a.kind, AgentKind::Claude | AgentKind::OpenCode | AgentKind::Codex) && a.parent.is_none())
         .collect();
     let mut members: Vec<(AgentId, Vec<AgentId>)> = sessions.iter().map(|s| (s.id.clone(), vec![s.id.clone()])).collect();
     let mut lab = Vec::new();
     for a in &agents {
-        if matches!(a.kind, AgentKind::Claude | AgentKind::OpenCode) && a.parent.is_none() {
+        if matches!(a.kind, AgentKind::Claude | AgentKind::OpenCode | AgentKind::Codex) && a.parent.is_none() {
             continue;
         }
         let mut host = session_of(scene, a).cloned();
