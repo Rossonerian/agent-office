@@ -1,6 +1,33 @@
-# office_mode v2.0.0 Release Notes
+# office_mode Release Notes
 
 Pixel-art native desktop studio (`office-desktop`) and terminal office (`office` / `office_mode`) for your AI coding agents (**Claude Code**, **Antigravity**, and **OpenCode**).
+
+## v2.1.0
+
+> **Local-Only Release Policy:** `v2.1.0` is a local-only workspace release. `packaging/homebrew/office_mode.rb` and `packaging/scoop/office_mode.json` version numbers, archive URLs, and SHA-256 hashes are intentionally kept at `2.0.0` until a tagged GitHub release is published.
+
+### Highlights in v2.1.0
+
+- **Any-Terminal Engine & Global Flags:**
+  - Automatic capability detection (`TermCaps`) across truecolor, 256-color, 16-color, monochrome, Unicode/ASCII, `tmux`, GNU `screen`, and `TERM=dumb`, with `AtomicBool`-gated teardown so inactive Kitty/sync/tmux sequences are never emitted.
+  - Global flags accepted before or after subcommands: `--text` (full text-mode dashboard parity with agent states, `#pos` queue line, cat/peer interactions, alerts/approvals, and cost/router summary), `--ascii`, `--color=<auto|truecolor|256|16|mono>`, and `--reduced-motion` (also configurable via `[terminal]` in `config.toml`).
+  - Safe `40×12` small-pane layout without panics.
+- **Onboarding, Diagnostics & Safe Legacy Cleanup (`office setup`, `doctor`, `cleanup-legacy`):**
+  - `office setup [--yes] [--permission]`: interactive onboarding (or dry-run summary in non-TTY without `--yes`) that wires Claude Code, Antigravity, and optional OpenCode hooks with per-tool error isolation and checks Codex/Ollama/ROSSO readiness.
+  - `office doctor`: reports `TermCaps`, `OFFICE_CONFIG_DIR` validation status, hooks, socket, themes, desktop, audio, outfits, whiteboard, router, and ROSSO/source health.
+  - `office cleanup-legacy [--apply]`: dry-run by default; audits legacy `office` binaries in user directories while exempting the active executable's canonical directory, Homebrew Cellar (`*/Cellar/office_mode/*`), referenced hook binaries, symlinks to active installs, and `pixtuoid*` binaries.
+  - Hardened `OFFICE_CONFIG_DIR` (validated absolute, non-symlink, euid-owned, non-group/world-writable with warning fallback), ROSSO doc canonical containment, and fail-closed `hook_socket` binding.
+- **A1 Liveliness, Queue Visuals, Cat Interactions & State Animations:**
+  - Queued agents line up from the door to the lobby bench and water cooler (`#pos` queue badge) with varied queue activities (`LineWait`, `CheckWatch`, `ReadDoc`, `SipCoffee`, `Fidget`).
+  - Expanded office cat behaviors (`SleepKeyboard`, `PlayChase`, `Petted`) and peer interactions (`Chat`, `HighFive` with spark).
+  - Tool-specific work animations (`TypeCode`, `Edit`, `Read`, `Search`, `RunTests`), error smoke puffs, stale cobweb/dust desk overlays with dimmed poses (`>420s`), day/dusk/night lighting with extra plants and standing lamps, and deterministic phase freezing under `--reduced-motion`.
+- **Desktop Redesign (`office-desktop`):**
+  - Minimal TUI-aligned **Office** default UI theme (`UiTheme::Office`) alongside **Linear Obsidian** and **Catppuccin** (`Mocha`, `Macchiato`, `Frappe`, `Latte`).
+  - Single full-bleed primary `Office` canvas with a collapsible, resizable right sidebar containing 5 persisted `CollapsingHeader` sections (`Agents & Queue`, `Activity & Logs`, `Usage & Budget`, `Board & Teams`, `Settings & Customize`) and a collapsible bottom status strip (`[desktop_layout]`).
+  - Empty-office onboarding overlay with in-app **Start Demo** toggle (render-only synthetic overlay that never respawns live sources), throttled repaint cadence (`<=150ms`), and fixed `rosso-auto:` report source filtering.
+- **Installer & Packaging Hardening:**
+  - `scripts/install.sh` and `scripts/install.ps1` validate `PREFIX`/`HOME`/`$InstallDir` against drive roots, relative paths, `..`, and symlinks before any filesystem mutation, enforce strict semver regex on `--version`/`$Version`, use exact `SHA256SUMS.txt` matching, and perform atomic backup-and-swap for `assets` and `Agent Office.app`.
+  - Updated `packaging/macos/Info.plist` to `2.1.0` and `packaging/homebrew/office_mode.rb` caveats to `office setup` / `office doctor`.
 
 ## What's New in v2.0.0
 

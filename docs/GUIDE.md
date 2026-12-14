@@ -1,4 +1,4 @@
-# agent-office user guide
+# office_mode user guide
 
 A short, friendly tour. Press `?` in the office any time for the key list.
 
@@ -9,13 +9,13 @@ The office is a tiny pixel-art building where your AI agents work.
 - **Each Claude Code session gets its own coloured floor** (a "zone") with a nameplate on top. The
   main agent sits at the desk pod, its helper subagents sit at the extra desks.
 - **agy calls** (Antigravity helpers started through the router) show up as interns and, while
-  waiting for a free slot, queue by the door.
-- **You are the CEO**, in the corner office at the top right. The office cat wanders the aisles.
+  waiting for a free slot, queue from the door through the lobby bench to the water cooler (`#pos` badge) checking watches, reading docs, sipping coffee, or fidgeting.
+- **You are the CEO**, in the corner office at the top right. The office cat wanders the aisles, naps on keyboards, chases, and gets petted.
 - The **sidebar** (toggle with `s`) lists every agent, a router gauge (free RAM, slots) and the
   alerts feed.
 
-An agent's pose tells you what it is doing: typing, reading, running a command, thinking, or
-waiting for you. The small icon above its head says the same (`!` needs you, `?` question,
+An agent's pose tells you what it is doing: typing, editing, reading, searching, running tests, thinking, or
+waiting for you—plus peer chats and high-fives, error smoke puffs, cobweb/dimmed desks when stale (`>420s`), and day/dusk/night lighting. The small icon above its head says the same (`!` needs you, `?` question,
 `…` thinking, `✓` done).
 
 ## Who is who (ROSSO titles)
@@ -27,6 +27,7 @@ If you use ROSSO, agents carry company titles instead of raw model names:
 | Chief of Staff | your main Claude session: opens jobs, dispatches, arbitrates |
 | Design Engineer | multi-file design and plans |
 | Technician | makes the actual edits |
+| `worker-med` | Senior Technician (medium-tier implementation edits) |
 | Chief Inspector | reviews the changes |
 | Test Inspector | runs checks and gives a PASS / FAIL verdict |
 | Records Clerk | writes commit messages |
@@ -52,7 +53,7 @@ each session its own floor colour, so you can follow who belongs where.
   agent's; press `a` for all. `enter` opens one in full, `n` / `p` go to the next / previous.
 - `i` opens your **inbox**: only things addressed to you. New ones also pop up as a small card
   at the bottom right (`enter` reads it, `esc` dismisses it) and add a `✉ N` badge in the header.
-- The reader shows a one-line **status** (for example `✓ OK · Chief Architect (neon-xhigh) ·
+- The reader shows a one-line **status** (for example `✓ OK · Chief Architect (gemini-4-hydrogen-xhigh) ·
   3 m 58 s`), and four views (Summary, Full, Brief, Raw; see below). Errors and
   questions for you are shown in red or yellow right under the title. Use `↑` `↓` / `PgUp`
   `PgDn` to scroll, `g` to go to the sender, `o` to resume its session, `esc` to go back.
@@ -117,9 +118,20 @@ office desktop --demo   # preview with synthetic agents
 
 You can also run `office-desktop` directly. For `office desktop` to launch it safely, `office-desktop` must be installed in the same directory as `office` (Homebrew, Scoop, and the install scripts do this automatically).
 
-- **Shared live state:** Both the desktop app and the terminal TUI read the same `~/.config/agent-office/config.toml`, themes, CEO outfits, whiteboard checklist, and live hook socket.
-- **Direct interaction:** Click agents, sidebar tabs, and the wall whiteboard directly in a crisp pixel-art window without needing Kitty Graphics or Sixel terminal support.
+- **Shared live state:** Both the desktop app and the terminal TUI read the same `~/.config/agent-office/config.toml` (or `$OFFICE_CONFIG_DIR`), themes, CEO outfits, whiteboard checklist, and live hook socket.
+- **Minimal TUI-aligned workspace:** A single full-bleed **Office** canvas with the TUI-matched **Office** default theme (plus `Linear Obsidian` and `Catppuccin`), a collapsible persisted right sidebar (`[desktop_layout]`) with 5 sections (**Agents & Queue**, **Activity & Logs**, **Usage & Budget**, **Board & Teams**, **Settings & Customize**), and a collapsible bottom status strip.
+- **Empty-office onboarding:** When no live agents are running, the canvas shows an in-app **Start Demo** button (render-only synthetic overlay that never disrupts live sources) and a copyable `office setup` command.
+- **Direct interaction:** Click agents, the wall whiteboard, Security Desk, Credits Vault, or CEO Desk directly to open and expand the matching sidebar section—no Kitty Graphics or Sixel terminal support needed.
 - **Drag-and-drop asset import:** Drag a theme folder, `.png` sprite or CEO outfit, or `.wav` chime directly onto the desktop window to validate and import it into `~/.config/agent-office/`.
+
+## Any-Terminal Mode & Global Flags
+
+`office` adapts automatically to Kitty Graphics, Sixel/iTerm2, 24-bit/256/16/mono half-blocks, `tmux`, GNU `screen`, and `TERM=dumb`. You can also pass global flags before or after any subcommand:
+
+- `--text`: force the full-parity text-mode dashboard (agent states, `#pos` queue line, cat/peer interactions, alerts/approvals, and cost/router summary) with no pixel graphics.
+- `--ascii`: use ASCII box borders and icon glyphs instead of Unicode.
+- `--color=<auto|truecolor|256|16|mono>`: override terminal color depth.
+- `--reduced-motion`: freeze animation phases and slow UI repaint cadence.
 
 ## Office Whiteboard Checklist & Progress Tracker
 
@@ -254,17 +266,17 @@ Open the Command Center palette with `Space` and press `O` to open the **CEO Out
 
 ## Troubleshooting
 
-Run `office doctor`. It checks the config, hooks, OpenCode metadata plugin, socket, themes, `office-desktop`, audio backend,
-custom WAVs, CEO outfits, whiteboard JSON, `agy-route` router, and transcripts, and tells you what
+Run `office doctor`. It checks `TermCaps`, `$OFFICE_CONFIG_DIR` validation, config, hooks, OpenCode metadata plugin, socket, themes, `office-desktop`, audio backend,
+custom WAVs, CEO outfits, whiteboard JSON, `agy-route` router, Codex/Ollama/ROSSO readiness, and transcripts, and tells you what
 to fix. Common cases:
 
-- **Claude or Antigravity agents do not appear**: run `office install-hooks`, then restart that agent session.
-- **OpenCode agents do not appear**: run `office install-hooks --opencode`, confirm the plugin check in `office doctor`, and restart OpenCode to load plugin updates. The plugin syncs recent sessions every 10 seconds, then follows planning, busy/retry/idle status, tool activity, approvals, and completion. OpenCode support is observe-only; it does not dispatch tasks or send replies.
+- **First-time setup or missing agents**: run `office setup` (interactive onboarding; add `--yes` in non-TTY scripts, or `--permission` to enable remote approve/deny), then restart your agent session.
+- **Stale binaries from an older install**: run `office cleanup-legacy` (dry-run by default) to audit legacy user-dir binaries without touching active binaries or Homebrew Cellar installs.
+- **OpenCode agents do not appear**: run `office setup` or `office install-hooks --opencode`, confirm the plugin check in `office doctor`, and restart OpenCode to load plugin updates. The plugin syncs recent sessions every 10 seconds, then follows planning, busy/retry/idle status, tool activity, approvals, and completion. OpenCode support is observe-only; it does not dispatch tasks or send replies.
 - **`office desktop` says `office-desktop not installed next to office`**: ensure `office-desktop` is installed in the same bin directory as `office` (re-run the installer, `brew upgrade office_mode`, or `cargo install --path crates/office-desktop`).
 - **No sound**: press `m` and listen for the test chime, then run `office doctor` to inspect the detected audio backend. On macOS, check `afplay /System/Library/Sounds/Glass.aiff`; on Linux, ensure one of `paplay`, `pw-play`, `aplay`, or `canberra-gtk-play` is in `PATH`.
 - **Approve / deny does nothing**: set `permission_timeout_s` above 0 in the config and run
-  `office install-hooks --permission`.
-- **Blocky picture in the terminal**: your terminal has no image support, so the office is drawn in half-blocks.
-  Use Ghostty, kitty, or WezTerm — or launch the native desktop app with `office desktop`.
+  `office setup --permission` (or `office install-hooks --permission`).
+- **Blocky picture or unsupported terminal**: pass `office --text` for full-parity text mode, `office --ascii` for ASCII glyphs, or launch the native desktop app with `office desktop`.
 - `office config` prints the settings that are actually in effect; `office demo` (or `office desktop --demo`) runs with fake
   agents so you can try every key safely.

@@ -1,15 +1,15 @@
-# Agent Office (`office_mode`)
+# `office_mode` (Agent Office)
 
-A pixel-art **native desktop studio** (`office-desktop`) and **terminal office** (`office` / `office_mode`) for your AI coding agents ([**Claude Code**](https://docs.anthropic.com/en/docs/claude-code), **Antigravity**, and **OpenCode**).
+A pixel-art **native desktop studio** (`office-desktop`) and **terminal office** (`office` / `office_mode`) for your AI coding agents ([**Claude Code**](https://docs.anthropic.com/en/docs/claude-code), **Antigravity**, **OpenCode**, **Codex**, and **Ollama**).
 
 [![Latest Release](https://img.shields.io/github/v/release/Rossonerian/agent-office?label=release&style=flat-square)](https://github.com/Rossonerian/agent-office/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Rossonerian/agent-office/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Rossonerian/agent-office/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms: macOS | Linux | Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey?style=flat-square)](#install)
 
-[Why Agent Office](#why-agent-office) · [Binaries](#binaries) · [Install](#install) · [Quickstart](#quickstart) · [Controls](#controls) · [Configuration](#configuration) · [Uninstall](#uninstall) · [Development](#documentation--development)
+[Why `office_mode`](#why-office_mode) · [Install](#install) · [Quickstart](#quickstart) · [Any-Terminal Flags](#any-terminal-flags) · [Controls](#controls) · [Configuration](#configuration) · [Uninstall](#uninstall) · [Documentation](#documentation--development)
 
-Every Claude Code or OpenCode session gets a color-coded desk pod; subagents, `agy` / `agy-route` calls, and Antigravity native Swarm Teams sit at intern desks. Watch agent state, inspect token and cost telemetry, monitor router RAM, dispatch tasks or read structured reports from the Boss Inbox, approve/deny permissions live, track progress on the office whiteboard, customize themes and your CEO outfit, reap idle/orphan processes, and wander with the office cat.
+Every Claude Code or OpenCode session gets a color-coded desk pod; subagents, `agy` / `agy-route` calls, and Antigravity native Swarm Teams sit at intern desks. Watch live agent state, queue lines, cat and peer interactions, token and cost telemetry, router RAM, and Boss Inbox reports—or approve/deny permissions and manage your office whiteboard right from the terminal or desktop window.
 
 ![office_mode running the modern theme](docs/screenshots/modern.png)
 
@@ -19,50 +19,48 @@ Every Claude Code or OpenCode session gets a color-coded desk pod; subagents, `a
 
 ---
 
-## Why Agent Office
+## Why `office_mode`
 
 | Surface | Highlights |
 |---|---|
-| **Desktop Studio (`office-desktop`)** | Native `eframe`/`egui` app (`egui_dock`, `egui_plot`, `egui_commonmark`, `egui-phosphor`, `catppuccin-egui`, `egui-notify`). Features **Linear Obsidian** and dynamic **Catppuccin** (`Mocha`, `Macchiato`, `Frappe`, `Latte`) themes (`ThemePalette`), **`⌘K` / `Ctrl+K` Command Palette**, **Pinned Action-Required Triage Bar**, **Interactive Floorplan Zoom/Pan/Hover HUD**, **3 Workspace Presets** (`Command Center`, `Focus Mode`, `Ops Dashboard`), **Live Activity Timeline**, **Telemetry Plots**, **Cards/Table Agents view**, and `--demo` stress fixtures (`Demo` / `Worst Case` / `Empty` / `Single`). |
-| **Terminal TUI (`office` / `office_mode`)** | Adaptive inline rendering via **Kitty Graphics** (Ghostty, kitty, WezTerm), **Sixel / iTerm2** (iTerm2, foot, mlterm), and cached **24-bit half-blocks** (`▀` everywhere else). Includes `D` / `Space` → `D` **Clear Stale**, `K` **Kill Switch** (`/ find`, `x kill`), and `H` / `U` desk hiding/unhiding. |
-| **Multi-Agent & Team Support** | Live visibility for **Claude Code** sessions & subagents, **Antigravity** `agy` / `agy-route` + native **Swarm Teams** (`~/.gemini/antigravity/brain/*/.system_generated/swarm/`), and **OpenCode** via an optional allowlisted global plugin (`--opencode`). |
-| **Structured Reports, Security & Hygiene** | Inspect hand-offs and Boss Inbox messages across `Structured` / `Summary` / `Brief` / `Full` / `Raw` views. Includes **Security Desk** (`Space` → `S`), **Credits Vault** (`Space` → `$`), **Whiteboard** (`b`), custom theme/outfit/WAV imports (`office import` or drag-and-drop), and cross-platform packaging (macOS `Agent Office.app`, Linux `.desktop`, Windows `.exe` + Start Menu). |
+| **Desktop Studio (`office-desktop`)** | Minimal, TUI-aligned **Office** default theme (`Office`, `Linear Obsidian`, and Catppuccin `Mocha` / `Macchiato` / `Frappe` / `Latte`). Features a single full-bleed interactive **Office** canvas, a collapsible persisted right sidebar with 5 sections (**Agents & Queue**, **Activity & Logs**, **Usage & Budget**, **Board & Teams**, **Settings & Customize**), a collapsible bottom status strip, **`⌘K` / `Ctrl+K` Command Palette**, **Action Required** triage bar, and an in-app **Start Demo** onboarding overlay. |
+| **Any-Terminal TUI (`office` / `office_mode`)** | Adapts automatically to **Kitty Graphics** (Ghostty, kitty, WezTerm), **Sixel / iTerm2**, **24-bit / 256 / 16 / mono half-blocks**, GNU `screen`, `tmux`, and **`--text`** / `TERM=dumb` dashboards—with safe teardown and `--ascii` / `--reduced-motion` support. |
+| **A1 Liveliness & Queue Visuals** | Queued agents line up from the door to the lobby bench and water cooler (`#pos` queue badge) checking watches, reading docs, sipping coffee, or fidgeting. The office cat roams, naps on keyboards, chases, and gets petted; peers chat and high-five; desks show tool-specific animations, error smoke puffs, stale cobwebs (`>420s`), and day/dusk/night lighting. |
+| **Multi-Agent & Team Support** | Live visibility for **Claude Code** sessions & subagents, **Antigravity** `agy` / `agy-route` + native **Swarm Teams**, **OpenCode** (`--opencode` metadata plugin), **Codex**, and **Ollama**. |
+| **Safe Onboarding & Hygiene** | Guided `office setup`, comprehensive `office doctor`, and dry-run-first `office cleanup-legacy` to audit old user-dir installs without touching active binaries or Homebrew Cellar installs. |
 
 **Strictly Local:** Zero telemetry, no accounts, and no network calls—events stay local via `$TMPDIR/agent-office-<uid>/office.sock` with atomic config writes and symlink-safe asset validation.
 
 ---
 
-## Binaries
-
-`office_mode` installs three Rust binaries plus bundled sprite themes:
-
-| Binary | Role |
-|---|---|
-| `office-hook` | Lightweight hook handler wired into Claude Code (`~/.claude/settings.json`), Antigravity (`~/.gemini/config/plugins/agent-office/`), and the OpenCode plugin. Streams session/tool events over the local IPC socket and optionally mediates supported Claude `PermissionRequest` decisions. |
-| `office` *(alias `office_mode`)* | Terminal TUI and CLI (`install-hooks`, `doctor`, `config`, `demo`, `import`, `desktop`). |
-| `office-desktop` | Native desktop GUI application launched directly or via `office desktop [--demo]`. Shares the same live hook socket, config, themes, CEO outfits, and whiteboard state as the TUI. |
-
-Run `office doctor` at any time to verify your config, IPC socket, bundled/custom themes, `office-hook`, `office-desktop`, audio backend & custom WAVs, CEO outfits, whiteboard file, Claude/Antigravity hooks, OpenCode plugin, `agy-route` router capacity, and transcripts.
-
----
-
 ## Install
+
+### Homebrew (Recommended for macOS & Linux)
+
+```sh
+brew install Rossonerian/tap/office_mode
+```
+
+*(Homebrew 5+: run `brew trust rossonerian/tap` if prompted, or `brew tap Rossonerian/tap && brew install office_mode`.)*
+
+### Other Platforms & Methods
 
 | Method | Platform | Command |
 |---|---|---|
-| **Homebrew** | macOS & Linux | `brew install Rossonerian/tap/office_mode` |
 | **Scoop** | Windows | `scoop install https://raw.githubusercontent.com/Rossonerian/agent-office/main/packaging/scoop/office_mode.json` |
 | **Shell (User)** | macOS & Linux | `curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh \| sh` |
 | **Shell (System)** | macOS & Linux | `curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh \| sudo sh` |
 | **PowerShell** | Windows | `irm https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.ps1 \| iex` |
-| **Cargo** | All | `cargo install --path crates/office-hook && cargo install --path crates/office && cargo install --path crates/office-desktop` |
+| **Cargo (Source)** | All | `cargo install --path crates/office-hook && cargo install --path crates/office && cargo install --path crates/office-desktop` |
 
 <details>
-<summary>Install notes (Homebrew 5+, SHA-256 verification, desktop shortcuts)</summary>
+<summary>What gets installed (binaries & desktop bundles)</summary>
 
-- **Homebrew 5+:** Run `brew trust rossonerian/tap` first if prompted (or `brew tap Rossonerian/tap && brew install office_mode`).
-- **Shell Script:** Verifies SHA-256 against `SHA256SUMS.txt` and installs `office`, `office_mode`, `office-hook`, and `office-desktop`, plus `Agent Office.app` (`~/Applications` or `/Applications` on macOS) or `office-desktop.desktop` (`~/.local/share/applications` or `/usr/local/share/applications` on Linux).
-- **PowerShell Script:** Installs `office.exe`, `office_mode.cmd`, `office-hook.exe`, `office-desktop.exe`, `Launch Agent Office.cmd`, and `assets\` into `%LOCALAPPDATA%\office_mode`, verifies SHA-256, updates User `PATH`, and creates an **Agent Office** Start Menu shortcut when run interactively.
+`office_mode` installs three Rust binaries plus bundled sprite themes:
+
+- **`office`** *(symlinked as `office_mode`)* — Terminal TUI and CLI (`setup`, `doctor`, `cleanup-legacy`, `config`, `demo`, `import`, `desktop`, `install-hooks`).
+- **`office-hook`** — Lightweight hook handler wired into Claude Code (`~/.claude/settings.json`), Antigravity (`~/.gemini/config/plugins/agent-office/`), and OpenCode.
+- **`office-desktop`** — Native desktop GUI application launched directly or via `office desktop [--demo]` (plus `Agent Office.app` on macOS, `office-desktop.desktop` on Linux, or `Launch Agent Office.cmd` on Windows when installed via script).
 
 </details>
 
@@ -70,14 +68,38 @@ Run `office doctor` at any time to verify your config, IPC socket, bundled/custo
 
 ## Quickstart
 
-| Step | Command | Purpose |
-|---|---|---|
-| 1. Wire hooks | `office install-hooks` | Wire Claude Code + Antigravity hooks (idempotent) |
-| 2. OpenCode *(optional)* | `office install-hooks --opencode` | Add metadata-only OpenCode session visibility |
-| 3. Permissions *(optional)* | `office install-hooks --permission` | Enable live approve/deny from the office (`permission_timeout_s > 0`) |
-| 4. Verify | `office doctor` | Check hooks, OpenCode plugin, socket, themes, desktop, audio & router |
-| 5. Launch Desktop | `office desktop --demo` *(or `office desktop`)* | Open native Desktop Studio (`--demo` uses synthetic agents) |
-| 6. Launch TUI | `office demo` *(or `office`)* | Open Terminal TUI (`demo` uses synthetic agents) |
+1. **Wire hooks & check integrations:**
+
+   ```sh
+   office setup
+   ```
+
+   `office setup` interactively configures Claude Code, Antigravity, and optional OpenCode hooks (in non-TTY environments it prints a dry-run summary unless `--yes` is passed; pass `--permission` to enable remote approve/deny with `permission_timeout_s = 60`).
+
+2. **Verify your environment:**
+
+   ```sh
+   office doctor
+   ```
+
+   Inspects `TermCaps`, `OFFICE_CONFIG_DIR`, config, IPC socket, bundled/custom themes, `office-hook`, `office-desktop`, audio backend & custom WAVs, CEO outfits, whiteboard JSON, Claude/Antigravity/OpenCode/Codex/Ollama/ROSSO readiness, and `agy-route` capacity.
+
+3. **Audit legacy user-dir binaries (dry-run by default):**
+
+   ```sh
+   office cleanup-legacy
+   ```
+
+   Lists any stale `office` / `office-hook` / `office-desktop` binaries in user directories (`~/.cargo/bin`, `~/.local/bin`, etc.) without deleting anything. Active sibling binaries, Homebrew Cellar installs, referenced hooks, and `pixtuoid*` binaries are always protected. Pass `--apply` only after reviewing the dry-run report.
+
+4. **Launch `office_mode`:**
+
+   ```sh
+   office desktop --demo   # Native desktop studio with synthetic agents
+   office demo             # Terminal TUI with synthetic agents
+   office                  # Live terminal TUI
+   office desktop          # Live native desktop studio
+   ```
 
 Import custom themes, sprites, CEO outfits, or WAV chimes from the CLI (or drag-and-drop onto `office-desktop`):
 
@@ -90,19 +112,40 @@ office import sound inbox ./chime.wav
 
 ---
 
+## Any-Terminal Flags
+
+Pass global terminal flags before or after any subcommand:
+
+| Flag | Effect |
+|---|---|
+| `--text` | Force the full-parity text-mode dashboard (agent states, `#pos` queue line, cat/peer interactions, alerts/approvals, cost/router summary) with no pixel graphics. |
+| `--ascii` | Use ASCII box borders and icon glyphs instead of Unicode (works over SSH, `TERM=dumb`, or minimal fonts). |
+| `--color=<auto\|truecolor\|256\|16\|mono>` | Override detected terminal color depth (respects `NO_COLOR` in `auto` mode). |
+| `--reduced-motion` | Freeze scene animation phases and slow UI repaint cadence. |
+
+Examples:
+
+```sh
+office --text demo
+office --ascii --color=16
+office --reduced-motion desktop
+```
+
+---
+
 ## Controls
 
 ### Desktop Studio (`office-desktop`)
 
 | Input | Action |
 |---|---|
-| `⌘K` / `Ctrl+K` | Open Command Palette (search actions, live agents, Swarm teams, recent reports) |
+| `⌘K` / `Ctrl+K` | Open Command Palette (actions, sidebar sections, live agents, Swarm teams, recent reports, Start Demo, Reduced Motion) |
 | `Tab` | Jump to next waiting or active agent |
-| `1` – `7` | Focus dock panes |
 | `K` / `D` | Open Kill Switch (`/ find`, `x kill`) / Clear Stale desks |
 | `H` / `U` | Hide selected desk / Unhide all hidden desks |
 | `Esc` | Close active modal or palette |
 | Mouse Wheel / Drag | Zoom floorplan (`0.75×–3.0×`) / Pan floorplan (`Fit`, `−`, `+`, `Labels`, `Zones` HUD) |
+| Click Canvas Props | Click an agent desk, Whiteboard, Security Desk, Credits Vault, or CEO Desk to open & expand the matching sidebar section |
 
 ### Terminal TUI (`office` / `office_mode`)
 
@@ -135,7 +178,7 @@ office import sound inbox ./chime.wav
 
 ## Configuration
 
-`~/.config/agent-office/config.toml` (every key is optional; inspect the effective config with `office config`):
+Config lives at `~/.config/agent-office/config.toml` by default. Set `OFFICE_CONFIG_DIR` to an absolute, non-symlink, user-owned directory (mode `0700`-safe, no group/world write bits) to override the config location—`office doctor` reports whether `OFFICE_CONFIG_DIR` is active or fell back to default. Inspect the effective config with `office config`.
 
 ```toml
 fps = 12
@@ -148,10 +191,19 @@ permission_timeout_s = 0
 agy_route = "~/.claude/bin/agy-route"
 theme = { floor = "cozy", walls = "modern", furniture = "modern", decor = "cozy", characters = "procedural" }
 
+[terminal]
+# protocol = "auto"           # auto | kitty | sixel | iterm2 | halfblocks | text
+# color = "auto"              # auto | truecolor | 256 | 16 | mono
+# glyphs = "unicode"          # unicode | ascii
+reduced_motion = false
+
 [desktop]
-ui_theme = "linear"           # linear | mocha | macchiato | frappe | latte
+ui_theme = "office"           # office | linear | mocha | macchiato | frappe | latte
 agents_view = "cards"         # cards | table
-layout_preset = "command"     # command | focus | ops
+
+[desktop_layout]
+sidebar_open = true
+# collapsed = { agents_queue = false, activity_logs = true, usage_budget = true, board_teams = true, settings_customize = true }
 
 [credits]
 daily_budget_usd = 20.0
@@ -218,10 +270,10 @@ Remove agent hooks first, then uninstall via the method you used to install:
 
 ## Documentation & Development
 
-- **User Guide:** [docs/GUIDE.md](docs/GUIDE.md) — walkthrough of ROSSO titles, report reader, sidebar tabs, native desktop app, whiteboard checklist, custom assets/outfits, sound chimes, and troubleshooting.
+- **User Guide:** [docs/GUIDE.md](docs/GUIDE.md) — walkthrough of ROSSO titles, any-terminal flags, report reader, A1 liveliness, redesigned desktop studio, whiteboard checklist, custom assets/outfits, sound chimes, and troubleshooting.
 - **Architecture & Design:** [docs/DESIGN.md](docs/DESIGN.md) — crate boundaries, scene model, IPC protocol, rendering pipeline, and security invariants.
 - **Theme Previews:** Run `cargo run -p office --example preview` to render every theme to `target/preview/`.
-- **Test Suite:** Run `cargo test --workspace` to execute the full test suite.
+- **Test Suite:** Run `cargo test --workspace` and `node --test crates/office/tests/opencode-protocol.test.mjs` to execute the full test suite.
 
 ---
 
