@@ -30,7 +30,7 @@ pub fn runtime_dir() -> PathBuf {
     let primary = std::env::temp_dir().join(format!("agent-office-{uid}"));
     #[cfg(unix)]
     {
-        if private_dir_ok(&primary) {
+        if is_private_dir(&primary) || is_absent(&primary) {
             return primary;
         }
         let mut fallbacks = Vec::new();
@@ -40,7 +40,7 @@ pub fn runtime_dir() -> PathBuf {
         if let Some(c) = dirs::cache_dir() {
             fallbacks.push(c.join("agent-office").join("run"));
         }
-        if let Some(f) = fallbacks.iter().find(|f| private_dir_ok(f)) {
+        if let Some(f) = fallbacks.iter().find(|f| is_private_dir(f) || is_absent(f)) {
             return f.clone();
         }
         if let Some(f) = fallbacks.pop() {
@@ -50,25 +50,54 @@ pub fn runtime_dir() -> PathBuf {
     primary
 }
 
-/// Unix: true if `p` is absent (it will be created 0700) or is a real directory owned by the
-/// effective uid with no group/other access (a loose mode on our own dir is fixed with chmod 0700).
 #[cfg(unix)]
-fn private_dir_ok(p: &Path) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let meta = match std::fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
-        return false;
-    }
-    if meta.mode() & 0o077 != 0 {
-        if std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).is_err() {
+fn is_absent(p: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Read-only check: true if `p` is an existing non-symlink directory owned by euid with mode 0700-safe (`mode & 0o077 == 0`).
+/// Never mutates permissions.
+pub fn is_private_dir(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
             return false;
-        }
-        return std::fs::symlink_metadata(p).map(|m| m.mode() & 0o077 == 0).unwrap_or(false);
+        };
+        !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && (meta.permissions().mode() & 0o077) == 0
     }
-    true
+    #[cfg(not(unix))]
+    {
+        p.is_dir()
+    }
+}
+
+/// Create `p` (if absent) and ensure it is a private `0700` directory owned by euid.
+#[cfg(unix)]
+fn ensure_private_dir(p: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;
+    let meta = std::fs::symlink_metadata(p)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a private directory owned by this user", p.display()),
+        ));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+        let recheck = std::fs::symlink_metadata(p)?;
+        if recheck.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("failed to restrict permissions on {}", p.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Unix socket the TUI listens on; office-hook writes one JSON line per hook event.
@@ -109,29 +138,77 @@ pub fn sanitize_id(id: &str) -> String {
     id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(128).collect()
 }
 
-/// Config file: ~/.config/agent-office/config.toml
+fn default_config_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_default().join(".config/agent-office")
+}
+
+fn validate_config_dir(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err(format!("OFFICE_CONFIG_DIR must be absolute: {}", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("OFFICE_CONFIG_DIR {} unavailable: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("OFFICE_CONFIG_DIR {} must be a non-symlink directory", dir.display()));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.permissions().mode() & 0o022) != 0 {
+            return Err(format!("OFFICE_CONFIG_DIR {} must be owned by current user and not group/world-writable", dir.display()));
+        }
+        let cfg = dir.join("config.toml");
+        if let Ok(cmeta) = std::fs::symlink_metadata(&cfg) {
+            if cmeta.file_type().is_symlink()
+                || !cmeta.is_file()
+                || cmeta.uid() != euid
+                || (cmeta.permissions().mode() & 0o022) != 0
+            {
+                return Err(format!("config.toml in {} must be a non-symlink file owned by current user and not group/world-writable", dir.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Config dir: `$OFFICE_CONFIG_DIR` (when safe) or `~/.config/agent-office`.
+pub fn config_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("OFFICE_CONFIG_DIR") {
+        if !raw.is_empty() {
+            let candidate = PathBuf::from(&raw);
+            match validate_config_dir(&candidate) {
+                Ok(()) => return candidate,
+                Err(msg) => eprintln!("office: warning: {msg}; falling back to default config dir"),
+            }
+        }
+    }
+    default_config_dir()
+}
+
+/// Config file: `<config_dir>/config.toml`
 pub fn config_file() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/agent-office/config.toml")
+    config_dir().join("config.toml")
 }
 
-/// User theme packs dir: ~/.config/agent-office/themes
+/// User theme packs dir: `<config_dir>/themes`
 pub fn user_themes_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/agent-office/themes")
+    config_dir().join("themes")
 }
 
-/// User CEO outfit packs dir: ~/.config/agent-office/outfits
+/// User CEO outfit packs dir: `<config_dir>/outfits`
 pub fn outfits_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/agent-office/outfits")
+    config_dir().join("outfits")
 }
 
-/// User custom sound slots dir: ~/.config/agent-office/sounds
+/// User custom sound slots dir: `<config_dir>/sounds`
 pub fn sounds_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/agent-office/sounds")
+    config_dir().join("sounds")
 }
 
-/// Persistent whiteboard file: ~/.config/agent-office/whiteboard.json
+/// Persistent whiteboard file: `<config_dir>/whiteboard.json`
 pub fn whiteboard_file() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/agent-office/whiteboard.json")
+    config_dir().join("whiteboard.json")
 }
 
 /// Ensure `runtime_dir()` exists with 0700 permissions on Unix, returning its path.
@@ -139,14 +216,7 @@ pub fn ensure_runtime_dir() -> std::io::Result<PathBuf> {
     let dir = runtime_dir();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        if !private_dir_ok(&dir) || std::fs::symlink_metadata(&dir).is_err() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("runtime dir {} is not a private directory owned by this user", dir.display()),
-            ));
-        }
+        ensure_private_dir(&dir)?;
     }
     #[cfg(not(unix))]
     {
@@ -333,28 +403,6 @@ mod tests {
         assert_eq!(unique.len(), dirs.len());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn private_dir_ok_checks_symlink_mode_and_fixes_loose_perms() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = test_dir("private");
-        let missing = base.join("missing");
-        assert!(private_dir_ok(&missing));
-        let loose = base.join("loose");
-        std::fs::create_dir(&loose).unwrap();
-        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(private_dir_ok(&loose));
-        let mode = std::fs::metadata(&loose).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0);
-        let link = base.join("link");
-        std::os::unix::fs::symlink(&loose, &link).unwrap();
-        assert!(!private_dir_ok(&link));
-        let file = base.join("file");
-        std::fs::write(&file, b"x").unwrap();
-        assert!(!private_dir_ok(&file));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
     fn test_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let d = std::env::temp_dir().join(format!(
@@ -402,6 +450,47 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&real).unwrap(), b"untouched");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_config_dir_rejects_relative_missing_symlink_and_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(validate_config_dir(Path::new("relative/config")).is_err());
+
+        let base = test_dir("cfg_validate");
+        let missing = base.join("does_not_exist");
+        assert!(validate_config_dir(&missing).is_err());
+
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate_config_dir(&real).is_ok());
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(validate_config_dir(&link).is_err());
+
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_config_dir(&real).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_private_dir_is_read_only_and_rejects_loose_perms() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("private_ro");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_private_dir(&dir));
+        let mode_after = std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o755, "is_private_dir must not chmod");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_private_dir(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

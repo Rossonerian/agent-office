@@ -151,17 +151,20 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<SocketGuard> {
 }
 
 #[cfg(unix)]
-/// Bind the socket: create its dir (0700 when it's our runtime dir), drop a stale socket file.
+/// Bind the socket: create `0700` `runtime_dir()` or verify any custom parent via read-only `is_private_dir`,
+/// reject symlinked socket paths, and atomically write `office.pid`.
 pub fn bind(path: &Path) -> anyhow::Result<Listener> {
     if let Some(dir) = path.parent() {
-        if !dir.exists() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        }
         if dir == paths::runtime_dir() {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            paths::ensure_runtime_dir()?;
+        } else if !paths::is_private_dir(dir) {
+            anyhow::bail!("refusing to bind hook socket in non-private directory: {}", dir.display());
         }
     }
-    if std::fs::symlink_metadata(path).is_ok() {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to bind over symlinked hook socket: {}", path.display());
+        }
         if UnixStream::connect(path).is_ok() {
             // Another office (often an orphan left behind by a closed terminal window) owns the
             // socket, so this one would get no hook events. Take it over.
@@ -175,7 +178,10 @@ pub fn bind(path: &Path) -> anyhow::Result<Listener> {
     }
     let l = UnixListener::bind(path)?;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    let _ = std::fs::write(pid_file(path), std::process::id().to_string());
+    if let Err(e) = paths::atomic_write(&pid_file(path), std::process::id().to_string().as_bytes()) {
+        let _ = std::fs::remove_file(path);
+        return Err(e.into());
+    }
     Ok(l)
 }
 
@@ -197,8 +203,8 @@ pub fn bind(path: &Path) -> anyhow::Result<Listener> {
     }
     let l = TcpListener::bind("127.0.0.1:0")?;
     let addr = l.local_addr()?;
-    std::fs::write(path, addr.to_string())?;
-    let _ = std::fs::write(pid_file(path), std::process::id().to_string());
+    paths::atomic_write(path, addr.to_string().as_bytes())?;
+    paths::atomic_write(&pid_file(path), std::process::id().to_string().as_bytes())?;
     Ok(l)
 }
 
@@ -1338,6 +1344,11 @@ mod tests {
         let bin = office_hook_bin();
         let dir = std::env::temp_dir().join(format!("office-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let sock = dir.join("t.sock");
         let listener = bind(&sock).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();

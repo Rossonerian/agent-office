@@ -6,10 +6,12 @@ pub mod model;
 pub mod event;
 pub mod reducer;
 pub mod alerts;
+pub mod anim;
 pub mod assets;
 pub mod config;
 pub mod paths;
 pub mod rosso;
+pub mod term;
 pub mod whiteboard;
 
 pub use event::{Event, EventKind, SourceKind};

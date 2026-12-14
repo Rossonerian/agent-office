@@ -93,11 +93,14 @@ pub fn poll(dir: &Path, tails: &mut Tails, initial: bool) -> Vec<EventKind> {
             continue;
         }
         let job = e.file_name().to_string_lossy().into_owned();
+        if !valid_job_name(&job) {
+            continue;
+        }
         for (name, fk) in [("logbook.jsonl", FileKind::Logbook), ("mailroom.jsonl", FileKind::Mailroom)] {
             let path = jd.join(name);
             for line in new_lines(&path, tails, initial) {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                if let Some(k) = line_event(&job, fk, &v) {
+                if let Some(k) = line_event(dir, &job, fk, &v) {
                     out.push(k);
                 }
             }
@@ -373,6 +376,9 @@ pub fn scan_auto_jobs(rosso_dir: &Path) -> Vec<AutoJob> {
         let Some(v) = read_json_bounded(&jd.join("auto.json")) else { continue };
         let dir_name = e.file_name().to_string_lossy().into_owned();
         let job = s(&v, "job").unwrap_or(&dir_name).to_string();
+        if !valid_job_name(&job) {
+            continue;
+        }
         let started_at = v
             .get("startedAt")
             .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(parse_iso_ms)))
@@ -408,6 +414,25 @@ pub fn scan_auto_jobs(rosso_dir: &Path) -> Vec<AutoJob> {
     out
 }
 
+fn valid_job_name(job: &str) -> bool {
+    !job.is_empty() && !job.contains('/') && !job.contains('\\') && !job.contains("..")
+}
+
+/// Safely read a ROSSO document: must be a regular non-symlink file whose canonical path
+/// resides inside `canonicalize(rosso_dir)`.
+pub fn read_rosso_doc(rosso_dir: &Path, p: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(rosso_dir).ok()?;
+    let canon_p = std::fs::canonicalize(p).ok()?;
+    if !canon_p.starts_with(&canon_dir) {
+        return None;
+    }
+    read_doc_bounded(&canon_p)
+}
+
 /// Scan `REPORT.md` / `NEEDS_USER_INPUT.md` for `AutoJob`s, emitting Boss Inbox `Report` handoffs
 /// and non-initial `Alert`s while deduplicating unchanged files across polls.
 pub fn auto_doc_events(
@@ -417,7 +442,23 @@ pub fn auto_doc_events(
     initial: bool,
 ) -> Vec<EventKind> {
     let mut out = Vec::new();
+    let mut queue_tickets = std::collections::BTreeMap::new();
+    let mut q_pos = 1u32;
     for j in jobs {
+        if !valid_job_name(&j.job) {
+            continue;
+        }
+        if j.status == "queued" {
+            queue_tickets.insert(
+                format!("rosso-auto:{}", j.job),
+                office_core::QueueTicket {
+                    pos: q_pos,
+                    since_ms: j.started_at,
+                    repo_busy: false,
+                },
+            );
+            q_pos += 1;
+        }
         let report_path = j
             .report_path
             .as_deref()
@@ -432,8 +473,8 @@ pub fn auto_doc_events(
             .unwrap_or_else(|| rosso_dir.join(&j.job).join("NEEDS_USER_INPUT.md"));
 
         for (path, is_needs) in [(report_path, false), (needs_path, true)] {
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            if !meta.is_file() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
             let modified = meta.modified().ok();
@@ -441,12 +482,13 @@ pub fn auto_doc_events(
             if seen.get(&path) == Some(&sig) {
                 continue;
             }
-            seen.insert(path.clone(), sig);
 
             if initial && !modified.is_some_and(is_fresh_time) {
+                seen.insert(path.clone(), sig);
                 continue;
             }
-            let Some(body) = read_doc_bounded(&path) else { continue };
+            let Some(body) = read_rosso_doc(rosso_dir, &path) else { continue };
+            seen.insert(path.clone(), sig);
             let title = if is_needs {
                 format!("rosso-auto {}: NEEDS_USER_INPUT", j.job)
             } else if let Some(ruling) = j.ruling.as_deref().filter(|s| !s.is_empty()) {
@@ -491,6 +533,9 @@ pub fn auto_doc_events(
             }
         }
     }
+    if !queue_tickets.is_empty() {
+        out.push(EventKind::QueueTickets(queue_tickets));
+    }
     if seen.len() > 512 {
         let keep: std::collections::HashSet<&str> = jobs.iter().map(|j| j.job.as_str()).collect();
         seen.retain(|p, _| p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).is_some_and(|n| keep.contains(n)));
@@ -533,15 +578,17 @@ fn titles(v: &Value) -> Vec<String> {
     }
 }
 
-fn line_event(job: &str, fk: FileKind, v: &Value) -> Option<EventKind> {
+fn line_event(rosso_dir: &Path, job: &str, fk: FileKind, v: &Value) -> Option<EventKind> {
     match fk {
         FileKind::Logbook => {
-            let doc_path = s(v, "doc").map(str::to_string);
+            let mut doc_path = s(v, "doc").map(str::to_string);
             let body = doc_path
                 .as_deref()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .map(|t| t.chars().take(MAX_BODY_CHARS).collect::<String>())
-                .unwrap_or_default();
+                .and_then(|p| read_rosso_doc(rosso_dir, Path::new(p)))
+                .unwrap_or_else(|| {
+                    doc_path = None;
+                    String::new()
+                });
             Some(EventKind::RossoMail {
                 job: job.to_string(),
                 from_title: s(v, "from")?.to_string(),
@@ -587,6 +634,14 @@ fn line_event(job: &str, fk: FileKind, v: &Value) -> Option<EventKind> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Fresh, empty per-test temp dir.
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("office-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
 
     #[test]
     fn tails_new_lines_only() {
@@ -922,6 +977,48 @@ mod tests {
         // Unchanged on next poll -> nothing
         assert!(auto_doc_events(&d, &jobs, &mut seen, false).is_empty());
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_rosso_doc_blocks_symlinks_and_escapes() {
+        let d = tmp("rosso_sec");
+        let outside = tmp("rosso_outside");
+        let secret = outside.join("secret.md");
+        std::fs::write(&secret, "top secret").unwrap();
+
+        let inside = d.join("job1").join("REPORT.md");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, "ok report").unwrap();
+
+        let link = d.join("job1").join("link.md");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        assert_eq!(read_rosso_doc(&d, &inside).as_deref(), Some("ok report"));
+        assert!(read_rosso_doc(&d, &secret).is_none());
+        assert!(read_rosso_doc(&d, &link).is_none());
+        assert!(!valid_job_name(""));
+        assert!(!valid_job_name("../escape"));
+        assert!(!valid_job_name("a/b"));
+        assert!(!valid_job_name("a\\b"));
+
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn auto_doc_events_emits_queue_tickets_for_queued_jobs() {
+        let d = tmp("rosso_q");
+        let jobs = vec![AutoJob {
+            job: "q-job".into(),
+            status: "queued".into(),
+            started_at: 1234,
+            ..Default::default()
+        }];
+        let mut seen = HashMap::new();
+        let evs = auto_doc_events(&d, &jobs, &mut seen, false);
+        assert!(evs.iter().any(|e| matches!(e, EventKind::QueueTickets(m) if m.contains_key("rosso-auto:q-job"))));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

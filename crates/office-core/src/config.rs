@@ -118,6 +118,38 @@ pub struct Config {
     pub codex: CodexConfig,
     #[serde(default)]
     pub ollama: OllamaConfig,
+    #[serde(default)]
+    pub terminal: TerminalConfig,
+    #[serde(default)]
+    pub desktop_layout: DesktopLayoutConfig,
+}
+
+/// `[terminal]`: any-terminal rendering capabilities and reduced-motion override.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    pub protocol: Option<String>,
+    pub color: Option<String>,
+    pub glyphs: Option<String>,
+    pub reduced_motion: bool,
+}
+
+/// `[desktop_layout]`: persisted collapsible sidebar and section states for `office-desktop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopLayoutConfig {
+    #[serde(default = "default_true")]
+    pub sidebar_open: bool,
+    pub collapsed: BTreeMap<String, bool>,
+}
+
+impl Default for DesktopLayoutConfig {
+    fn default() -> Self {
+        Self {
+            sidebar_open: true,
+            collapsed: BTreeMap::new(),
+        }
+    }
 }
 
 fn default_ui_theme() -> String {
@@ -380,15 +412,16 @@ impl Default for Config {
         prices.insert("haiku".into(), (0.8, 4.0));
         let mut agy = BTreeMap::new();
         for (r, m) in [
-            ("architect", "gemini-4-neon-high"),
-            ("supervisor", "gemini-4-neon-medium"),
+            ("architect", "gemini-4-hydrogen-high"),
+            ("supervisor", "gemini-4-hydrogen-medium"),
             ("worker", "gemini-4-hydrogen-low"),
+            ("worker-med", "gemini-4-hydrogen-medium"),
             ("tester", "gemini-4-hydrogen-high"),
             ("git", "gemini-4-hydrogen-low"),
             ("manager", "gemini-4-hydrogen-medium"),
-            ("council-architect", "gemini-4-neon-xhigh"),
-            ("council-advisor", "gemini-4-neon-high"),
-            ("fallback", "gemini-3.8-flash-medium"),
+            ("council-architect", "gemini-4-hydrogen-xhigh"),
+            ("council-advisor", "gemini-4-hydrogen-high"),
+            ("fallback", "gemini-4-hydrogen-low"),
         ] {
             agy.insert(r.into(), m.into());
         }
@@ -415,6 +448,8 @@ impl Default for Config {
             desktop: DesktopConfig::default(),
             codex: CodexConfig::default(),
             ollama: OllamaConfig::default(),
+            terminal: TerminalConfig::default(),
+            desktop_layout: DesktopLayoutConfig::default(),
         }
     }
 }

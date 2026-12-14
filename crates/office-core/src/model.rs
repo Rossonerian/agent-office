@@ -95,6 +95,13 @@ pub struct Agent {
     pub pending_question: Option<PendingQuestion>,
 }
 
+impl Agent {
+    /// Milliseconds elapsed since the agent's last observed event.
+    pub fn idle_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.last_event_ms)
+    }
+}
+
 /// One selectable option in an `AskUserQuestion` prompt.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
