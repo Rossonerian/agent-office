@@ -117,6 +117,8 @@ pub struct Renderer {
     cat_mem: std::cell::RefCell<cat::Memory>,
     /// Sessions visiting the boss for a plan approval: id -> (walk start, approval end).
     visit_mem: std::cell::RefCell<HashMap<AgentId, (u64, Option<u64>)>>,
+    /// Freeze animation phase when `true` (`Config.terminal.reduced_motion`).
+    reduced_motion: bool,
 }
 
 /// How long a courier or a boss visit may stay on screen at most.
@@ -191,6 +193,7 @@ impl Renderer {
             hidden_agents: cfg.hidden_agents.iter().cloned().collect(),
             cat_mem: Default::default(),
             visit_mem: Default::default(),
+            reduced_motion: cfg.terminal.reduced_motion,
         };
         r.ensure_mix();
         r
@@ -241,6 +244,11 @@ impl Renderer {
         self.static_key = (0, 0);
         self.cached_layout = None;
         self.ensure_mix();
+    }
+
+    /// Update reduced-motion mode (freezes animation phase while keeping compose live).
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
     }
 
     /// Update the live whiteboard tasks rendered onto the back-wall whiteboard.
@@ -386,16 +394,17 @@ impl Renderer {
                 built
             }
         };
-        let night = self.is_night(t_ms);
+        let day_phase = self.day_phase(t_ms);
+        let anim_t = if self.reduced_motion { 0 } else { t_ms };
         let key = (
             self.mix_hash()
                 ^ ((self.show.zones as u64) << 40)
-                ^ ((night as u64) << 41)
-                ^ ((self.show.lighting as u64) << 42),
+                ^ ((day_phase as u64) << 41)
+                ^ ((self.show.lighting as u64) << 43),
             lay.static_hash(),
         );
         if key != self.static_key {
-            self.static_img = self.draw_static(&lay, night);
+            self.static_img = self.draw_static(&lay, day_phase);
             self.static_key = key;
         }
         let (lw_u, lh_u) = (self.static_img.width(), self.static_img.height());
@@ -405,7 +414,7 @@ impl Renderer {
         self.frame_buf.as_mut().copy_from_slice(self.static_img.as_raw());
         let mut frame = std::mem::replace(&mut self.frame_buf, RgbaImage::new(1, 1));
         self.hits.clear();
-        let is_walking = self.draw_dynamic(&mut frame, scene, &lay, selected, t_ms);
+        let is_walking = self.draw_dynamic(&mut frame, scene, &lay, selected, t_ms, anim_t);
         self.frame_buf = frame;
 
         let (lw, lh) = (lay.w as f32, lay.h as f32);
@@ -465,36 +474,25 @@ impl Renderer {
         &self.themes[n]
     }
 
-    fn is_night(&self, t_ms: u64) -> bool {
+    fn day_phase(&self, t_ms: u64) -> office_core::anim::DayPhase {
+        use office_core::anim::DayPhase;
         if matches!(self.mix.walls.as_str(), "midnight" | "cyberpunk" | "tokyo-night") {
-            return true;
+            return DayPhase::Night;
         }
-        // Keep test/preview synthetic timestamps deterministic daytime; live epoch timestamps check local hour.
         if t_ms < 1_000_000_000_000 {
-            return false;
+            return DayPhase::Day;
         }
-        #[cfg(unix)]
-        {
-            let secs = (t_ms / 1000) as libc::time_t;
-            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-            unsafe { libc::localtime_r(&secs, &mut tm) };
-            tm.tm_hour >= 20 || tm.tm_hour < 6
-        }
-        #[cfg(windows)]
-        {
-            let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-            unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
-            st.wHour >= 20 || st.wHour < 6
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            false
-        }
+        office_core::anim::day_phase(t_ms)
+    }
+
+    fn is_night(&self, t_ms: u64) -> bool {
+        self.day_phase(t_ms) == office_core::anim::DayPhase::Night
     }
 
     // ---------------------------------------------------------------- static layer
 
-    fn draw_static(&self, lay: &Layout, night: bool) -> RgbaImage {
+    fn draw_static(&self, lay: &Layout, phase: office_core::anim::DayPhase) -> RgbaImage {
+        use office_core::anim::DayPhase;
         let (w, h) = (lay.w, lay.h);
         let mut img = RgbaImage::new(w as u32, h as u32);
         let floor_t = self.th(Layer::Floor);
@@ -502,7 +500,8 @@ impl Renderer {
         let furn_t = self.th(Layer::Furniture);
         let decor_t = self.th(Layer::Decor);
         let night_theme = matches!(self.mix.walls.as_str(), "midnight" | "cyberpunk" | "tokyo-night");
-        let is_night = night || night_theme;
+        let phase = if night_theme { DayPhase::Night } else { phase };
+        let is_night = phase == DayPhase::Night;
 
         // floor
         if let Some(bg) = floor_t.floor_bg {
@@ -545,10 +544,16 @@ impl Renderer {
                 if is_night && walls_t.fx.palette.is_empty() && win.w() >= 20 {
                     put(&mut img, x + 5, wy + 4, with_alpha(PAPER, 190));
                     put(&mut img, x + win.w() - 7, wy + 7, with_alpha(PAPER, 160));
+                } else if phase == DayPhase::Dusk && walls_t.fx.palette.is_empty() && win.w() >= 20 {
+                    fill(&mut img, x + 2, wy + 2, win.w() - 4, 4, with_alpha(rgb(0xf4985a), 90));
                 }
                 if self.show.lighting && walls_t.fx.palette.is_empty() {
                     // soft diagonal light shaft onto the upper floor strip
-                    let shaft_col = with_alpha(sky, if is_night { 14 } else { 22 });
+                    let shaft_col = match phase {
+                        DayPhase::Night => with_alpha(sky, 14),
+                        DayPhase::Dusk => with_alpha(rgb(0xf4a261), 24),
+                        DayPhase::Day => with_alpha(sky, 22),
+                    };
                     for dy in 1..=16 {
                         fill(&mut img, x + dy / 2, WALL_H + dy, win.w() - 2, 1, shaft_col);
                     }
@@ -625,9 +630,37 @@ impl Renderer {
         }
         contact_shadow(&mut img, furn_t, sofa_x + 2, sofa_y + sofa.h() - 1, sofa.w() - 4, 2);
         blit(&mut img, sofa.frame(0), sofa_x, sofa_y);
-        // bottom-right plant by the door corridor
+        // bottom-right plant by the door corridor + extra potted floor plant & warm standing lamps
         contact_shadow(&mut img, decor_t, w - 3 - plant.w(), h - bh + 1, plant.w() - 2, 2);
         blit(&mut img, plant.frame(0), w - 4 - plant.w(), h - bh - plant.h() + 2);
+        let mut fplant = procedural::floor_plant(&decor_t.colors);
+        if !decor_t.fx.is_identity() {
+            canvas::map_pixels(&mut fplant, &|c| decor_t.fx.apply(c));
+        }
+        let fp_x = (lay.door.0 + 18).min(w - 24);
+        let fp_y = h - bh - fplant.height() as i32 + 2;
+        if fp_x + fplant.width() as i32 <= bx {
+            contact_shadow(&mut img, decor_t, fp_x + 2, fp_y + fplant.height() as i32 - 1, fplant.width() as i32 - 4, 2);
+            blit(&mut img, &fplant, fp_x, fp_y);
+        }
+        let mut slamp = procedural::standing_lamp(&furn_t.colors);
+        if !furn_t.fx.is_identity() {
+            canvas::map_pixels(&mut slamp, &|c| furn_t.fx.apply(c));
+        }
+        let sl_x = sofa_x - slamp.width() as i32 - 4;
+        let sl_y = strip_bottom - slamp.height() as i32;
+        if sl_x > cb_x + cw + 4 {
+            contact_shadow(&mut img, furn_t, sl_x + 2, sl_y + slamp.height() as i32 - 1, slamp.width() as i32 - 4, 2);
+            blit(&mut img, &slamp, sl_x, sl_y);
+            if self.show.lighting && furn_t.fx.palette.is_empty() {
+                let k = match phase {
+                    DayPhase::Night => 0.42,
+                    DayPhase::Dusk => 0.30,
+                    DayPhase::Day => 0.14,
+                };
+                glow(&mut img, [sl_x + 2, sl_y + 1, 7, 4], rgb(0xffc966), 12, k);
+            }
+        }
 
         // server rack in the reserved space below the CEO corner office (pod-free column)
         if let Some([_, cy, _, ch]) = lay.ceo {
@@ -848,7 +881,7 @@ impl Renderer {
 
     // ---------------------------------------------------------------- dynamic layer
 
-    fn draw_dynamic(&mut self, img: &mut RgbaImage, scene: &Scene, lay: &Layout, selected: Option<&AgentId>, t: u64) -> bool {
+    fn draw_dynamic(&mut self, img: &mut RgbaImage, scene: &Scene, lay: &Layout, selected: Option<&AgentId>, t: u64, anim_t: u64) -> bool {
         let furn_t = self.th(Layer::Furniture);
         let decor_t = self.th(Layer::Decor);
         let char_t = self.th(Layer::Characters);
@@ -942,7 +975,7 @@ impl Renderer {
         let cb_x = lay.coffee_bar.0 - 11;
         if self.show.ambient && cb_x > cooler_x + cooler.w() + 6 && cb_x + 32 < sofa_x {
             let strip_bottom = WALL_H + 26;
-            let st_phase = ((t / 280) % 3) as i32;
+            let st_phase = ((anim_t / 280) % 3) as i32;
             put(img, cb_x + 6, strip_bottom - 19 - st_phase, with_alpha(PAPER, 110));
             put(img, cb_x + 7, strip_bottom - 20 - (st_phase + 1) % 3, with_alpha(PAPER, 75));
         }
@@ -961,11 +994,11 @@ impl Renderer {
                 } else {
                     rgb(0x4cc46a)
                 };
-                if scene.router_extra.orphans > 0 && (t / 300).is_multiple_of(2) {
+                if scene.router_extra.orphans > 0 && (anim_t / 300).is_multiple_of(2) {
                     fill(img, rx + 9, ry + 1, 2, 2, furn_t.fx.apply(rgb(0xff2a2a)));
                 }
                 for bay in 0..4 {
-                    let on = ((t / 350) as i32 + bay) % 2 == 0;
+                    let on = ((anim_t / 350) as i32 + bay) % 2 == 0;
                     if on {
                         put(img, rx + 9, ry + 4 + bay * 5, furn_t.fx.apply(led));
                     }
@@ -1053,7 +1086,7 @@ impl Renderer {
             let row_desk_bottom = row_y + 48;
             while free_idx < free.len() && free[free_idx].2 < row_desk_bottom {
                 let (a, fx, fy, walk) = free[free_idx];
-                self.draw_free_agent(img, char_t, a, fx, fy, walk, t, selected, &mut hits);
+                self.draw_free_agent(img, char_t, scene, a, fx, fy, walk, t, anim_t, selected, &mut hits);
                 free_idx += 1;
             }
             while idx < cells.len() && cells[idx].1 == row_y {
@@ -1066,7 +1099,7 @@ impl Renderer {
                 let council = council_cells.get(&(ox, oy)).copied();
                 let near_side = council.is_some_and(|(d, _, _)| d >= 2);
                 if let Some((a, standing)) = at_desk {
-                    let pose = pose_for(a, t, true);
+                    let pose = pose_for_with(scene, a, t, anim_t, true, self.reduced_motion);
                     let cy = if standing { oy + 9 } else { oy + 13 };
                     let hl = selected == Some(&a.id) || self.hover.as_deref() == Some(a.id.as_str());
                     if near_side {
@@ -1075,7 +1108,7 @@ impl Renderer {
                         draw_char(img, char_t, a, &pose, ox + 18, cy, hl);
                     }
                     if a.state == AgentState::Done && t.saturating_sub(a.last_event_ms) < DONE_CHEER_MS {
-                        draw_confetti(img, char_t, ox + 26, cy, t);
+                        draw_confetti(img, char_t, ox + 26, cy, anim_t);
                     }
                     hits.push(([ox + 4, oy + 4, CELL_W - 8, CELL_H - 12], a.id.clone()));
                 }
@@ -1122,12 +1155,19 @@ impl Renderer {
                     put(img, ux + 3, uy + 1, ff(0xd8d8d8));
                     put(img, ux + 2, uy + 2, ff(0xb4b4b4));
                 }
-                if let Some(st) = on_state {
+                if let Some((a, _)) = at_desk {
+                    let st = a.state;
                     let sr = mon.screen.unwrap_or([2, 2, mon.w() - 4, mon.h() - 6]);
                     let scr = [mx + sr[0], my + sr[1], sr[2], sr[3]];
-                    screen_fx(img, furn_t, st, scr, t, at_desk.map(|(a, _)| character::hash(&a.id)).unwrap_or(0));
+                    screen_fx_for(img, furn_t, a, scr, anim_t, character::hash(&a.id));
+                    if st == AgentState::Error {
+                        procedural::draw_error_smoke(img, mx + mon.w() / 2 - 1, my - 2, anim_t);
+                    }
+                    if st == AgentState::Idle && office_core::anim::idle_stage(a, t) == office_core::anim::IdleStage::Cobweb {
+                        procedural::draw_cobweb(img, desk_left + 1, desk_top + 1);
+                    }
                     if self.show.lighting && furn_t.fx.palette.is_empty() {
-                        if let Some((gc, rad, k)) = tool_glow_color(st) {
+                        if let Some((gc, rad, k)) = tool_glow_color_for(a) {
                             let boost = if furn_t.glow.is_some() { 1.35 } else { 1.0 };
                             glow(img, scr, furn_t.fx.apply(gc), rad, (k * boost).min(0.65));
                         } else if let Some(g) = furn_t.glow {
@@ -1139,7 +1179,7 @@ impl Renderer {
                 let lx = (ox + 40 - lamp.w() / 2).min(desk_left + desk_w - lamp.w() - 1);
                 let ly = desk_top + 4 - lamp.h();
                 blit(img, lamp.frame(0), lx, ly);
-                if on_state == Some(AgentState::NeedsYou) && (t / 350).is_multiple_of(2) {
+                if on_state == Some(AgentState::NeedsYou) && (anim_t / 350).is_multiple_of(2) {
                     let c = decor_t.fx.apply(rgb(0xffd23f));
                     glow(img, [lx + lamp.w() / 2 - 2, ly, 4, 3], c, 6, 0.55);
                     fill(img, lx + lamp.w() / 2 - 2, ly + lamp.h() / 3, 4, 2, c);
@@ -1158,8 +1198,25 @@ impl Renderer {
         }
         while free_idx < free.len() {
             let (a, fx, fy, walk) = free[free_idx];
-            self.draw_free_agent(img, char_t, a, fx, fy, walk, t, selected, &mut hits);
+            self.draw_free_agent(img, char_t, scene, a, fx, fy, walk, t, anim_t, selected, &mut hits);
             free_idx += 1;
+        }
+        // Peer chat dots / high-five spark between nearby free-standing agents
+        for pair in free.windows(2) {
+            let (a1, x1, y1, w1) = pair[0];
+            let (a2, x2, y2, w2) = pair[1];
+            if w1.is_none() && w2.is_none() && (x1 - x2).abs() <= 28 && (y1 - y2).abs() <= 16 {
+                let cx = (x1 + x2) / 2;
+                let cy = (y1 + y2) / 2;
+                match office_core::anim::peer_interaction(scene, a1, anim_t, self.reduced_motion) {
+                    office_core::anim::PeerInteraction::HighFive => {
+                        procedural::draw_high_five_spark(img, cx, cy - 16, anim_t);
+                    }
+                    office_core::anim::PeerInteraction::Chat => {
+                        procedural::draw_peer_chat_dots(img, cx, cy - 26, anim_t);
+                    }
+                }
+            }
         }
 
         // the CEO in the corner office
@@ -1175,7 +1232,7 @@ impl Renderer {
         for (id, tr) in &trips {
             let Some(a) = scene.agents.get(*id) else { continue };
             if let Place::Free { fx, fy, walk } = places[*id] {
-                self.draw_free_agent(img, char_t, a, fx, fy, walk, t, selected, &mut hits);
+                self.draw_free_agent(img, char_t, scene, a, fx, fy, walk, t, anim_t, selected, &mut hits);
                 // the document: a plan held up for a vote, or the turn's result
                 let (px, py) = if tr.at_boss { (fx + 3, fy - 19) } else { (fx + 4, fy - 13) };
                 draw_doc(img, char_t, px, py, if tr.approval { DocKind::Plan } else { DocKind::Result });
@@ -1183,6 +1240,15 @@ impl Renderer {
             }
         }
         let mut reserved: Vec<[i32; 4]> = Vec::new();
+        for (a, fx, fy, walk) in &free {
+            if walk.is_none() && a.state == AgentState::Queued {
+                if let Some(qi) = queue_pos.get(&a.id) {
+                    let pos = scene.queue_tickets.get(&a.id).map(|q| q.pos).unwrap_or((*qi + 1) as u32);
+                    let qr = extras::draw_queue_badge(img, char_t, *fx, *fy - 33, pos);
+                    reserved.push(qr);
+                }
+            }
+        }
         if voting {
             if let Some([cx, cy, _, _]) = lay.ceo {
                 let (vx, vy) = (cx + 6, cy + 12);
@@ -1219,7 +1285,7 @@ impl Renderer {
         // the office cat: above the floor and furniture, below the labels
         let mut cat_at: Option<cat::CatState> = None;
         if self.cat_on() {
-            let st = self.cat_mem.borrow_mut().state(lay, scene, t);
+            let st = self.cat_mem.borrow_mut().state(lay, scene, anim_t);
             let hl = selected == Some(&CAT_ID.to_string()) || self.hover.as_deref() == Some(CAT_ID);
             contact_shadow(img, char_t, st.x - 4, st.y - 1, 8, 2);
             let mut buf = RgbaImage::new(cat::BOX_W as u32 + 8, cat::BOX_H as u32 + 4);
@@ -1244,7 +1310,7 @@ impl Renderer {
         }
 
         // overlays: priority-ordered rect collision resolver so no two badges or speech bubbles overlap
-        self.draw_overlays(img, char_t, scene, lay, &places, selected, t, ceo_head, cat_at, &reserved, guard);
+        self.draw_overlays(img, char_t, scene, lay, &places, selected, anim_t, ceo_head, cat_at, &reserved, guard);
         self.hits = hits;
         couriers > 0
             || places.values().any(|p| matches!(p, Place::Free { walk: Some(_), .. }))
@@ -1305,15 +1371,17 @@ impl Renderer {
         &self,
         img: &mut RgbaImage,
         char_t: &Theme,
+        scene: &Scene,
         a: &Agent,
         fx: i32,
         fy: i32,
         walk: Option<u8>,
         t: u64,
+        anim_t: u64,
         selected: Option<&AgentId>,
         hits: &mut Vec<([i32; 4], AgentId)>,
     ) {
-        let mut pose = pose_for(a, t, false);
+        let mut pose = pose_for_with(scene, a, t, anim_t, false, self.reduced_motion);
         if let Some(ph) = walk {
             pose.legs = Legs::Walk(ph);
             pose.arms = Arms::Swing(ph);
@@ -2331,6 +2399,19 @@ fn tool_glow_color(st: AgentState) -> Option<(Col, i32, f32)> {
     }
 }
 
+fn tool_glow_color_for(a: &Agent) -> Option<(Col, i32, f32)> {
+    use office_core::anim::{work_anim, WorkAnim};
+    match a.state {
+        AgentState::Typing | AgentState::Running | AgentState::Reading => match work_anim(a) {
+            WorkAnim::Search => Some((rgb(0x4dd0e1), 7, 0.24)),
+            WorkAnim::RunTests => Some((rgb(0x3fdc52), 7, 0.24)),
+            WorkAnim::Read => Some((rgb(0x4dd0e1), 6, 0.20)),
+            WorkAnim::TypeCode | WorkAnim::Edit => Some((rgb(0x5ea8ff), 7, 0.24)),
+        },
+        st => tool_glow_color(st),
+    }
+}
+
 fn draw_confetti(img: &mut RgbaImage, th: &Theme, cx: i32, head_y: i32, t: u64) {
     let phase = ((t / 150) % 4) as i32;
     for (dx, dy, c) in [(-5, -3 - phase, 0xffe14d), (5, -4 - (phase % 3), 0x4cc46a), (0, -6 - (phase % 2), 0x5ea8ff)] {
@@ -2523,8 +2604,8 @@ fn place_with(a: &Agent, lay: &Layout, t: u64, queue_idx: usize, strolls: bool) 
         AgentState::Arriving => walk_along(&lay.walk_route(door, aisle), a.started_ms, t).unwrap_or(Place::Desk { standing: false }),
         AgentState::Leaving => walk_along(&lay.walk_route(aisle, door), a.last_event_ms, t).unwrap_or(Place::Hidden),
         AgentState::Queued => {
-            let qx = (lay.lobby_bench.0 + queue_idx as i32 * 26).min(lay.w - 22);
-            Place::Free { fx: qx, fy: lay.lobby_bench.1, walk: None }
+            let (qx, qy) = lay.queue_slot(queue_idx);
+            Place::Free { fx: qx, fy: qy, walk: None }
         }
         AgentState::NeedsYou => Place::Desk { standing: true },
         AgentState::Done if t.saturating_sub(a.last_event_ms) < DONE_CHEER_MS => Place::Desk { standing: true },
@@ -2555,39 +2636,100 @@ fn place_with(a: &Agent, lay: &Layout, t: u64, queue_idx: usize, strolls: bool) 
 }
 
 fn pose_for(a: &Agent, t: u64, at_desk: bool) -> Pose {
+    pose_for_with(&Scene::default(), a, t, t, at_desk, false)
+}
+
+fn pose_for_with(scene: &Scene, a: &Agent, t: u64, anim_t: u64, at_desk: bool, reduced_motion: bool) -> Pose {
+    use office_core::anim::{
+        cat_interaction, idle_stage, peer_interaction, queue_activity, work_anim, CatInteraction, IdleStage,
+        PeerInteraction, QueueActivity, WorkAnim,
+    };
     let h = character::hash(&a.id);
-    let tt = t + (h % 997);
+    let tt = anim_t + (h % 997);
     let mut p = Pose { blink: tt % 4000 < 130, bob: if (tt / 700).is_multiple_of(2) { 0 } else { 1 }, ..Default::default() };
     match a.state {
-        AgentState::Typing => {
-            p.arms = Arms::Type((tt / 140).is_multiple_of(2));
-            p.bob = 0;
-        }
-        AgentState::Running => p.arms = Arms::Type((tt / 450).is_multiple_of(2)),
-        AgentState::Reading => {
-            p.arms = Arms::Page;
-            p.head_dx = if (tt / 900).is_multiple_of(2) { 0 } else { 1 };
+        AgentState::Typing | AgentState::Running | AgentState::Reading => {
+            match work_anim(a) {
+                WorkAnim::Search => {
+                    p.arms = Arms::SearchGlass;
+                    p.head_dx = if (tt / 800).is_multiple_of(2) { 0 } else { 1 };
+                }
+                WorkAnim::RunTests => {
+                    p.arms = Arms::Type((tt / 260).is_multiple_of(2));
+                }
+                WorkAnim::Read => {
+                    p.arms = Arms::Page;
+                    p.head_dx = if (tt / 900).is_multiple_of(2) { 0 } else { 1 };
+                }
+                WorkAnim::Edit => {
+                    p.arms = Arms::Type((tt / 180).is_multiple_of(2));
+                    p.bob = 0;
+                }
+                WorkAnim::TypeCode => {
+                    p.arms = Arms::Type((tt / 140).is_multiple_of(2));
+                    p.bob = 0;
+                }
+            }
         }
         AgentState::Thinking => p.arms = Arms::Think,
+        AgentState::Queued => {
+            p.arms = match queue_activity(a, anim_t, reduced_motion) {
+                QueueActivity::LineWait => Arms::Down,
+                QueueActivity::CheckWatch => Arms::CheckWatch,
+                QueueActivity::ReadDoc => Arms::Page,
+                QueueActivity::SipCoffee => Arms::Sip((tt / 3500).is_multiple_of(2)),
+                QueueActivity::Fidget => {
+                    p.head_dx = if (tt / 1200).is_multiple_of(2) { -1 } else { 1 };
+                    Arms::Think
+                }
+            };
+        }
         AgentState::Idle => {
-            p.arms = Arms::Sip((tt / 3500).is_multiple_of(4));
-            if (tt / 3200).is_multiple_of(5) {
-                p.head_dx = if (tt / 1600).is_multiple_of(2) { -1 } else { 1 };
+            match idle_stage(a, t) {
+                IdleStage::Cobweb => {
+                    p.arms = Arms::Doze;
+                    p.dim = true;
+                    p.blink = true;
+                    p.bob = 0;
+                }
+                IdleStage::Doze => {
+                    p.arms = Arms::Doze;
+                    p.blink = true;
+                }
+                IdleStage::Yawn => {
+                    p.arms = Arms::Yawn;
+                }
+                IdleStage::Active => {
+                    if cat_interaction(scene, a, anim_t, reduced_motion) == CatInteraction::Petted && at_desk {
+                        p.arms = Arms::PetCat;
+                    } else if peer_interaction(scene, a, anim_t, reduced_motion) == PeerInteraction::HighFive && !at_desk {
+                        p.arms = Arms::HighFive;
+                    } else {
+                        p.arms = Arms::Sip((tt / 3500).is_multiple_of(4));
+                    }
+                    if (tt / 3200).is_multiple_of(5) {
+                        p.head_dx = if (tt / 1600).is_multiple_of(2) { -1 } else { 1 };
+                    }
+                }
             }
         }
         AgentState::Delegating => p.arms = Arms::PointRight,
         AgentState::NeedsYou => {
-            p.arms = Arms::Wave((t / 300).is_multiple_of(2));
+            p.arms = Arms::Wave((anim_t / 300).is_multiple_of(2));
             p.bob = 0;
         }
         AgentState::Error => {
-            p.arms = Arms::Panic((t / 250).is_multiple_of(2));
-            p.head_dx = if (t / 250).is_multiple_of(2) { 0 } else { -1 };
+            p.arms = Arms::Panic((anim_t / 250).is_multiple_of(2));
+            p.head_dx = if (anim_t / 250).is_multiple_of(2) { 0 } else { -1 };
             p.bob = 0;
         }
         AgentState::Done if t.saturating_sub(a.last_event_ms) < DONE_CHEER_MS => {
-            p.arms = Arms::Up;
-            p.bob = if (t / 150).is_multiple_of(2) { 0 } else { -1 };
+            p.arms = if peer_interaction(scene, a, anim_t, reduced_motion) == PeerInteraction::HighFive {
+                Arms::HighFive
+            } else {
+                Arms::Up
+            };
+            p.bob = if (anim_t / 150).is_multiple_of(2) { 0 } else { -1 };
         }
         _ => {}
     }
@@ -2604,6 +2746,44 @@ fn draw_char(img: &mut RgbaImage, th: &Theme, a: &Agent, pose: &Pose, x: i32, y:
     // don't vanish into the floor; the selected agent gets the highlight rim instead.
     themed_sprite(&mut buf, th, selected);
     blit(img, &buf, x - 2, y - 6);
+}
+
+/// Monitor content per agent/work animation.
+fn screen_fx_for(img: &mut RgbaImage, th: &Theme, a: &Agent, r: [i32; 4], t: u64, seed: u64) {
+    use office_core::anim::{work_anim, WorkAnim};
+    let [x, y, w, h] = r;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if matches!(a.state, AgentState::Typing | AgentState::Running | AgentState::Reading) {
+        let f = |c: u32| th.fx.apply(rgb(c));
+        let hash = |k: u64| (k.wrapping_mul(0x9E3779B97F4A7C15) >> 33) as i32;
+        match work_anim(a) {
+            WorkAnim::Search => {
+                fill(img, x, y, w, h, f(0x0c2430));
+                let scan = ((t / 180) as i32) % h.max(1);
+                fill(img, x + 1, y + scan, (w - 2).max(1), 1, f(0x8be9fd));
+                for row in (0..h).step_by(2) {
+                    let len = 2 + hash(seed ^ row as u64) % (w - 3).max(1);
+                    fill(img, x + 1, y + row, len.min(w - 2), 1, f(0x4dd0e1));
+                }
+                return;
+            }
+            WorkAnim::RunTests => {
+                screen_fx(img, th, AgentState::Running, r, t, seed);
+                return;
+            }
+            WorkAnim::Read => {
+                screen_fx(img, th, AgentState::Reading, r, t, seed);
+                return;
+            }
+            WorkAnim::TypeCode | WorkAnim::Edit => {
+                screen_fx(img, th, AgentState::Typing, r, t, seed);
+                return;
+            }
+        }
+    }
+    screen_fx(img, th, a.state, r, t, seed);
 }
 
 /// Monitor content per state.
@@ -3291,5 +3471,46 @@ mod tests {
         assert!(r.agent_rect(&"cc:alpha".to_string()).is_none());
         assert!(r.agent_rect(&"cc-sub:alpha/1".to_string()).is_none());
         assert!(r.agent_rect(&"cc:beta".to_string()).is_some());
+    }
+
+    #[test]
+    fn queued_pose_variety_cobweb_dim_and_reduced_motion_determinism() {
+        let now = 5_000_000;
+        let mut s = demo::demo_scene(now);
+        // Add several queued agents to verify distinct QueueActivity poses.
+        let mut queued_arms = std::collections::HashSet::new();
+        for i in 0..8 {
+            let id = format!("q:{i}");
+            let mut a = s.agents["cc:alpha"].clone();
+            a.id = id.clone();
+            a.state = AgentState::Queued;
+            a.last_event_ms = now;
+            let pose = pose_for_with(&s, &a, now, now, false, false);
+            queued_arms.insert(format!("{:?}", pose.arms));
+            s.agents.insert(id, a);
+        }
+        assert!(queued_arms.len() >= 3, "expected varied queue poses: {queued_arms:?}");
+
+        // Long-stale idle agent (> 420s) gets dim pose + cobweb desk overlay.
+        let mut stale_scene = demo::demo_scene(now);
+        let stale_agent = stale_scene.agents.get_mut("cc:alpha").unwrap();
+        stale_agent.state = AgentState::Idle;
+        stale_agent.last_event_ms = now - 500_000;
+        let stale_pose = pose_for_with(&stale_scene, &stale_scene.agents["cc:alpha"], now, now, true, false);
+        assert!(stale_pose.dim, "long-stale agent must have dim=true");
+        assert_eq!(stale_pose.arms, Arms::Doze);
+
+        let mut fresh_scene = stale_scene.clone();
+        fresh_scene.agents.get_mut("cc:alpha").unwrap().last_event_ms = now - 5_000;
+        let mut r = renderer("procedural");
+        let img_stale = r.compose(&stale_scene, None, 640, 360, now);
+        let img_fresh = r.compose(&fresh_scene, None, 640, 360, now);
+        assert_ne!(img_stale.as_raw(), img_fresh.as_raw(), "cobweb/dim changes pixels for long-stale");
+
+        // Reduced motion freezes animation phase deterministically across timestamps.
+        r.set_reduced_motion(true);
+        let f1 = r.compose(&s, None, 640, 360, now);
+        let f2 = r.compose(&s, None, 640, 360, now + 350);
+        assert_eq!(f1.as_raw(), f2.as_raw(), "reduced_motion freezes animation phase");
     }
 }

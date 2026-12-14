@@ -6,6 +6,7 @@
 use super::canvas::{fill, put, rgb, shade, Col};
 use super::layout::{desk_top, Layout, Spot, SpotKind};
 use image::RgbaImage;
+use office_core::anim::{cat_interaction, CatInteraction};
 use office_core::{AgentState, Scene};
 
 /// One "leg" of the cat's day: walk to a waypoint, then idle there.
@@ -27,6 +28,12 @@ pub enum Action {
     Sleep,
     /// Sitting on an alerting agent's desk, staring at you.
     Alert,
+    /// Curled up asleep across an agent's keyboard.
+    SleepKeyboard,
+    /// Playful chase / pounce posture.
+    PlayChase,
+    /// Being petted by an agent (happy closed eyes).
+    Petted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +149,7 @@ impl Memory {
             // the alerts changed: once there, head off at once (to the new alert, or away)
             leg = Leg::plan(lay, &alerts, leg.k + 1, t, leg.to);
         }
-        let st = leg_state(lay, &leg, t);
+        let st = leg_state(lay, &leg, scene, t);
         self.leg = Some(leg);
         st
     }
@@ -151,7 +158,7 @@ impl Memory {
 /// Where a fresh cat is and what it is doing at time `t` (pure; the renderer uses `Memory`).
 pub fn state(lay: &Layout, scene: &Scene, t: u64) -> CatState {
     let alerts = alert_desks(scene, lay);
-    leg_state(lay, &Leg::fresh(lay, &alerts, t), t)
+    leg_state(lay, &Leg::fresh(lay, &alerts, t), scene, t)
 }
 
 fn path_len(pts: &[(i32, i32)]) -> f32 {
@@ -186,7 +193,7 @@ fn pos_on(pts: &[(i32, i32)], from: &Spot, to: &Spot, p: f32) -> (f32, f32, usiz
     (to.x as f32, to.y as f32, last, 0)
 }
 
-fn leg_state(lay: &Layout, leg: &Leg, t: u64) -> CatState {
+fn leg_state(lay: &Layout, leg: &Leg, scene: &Scene, t: u64) -> CatState {
     let (from, to, alert, k) = (leg.from, leg.to, leg.alert, leg.k);
     let within = t.saturating_sub(leg.start);
     let walk_ms = leg.walk_ms;
@@ -202,10 +209,28 @@ fn leg_state(lay: &Layout, leg: &Leg, t: u64) -> CatState {
     }
     let left = default_left;
     let rest = within as f32 - walk_ms;
+    let desk_agent = match to.kind {
+        SpotKind::Desk(pi, di) => lay
+            .pods
+            .get(pi)
+            .and_then(|p| p.desks.get(di))
+            .and_then(|d| d.as_ref())
+            .and_then(|id| scene.agents.get(id)),
+        _ => None,
+    };
     let action = if alert {
         Action::Alert
+    } else if let Some(agent) = desk_agent {
+        match cat_interaction(scene, agent, t, false) {
+            CatInteraction::SleepKeyboard => Action::SleepKeyboard,
+            CatInteraction::Petted => Action::Petted,
+            CatInteraction::Chase => Action::PlayChase,
+            CatInteraction::WalkDesk => Action::Sit,
+        }
     } else if to.kind == SpotKind::Sofa {
         if rest < 1_500.0 { Action::Groom((t / 280).is_multiple_of(2)) } else { Action::Sleep }
+    } else if to.kind == SpotKind::Floor && scene.agents.values().next().is_some_and(|a| cat_interaction(scene, a, t, false) == CatInteraction::Chase) {
+        Action::PlayChase
     } else {
         match mix(k ^ 0xCA7) % 4 {
             0 => Action::Sleep,
@@ -293,8 +318,8 @@ const SLEEP: [&str; 10] = [
 /// Draw the cat (feet at (x, y)) into `img` (unthemed; the caller applies fx).
 pub fn draw(img: &mut RgbaImage, x: i32, y: i32, st: &CatState, coat: &Coat) {
     let map: &[&str; 10] = match st.action {
-        Action::Walk(_) => &WALK,
-        Action::Sleep => &SLEEP,
+        Action::Walk(_) | Action::PlayChase => &WALK,
+        Action::Sleep | Action::SleepKeyboard => &SLEEP,
         _ => &SIT,
     };
     let ox = x - BOX_W / 2;
@@ -331,9 +356,18 @@ pub fn draw(img: &mut RgbaImage, x: i32, y: i32, st: &CatState, coat: &Coat) {
                 put(img, col_x(1), oy + 1, stripe(1, 1));
             }
         }
-        Action::Sit | Action::Alert | Action::Groom(_) => {
+        Action::PlayChase => {
+            for (i, (a, b)) in LEGS[2].iter().enumerate() {
+                let c = if i % 2 == 0 { shade(coat.base, 0.82) } else { coat.base };
+                put(img, col_x(*a), oy + 8, c);
+                put(img, col_x(*b), oy + 9, coat.light);
+            }
+            put(img, col_x(1), oy + 1, stripe(1, 1));
+            put(img, col_x(2), oy + 2, stripe(2, 2));
+        }
+        Action::Sit | Action::Alert | Action::Groom(_) | Action::Petted => {
             // tail: curled on the floor, or flicked up
-            if st.tail_up {
+            if st.tail_up || matches!(st.action, Action::Petted) {
                 put(img, col_x(1), oy + 6, stripe(1, 6));
                 put(img, col_x(1), oy + 7, stripe(1, 7));
                 put(img, col_x(2), oy + 8, stripe(2, 8));
@@ -348,9 +382,13 @@ pub fn draw(img: &mut RgbaImage, x: i32, y: i32, st: &CatState, coat: &Coat) {
                     put(img, col_x(8), oy + 4, coat.light);
                     put(img, col_x(8), oy + 5, coat.light);
                 }
+            } else if matches!(st.action, Action::Petted) {
+                // happy closed eyes while petted
+                put(img, col_x(6), oy + 2, shade(coat.base, 0.7));
+                put(img, col_x(9), oy + 2, shade(coat.base, 0.7));
             }
         }
-        Action::Sleep => {
+        Action::Sleep | Action::SleepKeyboard => {
             if st.tail_up {
                 put(img, col_x(0), oy + 7, stripe(0, 7));
             }
@@ -488,12 +526,50 @@ mod tests {
     #[test]
     fn every_coat_draws() {
         for name in ["grey", "orange", "black", "white", "calico", "nonsense"] {
-            for action in [Action::Walk(2), Action::Sit, Action::Groom(true), Action::Sleep, Action::Alert] {
+            for action in [
+                Action::Walk(2),
+                Action::Sit,
+                Action::Groom(true),
+                Action::Sleep,
+                Action::Alert,
+                Action::SleepKeyboard,
+                Action::PlayChase,
+                Action::Petted,
+            ] {
                 let mut img = RgbaImage::new(20, 16);
                 let st = CatState { x: 10, y: 14, left: true, action, tail_up: true };
                 draw(&mut img, 10, 14, &st, &coat(name));
                 assert!(img.pixels().any(|p| p.0[3] > 0));
             }
         }
+    }
+
+    #[test]
+    fn cat_interaction_actions_appear_without_teleport() {
+        let now = 10_000_000;
+        let mut s = demo::demo_scene(now);
+        for a in s.agents.values_mut() {
+            if matches!(a.state, AgentState::NeedsYou | AgentState::Error) {
+                a.state = AgentState::Typing;
+            }
+        }
+        let lay = layout::build(&s, 640, 360);
+        let mut mem = Memory::default();
+        let mut prev: Option<CatState> = None;
+        let mut saw_interaction = false;
+        for i in 0..8_000u64 {
+            let t = now + i * 50;
+            let c = mem.state(&lay, &s, t);
+            assert!(c.x - BOX_W / 2 >= 0 && c.x + BOX_W / 2 <= lay.w);
+            assert!(c.y - BOX_H >= 0 && c.y < lay.h);
+            if let Some(p) = prev {
+                assert!((c.x - p.x).abs() + (c.y - p.y).abs() <= 24);
+            }
+            if matches!(c.action, Action::SleepKeyboard | Action::PlayChase | Action::Petted) {
+                saw_interaction = true;
+            }
+            prev = Some(c);
+        }
+        assert!(saw_interaction, "expected at least one cat interaction action");
     }
 }

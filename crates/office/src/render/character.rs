@@ -64,6 +64,18 @@ pub enum Arms {
     Sip(bool),
     /// 4-frame arm swing while walking; phase 0..4.
     Swing(u8),
+    /// Checking watch while waiting in queue.
+    CheckWatch,
+    /// Stretching/yawning when idle.
+    Yawn,
+    /// Slumped dozing pose when stale.
+    Doze,
+    /// Reaching out to pet the office cat.
+    PetCat,
+    /// Raised palm for peer high-five.
+    HighFive,
+    /// Holding a magnifying glass while searching.
+    SearchGlass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,18 +93,28 @@ pub struct Pose {
     /// Upper body bob in y (breathing).
     pub bob: i32,
     pub blink: bool,
+    /// Desaturated dim tint for long-stale agents.
+    pub dim: bool,
 }
 
 impl Default for Pose {
     fn default() -> Self {
-        Pose { arms: Arms::Down, legs: Legs::Stand, head_dx: 0, bob: 0, blink: false }
+        Pose { arms: Arms::Down, legs: Legs::Stand, head_dx: 0, bob: 0, blink: false, dim: false }
     }
 }
 
 /// Draw a character into `img` with its top-left at (ox, oy).
 pub fn draw(img: &mut RgbaImage, ox: i32, oy: i32, l: &Look, p: &Pose) {
-    let px = |img: &mut RgbaImage, x: i32, y: i32, c: Col| put(img, ox + x, oy + y, c);
-    let rect = |img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, c: Col| fill(img, ox + x, oy + y, w, h, c);
+    let tint = |c: Col| -> Col {
+        if !p.dim {
+            return c;
+        }
+        let g = ((c[0] as u16 * 30 + c[1] as u16 * 59 + c[2] as u16 * 11) / 100) as u8;
+        let m = |v: u8| (((v as u16 + g as u16 * 2) / 3) * 72 / 100) as u8;
+        [m(c[0]), m(c[1]), m(c[2]), c[3]]
+    };
+    let px = |img: &mut RgbaImage, x: i32, y: i32, c: Col| put(img, ox + x, oy + y, tint(c));
+    let rect = |img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, c: Col| fill(img, ox + x, oy + y, w, h, tint(c));
     let shirt_d = shade(l.shirt, 0.78);
     let skin_d = shade(l.skin, 0.85);
     let b = p.bob;
@@ -222,6 +244,51 @@ pub fn draw(img: &mut RgbaImage, ox: i32, oy: i32, l: &Look, p: &Pose) {
             px(img, 4, 14 + b, l.skin);
             px(img, 11, 14 + b, l.skin);
         }
+        Arms::CheckWatch => {
+            sleeve(img, 3, 11 + b, 3);
+            rect(img, 4, 13 + b, 3, 1, shirt_d);
+            px(img, 6, 12 + b, rgb(0xe8c547));
+            px(img, 7, 13 + b, l.skin);
+            sleeve(img, 12, 11 + b, 5);
+            px(img, 12, 16 + b, l.skin);
+        }
+        Arms::Yawn => {
+            rect(img, 2, 7 + b, 1, 4, shirt_d);
+            rect(img, 13, 7 + b, 1, 4, shirt_d);
+            px(img, 2, 6 + b, l.skin);
+            px(img, 13, 6 + b, l.skin);
+            px(img, 3, 10 + b, shirt_d);
+            px(img, 12, 10 + b, shirt_d);
+        }
+        Arms::Doze => {
+            sleeve(img, 3, 12 + b, 4);
+            sleeve(img, 12, 12 + b, 4);
+            px(img, 4, 16 + b, l.skin);
+            px(img, 11, 16 + b, l.skin);
+        }
+        Arms::PetCat => {
+            sleeve(img, 3, 11 + b, 5);
+            px(img, 3, 16 + b, l.skin);
+            sleeve(img, 12, 11 + b, 4);
+            rect(img, 13, 15 + b, 2, 1, shirt_d);
+            px(img, 15, 15 + b, l.skin);
+        }
+        Arms::HighFive => {
+            sleeve(img, 3, 11 + b, 5);
+            px(img, 3, 16 + b, l.skin);
+            rect(img, 12, 9 + b, 1, 2, shirt_d);
+            rect(img, 13, 4 + b, 1, 6, shirt_d);
+            rect(img, 13, 2 + b, 2, 2, l.skin);
+        }
+        Arms::SearchGlass => {
+            sleeve(img, 3, 11 + b, 5);
+            px(img, 3, 16 + b, l.skin);
+            sleeve(img, 12, 11 + b, 3);
+            px(img, 13, 13 + b, l.skin);
+            rect(img, 13, 9 + b, 3, 3, rgb(0x7aa6d6));
+            px(img, 14, 10 + b, rgb(0xd8f0ff));
+            px(img, 13, 12 + b, rgb(0x4a4f58));
+        }
     }
     // head
     let hx = 4 + p.head_dx;
@@ -313,8 +380,15 @@ mod tests {
             Arms::PointRight,
             Arms::Page,
             Arms::Type(true),
+            Arms::CheckWatch,
+            Arms::Yawn,
+            Arms::Doze,
+            Arms::PetCat,
+            Arms::HighFive,
+            Arms::SearchGlass,
         ] {
             draw(&mut img, 2, 4, &look_for("x"), &Pose { arms, legs: Legs::Walk(2), ..Default::default() });
+            draw(&mut img, 2, 4, &look_for("x"), &Pose { arms, legs: Legs::Stand, dim: true, ..Default::default() });
         }
         assert!(img.pixels().any(|p| p.0[3] > 0));
     }

@@ -153,6 +153,8 @@ pub struct Layout {
     pub lobby_bench: (i32, i32),
     /// Back-wall coffee bar access point.
     pub coffee_bar: (i32, i32),
+    /// Bottom-corridor water cooler access point.
+    pub water_cooler: (i32, i32),
     /// The CEO corner office [x, y, w, h], when reserved.
     pub ceo: Option<[i32; 4]>,
     /// Cat waypoints (sofa, windowsill, CEO desk, floor, then every desk top).
@@ -435,8 +437,31 @@ pub fn build_filtered(scene: &Scene, px_w: u32, px_h: u32, ex: Extras, hidden: &
         door: (MARGIN + 9, h - 14),
         lobby_bench: (MARGIN + 52, h - 22),
         coffee_bar: (MARGIN + 52, WALL_H + DECOR_H + 2),
+        water_cooler: ((MARGIN + 108).min(w - MARGIN - 16), h - 20),
         ceo,
         spots,
+    }
+}
+
+impl Layout {
+    /// Feet position for queued agent `idx`, lining up from door -> lobby bench -> water cooler.
+    pub fn queue_slot(&self, idx: usize) -> (i32, i32) {
+        let (raw_x, raw_y) = match idx {
+            0 => (self.door.0 + 16, self.door.1 - 4),
+            1 => (self.lobby_bench.0 - 12, self.lobby_bench.1),
+            2 => (self.lobby_bench.0 + 6, self.lobby_bench.1),
+            3 => (self.water_cooler.0 - 14, self.water_cooler.1),
+            4 => (self.water_cooler.0 + 4, self.water_cooler.1),
+            k => {
+                let extra = (k - 5) as i32;
+                (self.water_cooler.0 + 20 + (extra % 6) * 16, self.water_cooler.1 - (extra / 6) * 10)
+            }
+        };
+        let min_x = MARGIN + 8;
+        let max_x = (self.w - MARGIN - 8).max(min_x);
+        let min_y = WALL_H + 16;
+        let max_y = (self.h - 10).max(min_y);
+        (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
     }
 }
 
@@ -921,5 +946,20 @@ mod tests {
         assert_eq!(filtered.seats["cc:s2"].pod, 0);
         assert_eq!(filtered.seats["agy:1"].pod, 1);
         assert!(filtered.w <= full.w);
+    }
+
+    #[test]
+    fn queue_slots_stay_inside_room_bounds() {
+        let s = Scene::default();
+        for (pw, ph) in [(640, 360), (1600, 900), (300, 800), (1920, 400)] {
+            let l = build(&s, pw, ph);
+            assert!(l.water_cooler.0 >= MARGIN && l.water_cooler.0 < l.w);
+            assert!(l.water_cooler.1 >= WALL_H && l.water_cooler.1 < l.h);
+            for idx in 0..10 {
+                let (qx, qy) = l.queue_slot(idx);
+                assert!(qx >= MARGIN && qx < l.w - 4, "queue slot {idx} x={qx} out of bounds for w={}", l.w);
+                assert!(qy >= WALL_H && qy < l.h, "queue slot {idx} y={qy} out of bounds for h={}", l.h);
+            }
+        }
     }
 }
