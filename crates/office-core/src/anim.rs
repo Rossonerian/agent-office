@@ -188,7 +188,7 @@ pub fn peer_interaction(scene: &Scene, agent: &Agent, now_ms: u64, reduced_motio
     let bucket = if reduced_motion { 0 } else { now_ms / 6_000 };
     let seed = bucket ^ (scene.agents.len() as u64);
     let h = fnv1a_seeded(seed, agent.id.as_bytes());
-    if h % 3 == 0 {
+    if h.is_multiple_of(3) {
         PeerInteraction::HighFive
     } else {
         PeerInteraction::Chat

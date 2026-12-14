@@ -2239,14 +2239,14 @@ mod tests {
         let refs = vec![("claude", ref_hook.to_string_lossy().into_owned())];
 
         // Dry run deletes nothing
-        let dry = cleanup_legacy_in(false, None, &[legacy_dir.clone()], &[], &refs, &[]).unwrap();
+        let dry = cleanup_legacy_in(false, None, std::slice::from_ref(&legacy_dir), &[], &refs, &[]).unwrap();
         assert!(ref_hook.is_file());
         assert!(stale_office.is_file());
         assert!(dry.iter().any(|e| e.path == ref_hook && e.action == CleanupAction::ReferencedHook("claude")));
         assert!(dry.iter().any(|e| e.path == stale_office && e.action == CleanupAction::WouldDelete));
 
         // Apply deletes unreferenced legacy binary, keeps referenced hook
-        let applied = cleanup_legacy_in(true, None, &[legacy_dir.clone()], &[], &refs, &[]).unwrap();
+        let applied = cleanup_legacy_in(true, None, std::slice::from_ref(&legacy_dir), &[], &refs, &[]).unwrap();
         assert!(ref_hook.is_file());
         assert!(!stale_office.exists());
         assert!(applied.iter().any(|e| e.path == ref_hook && e.action == CleanupAction::ReferencedHook("claude")));
@@ -2273,8 +2273,8 @@ mod tests {
         let entries = cleanup_legacy_in(
             true,
             None,
-            &[legacy_dir.clone()],
-            &[pix.clone()],
+            std::slice::from_ref(&legacy_dir),
+            std::slice::from_ref(&pix),
             &[],
             &[],
         )

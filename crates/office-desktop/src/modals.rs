@@ -1,6 +1,6 @@
 //! Modal dialog components (`ImportModal`, `QuestionModal`, `DispatchModal`, `FreeRamModal`).
 
-use crate::components::{action_button, badge, card_frame, empty_state, metric_tile, search_bar, status_pill};
+use crate::components::{action_button, card_frame, empty_state, metric_tile, search_bar};
 use crate::theme;
 use crate::ui::{check_import_overwrite, persist_sounds_config, DesktopState, ImportKind, UiAction};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};

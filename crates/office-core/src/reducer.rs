@@ -1083,7 +1083,7 @@ impl Reducer {
             changed = true;
         }
         // Preserve/synthesize QueueTicket order for queued hook agents and pending rosso q calls.
-        let mut next_pos = self.scene.queue_tickets.values().map(|t| t.pos).max().unwrap_or(0) + 1;
+        let first_pos = self.scene.queue_tickets.values().map(|t| t.pos).max().unwrap_or(0) + 1;
         let mut queued_missing: Vec<(AgentId, u64)> = self
             .scene
             .agents
@@ -1092,19 +1092,18 @@ impl Reducer {
             .map(|(id, a)| (id.clone(), a.last_event_ms))
             .collect();
         queued_missing.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        for (id, since_ms) in queued_missing {
+        for (offset, (id, since_ms)) in queued_missing.into_iter().enumerate() {
             if self.scene.queue_tickets.len() >= MAX_QUEUE_TICKETS {
                 break;
             }
             self.scene.queue_tickets.insert(
                 id,
                 crate::model::QueueTicket {
-                    pos: next_pos,
+                    pos: first_pos + offset as u32,
                     since_ms,
                     repo_busy: false,
                 },
             );
-            next_pos += 1;
             changed = true;
         }
         let alerts = self.detector.tick(&self.scene, now_ms);

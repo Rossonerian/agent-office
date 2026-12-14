@@ -1,6 +1,6 @@
 //! Desktop UI state, pure coordinate & drag-and-drop helpers, and top-level `egui` layout orchestrator.
 
-use crate::components::{fmt_plural, keycap, primary_button, truncate_end};
+use crate::components::{fmt_plural, primary_button, truncate_end};
 use crate::dock::{draw_office_canvas, draw_sidebar, SidebarSection};
 use crate::modals::{DispatchModal, FreeRamModal, ImportModal, QuestionModal};
 use crate::palette::CommandPaletteModal;
@@ -722,6 +722,7 @@ impl DesktopState {
     }
 
     /// Check whether a collapsible section is currently collapsed.
+    #[cfg(test)]
     pub fn is_section_collapsed(&self, section: SidebarSection) -> bool {
         self.section_collapsed
             .get(section.key())

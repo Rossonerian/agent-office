@@ -92,6 +92,7 @@ impl UiTheme {
 
     pub fn from_key(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "office" => UiTheme::Office,
             "linear" => UiTheme::Linear,
             "mocha" => UiTheme::Mocha,
             "macchiato" => UiTheme::Macchiato,

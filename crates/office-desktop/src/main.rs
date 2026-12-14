@@ -492,6 +492,7 @@ impl DesktopApp {
             }
             UiAction::ToggleReducedMotion(on) => {
                 self.state.reduced_motion = on;
+                self.renderer.set_reduced_motion(on);
                 self.state.persist_now(now_ms);
                 let msg = if on {
                     "Reduced motion enabled"

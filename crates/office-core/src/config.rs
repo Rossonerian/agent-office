@@ -153,7 +153,7 @@ impl Default for DesktopLayoutConfig {
 }
 
 fn default_ui_theme() -> String {
-    "linear".into()
+    "office".into()
 }
 
 fn default_agents_view() -> String {
@@ -659,7 +659,7 @@ provider_cmd = "claude-usage --json"
     fn desktop_config_defaults_and_roundtrips() {
         let legacy: Config = toml::from_str("fps = 12\n").unwrap();
         assert_eq!(legacy.desktop, DesktopConfig::default());
-        assert_eq!(legacy.desktop.ui_theme, "linear");
+        assert_eq!(legacy.desktop.ui_theme, "office");
         assert_eq!(legacy.desktop.agents_view, "cards");
         assert_eq!(legacy.desktop.layout_preset, "command");
 
