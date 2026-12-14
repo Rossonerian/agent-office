@@ -3,7 +3,13 @@
 //!
 //! Paths are overridable for testing: `OFFICE_CLAUDE_SETTINGS`, `OFFICE_GEMINI_PLUGINS`, and
 //! `OFFICE_OPENCODE_PLUGINS` (default ~/.config/opencode/plugins).
-use office_core::{assets, config::Config, paths, whiteboard};
+use office_core::{
+    assets,
+    config::Config,
+    paths,
+    term::{TermCaps, TermEnv},
+    whiteboard,
+};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -60,19 +66,26 @@ fn hook_bin_name() -> &'static str {
     }
 }
 
-/// office-hook next to the running `office`, then ~/.cargo/bin, then PATH.
-pub fn find_office_hook() -> Option<PathBuf> {
-    let bin = hook_bin_name();
-    let next = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(bin)));
-    let cargo = dirs::home_dir().map(|h| h.join(".cargo").join("bin").join(bin));
-    if let Some(p) = [next, cargo].into_iter().flatten().find(|p| p.is_file()) {
-        return Some(p);
+fn find_sibling_binary(exe: &Path, bin_name: &str) -> Option<PathBuf> {
+    let cand = std::fs::canonicalize(exe).ok()?.parent()?.join(bin_name);
+    let meta = std::fs::symlink_metadata(&cand).ok()?;
+    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+        Some(cand)
+    } else {
+        None
     }
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|d| d.join(bin))
-        .find(|p| p.is_file())
+}
+
+/// Resolve `office-hook` strictly beside the canonical running `office` executable.
+/// Never falls back to `~/.cargo/bin`, `PATH`, or CWD, and refuses symlinks / non-regular files.
+fn find_office_hook_next_to(exe: &Path) -> Option<PathBuf> {
+    find_sibling_binary(exe, hook_bin_name())
+}
+
+/// Resolve `office-hook` strictly beside the canonical running `office` executable.
+pub fn find_office_hook() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    find_office_hook_next_to(&exe)
 }
 
 /// office-desktop binary name for the current platform.
@@ -87,13 +100,7 @@ fn desktop_bin_name() -> &'static str {
 /// SEC-7: resolve `office-desktop` exclusively from the canonical parent directory of `exe`.
 /// Never falls back to `PATH` or CWD, and refuses symlinks / non-regular files.
 fn find_office_desktop_next_to(exe: &Path) -> Option<PathBuf> {
-    let cand = std::fs::canonicalize(exe).ok()?.parent()?.join(desktop_bin_name());
-    let meta = std::fs::symlink_metadata(&cand).ok()?;
-    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-        Some(cand)
-    } else {
-        None
-    }
+    find_sibling_binary(exe, desktop_bin_name())
 }
 
 /// Resolve `office-desktop` strictly beside the canonical running `office` executable (SEC-7).
@@ -250,24 +257,42 @@ fn is_ours(cmd: &str) -> bool {
     (cmd.contains(MARKER) || cmd.contains("--source ")) && cmd.contains("office-hook")
 }
 
-pub fn install_hooks(claude: bool, antigravity: bool, opencode: bool, uninstall: bool) -> anyhow::Result<()> {
-    let cfg = Config::load();
-    let permission = std::env::args().any(|a| a == "--permission") || cfg.permission_timeout_s > 0;
+fn persist_permission_timeout(timeout_s: u64) -> anyhow::Result<()> {
+    let cf = paths::config_file();
+    let mut cfg = Config::load();
+    if cfg.permission_timeout_s == 0 {
+        cfg.permission_timeout_s = timeout_s;
+        let text = toml::to_string_pretty(&cfg)?;
+        paths::atomic_write(&cf, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn install_hooks(
+    claude: bool,
+    antigravity: bool,
+    opencode: bool,
+    uninstall: bool,
+    permission: bool,
+) -> anyhow::Result<()> {
+    let mut cfg = Config::load();
+    if permission && !uninstall && cfg.permission_timeout_s == 0 {
+        cfg.permission_timeout_s = 60;
+        let _ = persist_permission_timeout(60);
+    }
+    let enable_perm = permission || cfg.permission_timeout_s > 0;
     let hook = if uninstall {
         None
     } else {
         Some(find_office_hook().ok_or_else(|| {
-            anyhow::anyhow!("office-hook not found next to this binary or in ~/.cargo/bin (cargo install --path crates/office-hook)")
+            anyhow::anyhow!("office-hook not found next to this binary (install `office-hook` alongside `office`)")
         })?)
     };
     if claude {
         let path = claude_settings_path();
-        let perm = permission && cfg.permission_timeout_s > 0;
+        let perm = enable_perm && cfg.permission_timeout_s > 0;
         let changed = update_claude_settings(&path, hook.as_deref(), perm, cfg.permission_timeout_s, cfg.question_timeout_s)?;
         println!("claude: {} {}", if changed { "updated" } else { "unchanged" }, path.display());
-        if permission && cfg.permission_timeout_s == 0 && !uninstall {
-            println!("claude: PermissionRequest not installed (set permission_timeout_s > 0 in {})", paths::config_file().display());
-        }
     }
     if antigravity {
         let dir = gemini_plugins_dir().join(AG_PLUGIN);
@@ -292,6 +317,180 @@ pub fn install_hooks(claude: bool, antigravity: bool, opencode: bool, uninstall:
             None => remove_opencode_plugin(&dir)?,
         };
         println!("opencode: {} {}", if changed { if uninstall { "removed" } else { "installed" } } else { "unchanged" }, dir.display());
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SetupOutcome {
+    claude: Result<String, String>,
+    antigravity: Result<String, String>,
+    opencode: Result<String, String>,
+}
+
+impl SetupOutcome {
+    fn has_err(&self) -> bool {
+        self.claude.is_err() || self.antigravity.is_err() || self.opencode.is_err()
+    }
+}
+
+fn apply_setup_hooks(hook: &Path, permission: bool, cfg: &mut Config) -> SetupOutcome {
+    if permission && cfg.permission_timeout_s == 0 {
+        cfg.permission_timeout_s = 60;
+        if let Err(e) = persist_permission_timeout(60) {
+            eprintln!("office setup: warning: could not persist permission_timeout_s: {e}");
+        }
+    }
+    apply_setup_hooks_in(
+        hook,
+        permission,
+        cfg,
+        &claude_settings_path(),
+        &gemini_plugins_dir(),
+        &opencode_plugins_dir(),
+    )
+}
+
+fn apply_setup_hooks_in(
+    hook: &Path,
+    permission: bool,
+    cfg: &Config,
+    claude_path: &Path,
+    gemini_dir: &Path,
+    op_dir: &Path,
+) -> SetupOutcome {
+    let perm = (permission || cfg.permission_timeout_s > 0) && cfg.permission_timeout_s > 0;
+
+    let claude = match update_claude_settings(
+        claude_path,
+        Some(hook),
+        perm,
+        cfg.permission_timeout_s,
+        cfg.question_timeout_s,
+    ) {
+        Ok(changed) => Ok(format!(
+            "{} {}",
+            if changed { "updated" } else { "unchanged" },
+            claude_path.display()
+        )),
+        Err(e) => Err(format!("{}: {e}", claude_path.display())),
+    };
+
+    let ag_dir = gemini_dir.join(AG_PLUGIN);
+    let antigravity = match write_antigravity_plugin(&ag_dir, hook) {
+        Ok(()) => Ok(format!("wrote {}", ag_dir.display())),
+        Err(e) => Err(format!("{}: {e}", ag_dir.display())),
+    };
+
+    let opencode = match write_opencode_plugin(op_dir, hook) {
+        Ok(changed) => Ok(format!(
+            "{} {}",
+            if changed { "installed" } else { "unchanged" },
+            op_dir.display()
+        )),
+        Err(e) => Err(format!("{}: {e}", op_dir.display())),
+    };
+
+    SetupOutcome {
+        claude,
+        antigravity,
+        opencode,
+    }
+}
+
+fn prompt_yes_no(prompt: &str) -> bool {
+    use std::io::Write;
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn report_readiness(cfg: &Config) {
+    let codex_dir = std::env::var_os("OFFICE_CODEX_SESSIONS")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| cfg.codex.sessions_dir.as_deref().filter(|s| !s.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".codex/sessions"));
+    println!(
+        "   codex        {} [{}]",
+        codex_dir.display(),
+        if codex_dir.is_dir() { "present" } else { "absent" }
+    );
+    let (oh, op) = parse_ollama_endpoint(std::env::var("OLLAMA_HOST").ok().as_deref().or(Some(cfg.ollama.url.as_str())));
+    println!(
+        "   ollama       {oh}:{op} [{}]",
+        if ollama_reachable(&oh, op) { "reachable" } else { "not running" }
+    );
+    let rdir = crate::sources::rosso::rosso_dir();
+    println!(
+        "   rosso        {} [{}]",
+        rdir.display(),
+        if rdir.is_dir() { "present" } else { "absent" }
+    );
+    let route = Path::new(&cfg.agy_route);
+    println!(
+        "   agy-route    {} [{}]",
+        route.display(),
+        if route.exists() { "present" } else { "not found" }
+    );
+}
+
+pub fn setup(yes: bool, permission: bool) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    let hook = find_office_hook().ok_or_else(|| {
+        anyhow::anyhow!("office-hook not found next to this binary (install `office-hook` alongside `office`)")
+    })?;
+    let mut cfg = Config::load();
+    let is_tty = std::io::stdin().is_terminal();
+
+    println!("ROSSO office setup");
+    println!("   office-hook  {}", hook.display());
+    println!("   config       {}", paths::config_file().display());
+    println!("   claude       {}", claude_settings_path().display());
+    println!("   antigravity  {}", gemini_plugins_dir().join(AG_PLUGIN).display());
+    println!("   opencode     {}", opencode_plugins_dir().display());
+    if permission {
+        println!("WARNING: --permission enables remote tool-permission approval (permission_timeout_s = 60).");
+    }
+
+    if !yes && !is_tty {
+        println!("non-interactive stdin (dry-run): no changes written. Re-run with `office setup --yes` to apply.");
+        report_readiness(&cfg);
+        return Ok(());
+    }
+
+    let mut enable_permission = permission;
+    if !yes {
+        if !prompt_yes_no("Proceed with hook setup? [y/N]: ") {
+            println!("setup cancelled.");
+            return Ok(());
+        }
+        if enable_permission && !prompt_yes_no("Confirm enabling remote tool-permission approval? [y/N]: ") {
+            enable_permission = false;
+            println!("skipping --permission (PermissionRequest hook not enabled).");
+        }
+    }
+
+    let outcome = apply_setup_hooks(&hook, enable_permission, &mut cfg);
+    for (name, res) in [
+        ("claude", &outcome.claude),
+        ("antigravity", &outcome.antigravity),
+        ("opencode", &outcome.opencode),
+    ] {
+        match res {
+            Ok(msg) => println!("ok {name:<12} {msg}"),
+            Err(err) => eprintln!("-- {name:<12} ERROR: {err}"),
+        }
+    }
+    report_readiness(&cfg);
+
+    if outcome.has_err() {
+        anyhow::bail!("one or more integrations failed during setup");
     }
     Ok(())
 }
@@ -433,23 +632,20 @@ pub fn update_claude_settings(
     if original.as_deref() == Some(text.as_str()) {
         return Ok(false);
     }
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let orig_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!("refusing to write through symlink: {}", path.display());
+    }
+    let orig_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
     if let Some(orig) = &original {
         let prefix = format!("{}.bak-office-", path.file_name().and_then(|s| s.to_str()).unwrap_or("settings.json"));
         let bak = path.with_file_name(format!("{prefix}{}", paths::now_ms() / 1000));
         write_backup(&bak, orig, orig_perms.as_ref())?;
         prune_backups(path, &prefix);
     }
-    if let Some(d) = target.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = target.with_extension("json.office-tmp");
-    std::fs::write(&tmp, &text)?;
+    paths::atomic_write(path, text.as_bytes())?;
     if let Some(perms) = orig_perms {
-        let _ = std::fs::set_permissions(&tmp, perms);
+        let _ = std::fs::set_permissions(path, perms);
     }
-    std::fs::rename(&tmp, &target)?;
     Ok(true)
 }
 
@@ -810,7 +1006,10 @@ pub fn render_opencode_plugin(hook: &Path) -> anyhow::Result<(String, &'static s
 }
 
 pub fn doctor() -> anyhow::Result<()> {
-    let cfg = Config::load();
+    doctor_with(&Config::load())
+}
+
+pub fn doctor_with(cfg: &Config) -> anyhow::Result<()> {
     let ok = |b: bool| if b { "ok " } else { "-- " };
     println!("ROSSO office doctor");
     let cur_ver = env!("CARGO_PKG_VERSION");
@@ -818,6 +1017,26 @@ pub fn doctor() -> anyhow::Result<()> {
     match &exe {
         Some(e) => println!("ok running      office {cur_ver} ({})", e.display()),
         None => println!("-- running      office {cur_ver} (current_exe unavailable)"),
+    }
+    let caps = TermCaps::detect(&TermEnv::from_process(), &cfg.terminal);
+    println!(
+        "   terminal     color={:?}, glyphs={:?}, mux={:?}, protocol={:?}, reduced_motion={}, dumb={}",
+        caps.color, caps.glyphs, caps.multiplexer, caps.protocol, caps.reduced_motion, caps.is_dumb
+    );
+    match std::env::var("OFFICE_CONFIG_DIR") {
+        Ok(raw) if !raw.is_empty() => {
+            let effective = paths::config_dir();
+            if effective == Path::new(&raw) {
+                println!("ok config-dir   {} [OFFICE_CONFIG_DIR accepted]", raw);
+            } else {
+                println!(
+                    "-- config-dir   {} [OFFICE_CONFIG_DIR rejected/unsafe; fallback {}]",
+                    raw,
+                    effective.display()
+                );
+            }
+        }
+        _ => println!("   config-dir   {} [default]", paths::config_dir().display()),
     }
     let office_on_path = find_all_in_path(&exe_name("office"));
     let hooks_on_path = find_all_in_path(hook_bin_name());
@@ -1088,10 +1307,280 @@ pub fn doctor() -> anyhow::Result<()> {
         println!("-- agy-route    {} not found", route.display());
     }
 
+    let rdir = crate::sources::rosso::rosso_dir();
+    println!(
+        "{}rosso        {} [{}]",
+        ok(rdir.is_dir()),
+        rdir.display(),
+        if rdir.is_dir() { "present" } else { "absent" }
+    );
     let tdir = paths::claude_dir().join("projects");
     let recent = count_recent_jsonl(&tdir, 0);
     println!("{}transcripts  {} [{recent} modified in the last 2h]", ok(tdir.exists()), tdir.display());
     println!("   permission   timeout {} s ({})", cfg.permission_timeout_s, if cfg.permission_timeout_s > 0 { "approve/deny on" } else { "off" });
+    Ok(())
+}
+
+const OWNED_LEGACY_BINS: &[&str] = &[
+    "office",
+    "office.exe",
+    "office-hook",
+    "office-hook.exe",
+    "office-desktop",
+    "office-desktop.exe",
+];
+
+fn is_owned_office_binary(name: &str) -> bool {
+    if name.to_ascii_lowercase().starts_with("pixtuoid") {
+        return false;
+    }
+    OWNED_LEGACY_BINS.contains(&name)
+}
+
+fn is_homebrew_cellar(path: &Path) -> bool {
+    let check = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        s.contains("/Cellar/office_mode/")
+    };
+    if check(path) {
+        return true;
+    }
+    std::fs::canonicalize(path).is_ok_and(|c| check(&c))
+}
+
+fn allowlisted_legacy_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(h) = home {
+        dirs.push(h.join(".cargo").join("bin"));
+        dirs.push(h.join(".local").join("bin"));
+        dirs.push(h.join("Library/Application Support/OpenCodeTeam/bin"));
+    }
+    #[cfg(unix)]
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+fn collect_referenced_hook_bins() -> Vec<(&'static str, String)> {
+    let mut refs = Vec::new();
+    if let Ok(s) = std::fs::read_to_string(claude_settings_path()) {
+        if let Ok(v) = serde_json::from_str::<Value>(&s) {
+            for b in count_ours(&v, None).bins {
+                refs.push(("claude", b));
+            }
+        }
+    }
+    let ag = gemini_plugins_dir().join(AG_PLUGIN).join("hooks.json");
+    if let Ok(s) = std::fs::read_to_string(&ag) {
+        if let Ok(v) = serde_json::from_str::<Value>(&s) {
+            if let Some(b) = antigravity_embedded_hook(&v) {
+                refs.push(("antigravity", b));
+            }
+        }
+    }
+    let op = opencode_plugins_dir().join("agent-office.ts");
+    if let Ok(s) = std::fs::read_to_string(&op) {
+        if let Some(b) = opencode_embedded_hook(&s) {
+            refs.push(("opencode", b));
+        }
+    }
+    refs
+}
+
+fn collect_advisory_legacy_bundles(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(h) = home {
+        candidates.push(h.join("Applications/Agent Office.app"));
+        candidates.push(h.join(".local/share/applications/office-desktop.desktop"));
+        candidates.push(h.join(".local/share/applications/agent-office.desktop"));
+        candidates.push(h.join(".local/share/office_mode"));
+        candidates.push(h.join("Desktop/Launch Agent Office.cmd"));
+        candidates.push(h.join("Launch Agent Office.cmd"));
+    }
+    candidates.push(PathBuf::from("/Applications/Agent Office.app"));
+    candidates.push(PathBuf::from("/usr/local/share/office_mode"));
+    candidates.push(PathBuf::from("/opt/homebrew/share/office_mode"));
+    candidates.into_iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CleanupAction {
+    ExemptActiveDir,
+    HomebrewCellar,
+    SymlinkToActive,
+    SymlinkRefused,
+    DirectoryRefused,
+    NonOwnedRefused,
+    OutsideAllowlist,
+    ReferencedHook(&'static str),
+    WouldDelete,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CleanupEntry {
+    path: PathBuf,
+    action: CleanupAction,
+}
+
+fn evaluate_legacy_candidate(
+    cand: &Path,
+    active_dir: Option<&Path>,
+    referenced_hooks: &[(&'static str, String)],
+    allowlisted_dir: bool,
+) -> Option<CleanupAction> {
+    let meta = std::fs::symlink_metadata(cand).ok()?;
+    let name = cand.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !is_owned_office_binary(name) {
+        return Some(CleanupAction::NonOwnedRefused);
+    }
+    if meta.file_type().is_dir() {
+        return Some(CleanupAction::DirectoryRefused);
+    }
+    if is_homebrew_cellar(cand) {
+        return Some(CleanupAction::HomebrewCellar);
+    }
+    if let Some(adir) = active_dir {
+        if let Some(parent) = cand.parent() {
+            if same_path(parent, adir) {
+                return Some(CleanupAction::ExemptActiveDir);
+            }
+        }
+        if meta.file_type().is_symlink() {
+            if let Ok(canon) = std::fs::canonicalize(cand) {
+                if canon.parent().is_some_and(|p| same_path(p, adir)) || canon == adir {
+                    return Some(CleanupAction::SymlinkToActive);
+                }
+            }
+            return Some(CleanupAction::SymlinkRefused);
+        }
+    } else if meta.file_type().is_symlink() {
+        return Some(CleanupAction::SymlinkRefused);
+    }
+    for (tool, bin) in referenced_hooks {
+        if same_path(cand, Path::new(bin)) {
+            return Some(CleanupAction::ReferencedHook(tool));
+        }
+    }
+    if !allowlisted_dir {
+        return Some(CleanupAction::OutsideAllowlist);
+    }
+    Some(CleanupAction::WouldDelete)
+}
+
+fn cleanup_legacy_in(
+    apply: bool,
+    active_exe: Option<&Path>,
+    legacy_dirs: &[PathBuf],
+    extra_scan_paths: &[PathBuf],
+    referenced_hooks: &[(&'static str, String)],
+    advisory_bundles: &[PathBuf],
+) -> anyhow::Result<Vec<CleanupEntry>> {
+    let active_dir = active_exe
+        .and_then(|e| std::fs::canonicalize(e).ok())
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut entries: Vec<CleanupEntry> = Vec::new();
+
+    for dir in legacy_dirs {
+        for bin in OWNED_LEGACY_BINS {
+            let cand = dir.join(bin);
+            if seen.contains(&cand) {
+                continue;
+            }
+            let Some(mut action) = evaluate_legacy_candidate(&cand, active_dir.as_deref(), referenced_hooks, true) else {
+                continue;
+            };
+            seen.push(cand.clone());
+            if apply && action == CleanupAction::WouldDelete {
+                std::fs::remove_file(&cand)?;
+                action = CleanupAction::Deleted;
+            }
+            entries.push(CleanupEntry { path: cand, action });
+        }
+    }
+
+    for cand in extra_scan_paths {
+        if seen.contains(cand) {
+            continue;
+        }
+        let Some(action) = evaluate_legacy_candidate(cand, active_dir.as_deref(), referenced_hooks, false) else {
+            continue;
+        };
+        seen.push(cand.clone());
+        entries.push(CleanupEntry { path: cand.clone(), action });
+    }
+
+    println!(
+        "office cleanup-legacy ({})",
+        if apply { "apply" } else { "dry-run" }
+    );
+    if entries.is_empty() && advisory_bundles.is_empty() {
+        println!("   no legacy office binaries or bundles found");
+        return Ok(entries);
+    }
+    for e in &entries {
+        match &e.action {
+            CleanupAction::ExemptActiveDir => {
+                println!("exempt  {} [in active binary directory]", e.path.display());
+            }
+            CleanupAction::HomebrewCellar => {
+                println!("brew    {} [Homebrew Cellar install; run `brew uninstall office_mode`]", e.path.display());
+            }
+            CleanupAction::SymlinkToActive => {
+                println!("skip    {} [symlink to active install]", e.path.display());
+            }
+            CleanupAction::SymlinkRefused => {
+                println!("skip    {} [refusing symlink]", e.path.display());
+            }
+            CleanupAction::DirectoryRefused => {
+                println!("skip    {} [refusing directory]", e.path.display());
+            }
+            CleanupAction::NonOwnedRefused => {
+                println!("skip    {} [non-owned binary]", e.path.display());
+            }
+            CleanupAction::OutsideAllowlist => {
+                println!("advisory {} [outside allowlisted legacy dirs; not deleted]", e.path.display());
+            }
+            CleanupAction::ReferencedHook(tool) => {
+                println!(
+                    "warn    {} [still referenced by {tool} hook config; run `office setup` first]",
+                    e.path.display()
+                );
+            }
+            CleanupAction::WouldDelete => {
+                println!("would-remove {} [run with --apply to delete]", e.path.display());
+            }
+            CleanupAction::Deleted => {
+                println!("removed {}", e.path.display());
+            }
+        }
+    }
+    for bundle in advisory_bundles {
+        println!("advisory {} [non-binary legacy bundle; remove manually if unused]", bundle.display());
+    }
+    Ok(entries)
+}
+
+pub fn cleanup_legacy(apply: bool) -> anyhow::Result<()> {
+    let exe = std::env::current_exe().ok();
+    let home = dirs::home_dir();
+    let legacy_dirs = allowlisted_legacy_bin_dirs(home.as_deref());
+    let mut extra_scan: Vec<PathBuf> = Vec::new();
+    for bin in OWNED_LEGACY_BINS {
+        extra_scan.extend(find_all_in_path(bin));
+        #[cfg(unix)]
+        extra_scan.push(PathBuf::from("/opt/homebrew/bin").join(bin));
+    }
+    let refs = collect_referenced_hook_bins();
+    let bundles = collect_advisory_legacy_bundles(home.as_deref());
+    cleanup_legacy_in(
+        apply,
+        exe.as_deref(),
+        &legacy_dirs,
+        &extra_scan,
+        &refs,
+        &bundles,
+    )?;
     Ok(())
 }
 
@@ -1629,6 +2118,193 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&link_dir);
         }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_office_hook_enforces_sibling_only_and_rejects_symlinks_and_dirs() {
+        let d = tmpdir("hook-sibling");
+        let exe = d.join("office");
+        std::fs::write(&exe, b"fake-office").unwrap();
+
+        assert_eq!(find_office_hook_next_to(&exe), None);
+
+        let cand = d.join(hook_bin_name());
+        std::fs::create_dir(&cand).unwrap();
+        assert_eq!(find_office_hook_next_to(&exe), None);
+        std::fs::remove_dir(&cand).unwrap();
+
+        std::fs::write(&cand, b"fake-hook").unwrap();
+        let expected = std::fs::canonicalize(&exe).unwrap().parent().unwrap().join(hook_bin_name());
+        assert_eq!(find_office_hook_next_to(&exe), Some(expected.clone()));
+
+        #[cfg(unix)]
+        {
+            let link_dir = tmpdir("hook-sibling-link");
+            let exe_link = link_dir.join("office");
+            std::os::unix::fs::symlink(&exe, &exe_link).unwrap();
+            assert_eq!(find_office_hook_next_to(&exe_link), Some(expected));
+
+            let real_target = link_dir.join("real-hook");
+            std::fs::write(&real_target, b"real").unwrap();
+            std::fs::remove_file(&cand).unwrap();
+            std::os::unix::fs::symlink(&real_target, &cand).unwrap();
+            assert_eq!(find_office_hook_next_to(&exe), None);
+
+            let _ = std::fs::remove_dir_all(&link_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cleanup_legacy_exempts_active_dir_and_symlinks_to_active() {
+        let d = tmpdir("cleanup-active");
+        let active_dir = d.join("active");
+        let legacy_dir = d.join("legacy");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        let active_exe = active_dir.join("office");
+        let active_hook = active_dir.join("office-hook");
+        std::fs::write(&active_exe, b"exe").unwrap();
+        std::fs::write(&active_hook, b"hook").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&active_hook, legacy_dir.join("office-hook")).unwrap();
+        }
+
+        let entries = cleanup_legacy_in(
+            true,
+            Some(&active_exe),
+            &[active_dir.clone(), legacy_dir.clone()],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        assert!(active_exe.is_file());
+        assert!(active_hook.is_file());
+        assert!(entries.iter().any(|e| e.path == active_dir.join("office") && e.action == CleanupAction::ExemptActiveDir));
+        assert!(entries.iter().any(|e| e.path == active_dir.join("office-hook") && e.action == CleanupAction::ExemptActiveDir));
+        #[cfg(unix)]
+        {
+            assert!(std::fs::symlink_metadata(legacy_dir.join("office-hook")).is_ok());
+            assert!(entries.iter().any(|e| e.path == legacy_dir.join("office-hook") && e.action == CleanupAction::SymlinkToActive));
+        }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cleanup_legacy_detects_homebrew_cellar_and_advises_only() {
+        let d = tmpdir("cleanup-cellar");
+        let cellar_bin = d.join("Cellar/office_mode/2.1.0/bin");
+        let brew_bin = d.join("homebrew/bin");
+        std::fs::create_dir_all(&cellar_bin).unwrap();
+        std::fs::create_dir_all(&brew_bin).unwrap();
+
+        let cellar_office = cellar_bin.join("office");
+        std::fs::write(&cellar_office, b"brew-office").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&cellar_office, brew_bin.join("office")).unwrap();
+
+        let scan = if cfg!(unix) {
+            vec![brew_bin.join("office"), cellar_office.clone()]
+        } else {
+            vec![cellar_office.clone()]
+        };
+
+        let entries = cleanup_legacy_in(true, None, &[], &scan, &[], &[]).unwrap();
+        assert!(cellar_office.is_file());
+        assert!(entries.iter().all(|e| e.action == CleanupAction::HomebrewCellar));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cleanup_legacy_protects_referenced_hooks_and_respects_dry_run() {
+        let d = tmpdir("cleanup-refs");
+        let legacy_dir = d.join("legacy_bin");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        let ref_hook = legacy_dir.join("office-hook");
+        let stale_office = legacy_dir.join("office");
+        std::fs::write(&ref_hook, b"referenced-hook").unwrap();
+        std::fs::write(&stale_office, b"stale-office").unwrap();
+
+        let refs = vec![("claude", ref_hook.to_string_lossy().into_owned())];
+
+        // Dry run deletes nothing
+        let dry = cleanup_legacy_in(false, None, &[legacy_dir.clone()], &[], &refs, &[]).unwrap();
+        assert!(ref_hook.is_file());
+        assert!(stale_office.is_file());
+        assert!(dry.iter().any(|e| e.path == ref_hook && e.action == CleanupAction::ReferencedHook("claude")));
+        assert!(dry.iter().any(|e| e.path == stale_office && e.action == CleanupAction::WouldDelete));
+
+        // Apply deletes unreferenced legacy binary, keeps referenced hook
+        let applied = cleanup_legacy_in(true, None, &[legacy_dir.clone()], &[], &refs, &[]).unwrap();
+        assert!(ref_hook.is_file());
+        assert!(!stale_office.exists());
+        assert!(applied.iter().any(|e| e.path == ref_hook && e.action == CleanupAction::ReferencedHook("claude")));
+        assert!(applied.iter().any(|e| e.path == stale_office && e.action == CleanupAction::Deleted));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cleanup_legacy_refuses_pixtuoid_and_non_owned_binaries() {
+        assert!(!is_owned_office_binary("pixtuoid"));
+        assert!(!is_owned_office_binary("pixtuoid-hook"));
+        assert!(!is_owned_office_binary("PixtuoidOffice"));
+        assert!(!is_owned_office_binary("custom-tool"));
+        assert!(is_owned_office_binary("office"));
+        assert!(is_owned_office_binary("office-hook"));
+
+        let d = tmpdir("cleanup-pixtuoid");
+        let legacy_dir = d.join("bin");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let pix = legacy_dir.join("pixtuoid-hook");
+        std::fs::write(&pix, b"keep-me").unwrap();
+
+        let entries = cleanup_legacy_in(
+            true,
+            None,
+            &[legacy_dir.clone()],
+            &[pix.clone()],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(pix.is_file());
+        assert!(entries.iter().any(|e| e.path == pix && e.action == CleanupAction::NonOwnedRefused));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn setup_isolates_per_tool_errors() {
+        let d = tmpdir("setup-isolate");
+        let hook = d.join("office-hook");
+        std::fs::write(&hook, b"fake-hook").unwrap();
+
+        let claude_path = d.join("claude/settings.json");
+        std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        std::fs::write(&claude_path, "{ not valid json").unwrap();
+
+        let gemini_dir = d.join("gemini/plugins");
+        let opencode_dir = d.join("opencode/plugins");
+        let cfg = Config::default();
+
+        let outcome = apply_setup_hooks_in(&hook, false, &cfg, &claude_path, &gemini_dir, &opencode_dir);
+        assert!(outcome.claude.is_err());
+        assert!(outcome.antigravity.is_ok());
+        assert!(outcome.opencode.is_ok());
+        assert!(gemini_dir.join(AG_PLUGIN).join("hooks.json").is_file());
+        assert!(opencode_dir.join("agent-office.ts").is_file());
 
         let _ = std::fs::remove_dir_all(&d);
     }
