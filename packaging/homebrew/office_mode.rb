@@ -40,7 +40,7 @@ class OfficeMode < Formula
     <<~EOS
       office_mode installs `office`, `office_mode`, `office-hook`, and `office-desktop` (`office desktop`).
       To wire Claude Code and Antigravity hooks automatically, run:
-        office install-hooks
+        office setup
         office doctor
     EOS
   end

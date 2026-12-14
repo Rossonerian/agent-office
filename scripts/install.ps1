@@ -19,6 +19,26 @@ $Repo = "Rossonerian/agent-office"
 $Target = "x86_64-pc-windows-msvc"
 $StartMenuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "Agent Office.lnk"
 
+function Assert-SafeInstallDir {
+    param([string]$PathValue)
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        throw "InstallDir must not be empty."
+    }
+    $full = [System.IO.Path]::GetFullPath($PathValue).TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+    if ($full -eq $root) {
+        throw "Refusing to use drive root as InstallDir: $PathValue"
+    }
+    if ($HOME -and ($full -ieq [System.IO.Path]::GetFullPath($HOME).TrimEnd('\', '/'))) {
+        throw "Refusing to use HOME as InstallDir: $PathValue"
+    }
+    if ($env:USERPROFILE -and ($full -ieq [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/'))) {
+        throw "Refusing to use USERPROFILE as InstallDir: $PathValue"
+    }
+}
+
+Assert-SafeInstallDir $InstallDir
+
 if ($Uninstall) {
     Write-Host "Removing office_mode from $InstallDir ..."
     if (Test-Path $InstallDir) {
@@ -45,6 +65,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ([string]::IsNullOrWhiteSpace($Version)) {
         throw "Could not determine latest release tag from GitHub."
     }
+}
+
+if ($Version -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+    throw "Invalid version tag: $Version"
 }
 
 $Archive = "office_mode-$Version-$Target.zip"
@@ -125,7 +149,8 @@ try {
     Write-Host ""
     Write-Host "Installed office_mode ($Version) to $InstallDir"
     Write-Host "Next steps:"
-    Write-Host "  office install-hooks   # wire Claude Code + Antigravity hooks"
+    Write-Host "  office setup           # wire Claude Code + Antigravity hooks"
+    Write-Host "  office cleanup-legacy  # remove legacy/duplicate binaries (dry-run by default)"
     Write-Host "  office doctor          # check setup & bundled themes"
     Write-Host "  office desktop --demo  # preview native desktop app (or run 'office-desktop.exe' directly)"
     Write-Host "  office demo            # preview terminal office with synthetic agents"
