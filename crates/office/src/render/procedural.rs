@@ -1,6 +1,6 @@
 //! The built-in `procedural` theme: every logical sprite drawn in code (original art).
 //! Other themes use these as fallbacks, coloured by their `[colors]` table.
-use super::canvas::{fill, outline, put, rgb, shade, Col};
+use super::canvas::{fill, outline, put, rgb, shade, with_alpha, Col};
 use image::RgbaImage;
 use std::collections::HashMap;
 
@@ -516,4 +516,91 @@ pub fn council_table(c: &Colors) -> RgbaImage {
     fill(&mut i, 1, 32, w - 2, 1, shade(edge, 1.2));
     fill(&mut i, 1, 34, w - 2, 1, shade(edge, 0.75));
     i
+}
+
+/// Tall warm standing floor lamp (11×26).
+pub fn standing_lamp(c: &Colors) -> RgbaImage {
+    let mut i = RgbaImage::new(11, 26);
+    let amber = rgb(0xf4c76b);
+    fill(&mut i, 2, 0, 7, 1, shade(amber, 1.15));
+    fill(&mut i, 1, 1, 9, 4, amber);
+    fill(&mut i, 2, 4, 7, 1, rgb(0xffeaa8));
+    fill(&mut i, 5, 5, 1, 19, c.metal);
+    fill(&mut i, 2, 24, 7, 2, shade(c.metal, 0.75));
+    fill(&mut i, 2, 24, 7, 1, shade(c.metal, 1.25));
+    i
+}
+
+/// Larger lush potted floor plant (16×24).
+pub fn floor_plant(c: &Colors) -> RgbaImage {
+    let mut i = RgbaImage::new(16, 24);
+    let leaf = c.plant;
+    let dark = shade(leaf, 0.72);
+    let light = shade(leaf, 1.25);
+    for (x, y, w, h) in [(6, 0, 4, 5), (2, 3, 5, 6), (9, 2, 5, 6), (0, 7, 5, 5), (11, 7, 5, 5), (4, 5, 8, 9)] {
+        fill(&mut i, x, y, w, h, leaf);
+    }
+    for (x, y) in [(7, 1), (3, 4), (11, 3), (1, 8), (13, 8), (7, 6)] {
+        put(&mut i, x, y, light);
+    }
+    for (x, y) in [(5, 12), (10, 11), (2, 11), (13, 11)] {
+        put(&mut i, x, y, dark);
+    }
+    fill(&mut i, 3, 15, 10, 2, shade(c.pot, 1.15));
+    fill(&mut i, 4, 17, 8, 6, c.pot);
+    fill(&mut i, 5, 23, 6, 1, shade(c.pot, 0.7));
+    i
+}
+
+/// Procedural cobweb & dust overlay for a long-stale desk corner at `(ox, oy)`.
+pub fn draw_cobweb(img: &mut RgbaImage, ox: i32, oy: i32) {
+    let web = with_alpha(rgb(0xd8dde4), 145);
+    let dust = with_alpha(rgb(0xbec5cf), 110);
+    for k in 0..8 {
+        put(img, ox + k, oy + k / 2, web);
+        put(img, ox + k / 2, oy + k, web);
+        put(img, ox + k, oy + k, web);
+    }
+    fill(img, ox + 2, oy + 1, 4, 1, web);
+    fill(img, ox + 1, oy + 2, 1, 4, web);
+    put(img, ox + 10, oy + 4, dust);
+    put(img, ox + 6, oy + 8, dust);
+    put(img, ox + 14, oy + 6, dust);
+}
+
+/// Animated smoke puffs rising from an errored workstation at `(ox, oy)`.
+pub fn draw_error_smoke(img: &mut RgbaImage, ox: i32, oy: i32, t: u64) {
+    let phase = ((t / 220) % 4) as i32;
+    let c1 = with_alpha(rgb(0x6c737f), 170);
+    let c2 = with_alpha(rgb(0x959ca8), 125);
+    fill(img, ox + (phase % 2), oy - phase, 3, 2, c1);
+    fill(img, ox + 2 - (phase % 2), oy - 3 - phase, 2, 2, c2);
+    put(img, ox + 1 + (phase % 2), oy - 6 - phase, c2);
+}
+
+/// Bright spark between two high-fiving peers centered at `(cx, cy)`.
+pub fn draw_high_five_spark(img: &mut RgbaImage, cx: i32, cy: i32, t: u64) {
+    let gold = rgb(0xf8d24a);
+    let core = rgb(0xfff7c2);
+    let spread = if (t / 180).is_multiple_of(2) { 2 } else { 3 };
+    put(img, cx, cy, core);
+    put(img, cx - spread, cy, gold);
+    put(img, cx + spread, cy, gold);
+    put(img, cx, cy - spread, gold);
+    put(img, cx, cy + spread, gold);
+}
+
+/// Tiny peer chat bubble with animated dots centered at `(cx, cy)`.
+pub fn draw_peer_chat_dots(img: &mut RgbaImage, cx: i32, cy: i32, t: u64) {
+    let bg = rgb(0x1f2530);
+    let border = rgb(0x63b3ed);
+    let dot_hi = rgb(0xf4f1e8);
+    let dot_lo = rgb(0x6f7b8f);
+    fill(img, cx - 5, cy - 3, 11, 5, border);
+    fill(img, cx - 4, cy - 2, 9, 3, bg);
+    let active = ((t / 300) % 3) as i32;
+    for i in 0..3 {
+        let col = if i == active { dot_hi } else { dot_lo };
+        put(img, cx - 3 + i * 3, cy - 1, col);
+    }
 }

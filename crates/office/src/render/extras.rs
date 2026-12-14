@@ -148,6 +148,18 @@ pub fn draw_entry_tag(img: &mut RgbaImage, th: &Theme, x: i32, y: i32, tag: &str
     w
 }
 
+/// Draw a compact `#pos` queue line badge centered at `cx`, top at `y`.
+pub fn draw_queue_badge(img: &mut RgbaImage, th: &Theme, cx: i32, y: i32, pos: u32) -> [i32; 4] {
+    let label = format!("#{pos}");
+    let w = font::text_width(&label) + 4;
+    let h = font::GLYPH_H + 2;
+    let x = cx - w / 2;
+    outline(img, x, y, w, h, th.fx.apply(rgb(0xf2b134)));
+    fill(img, x + 1, y + 1, w - 2, h - 2, th.fx.apply(rgb(0x1b2029)));
+    font::draw_text(img, x + 2, y + 1, &label, th.fx.apply(rgb(0xf4f1e8)));
+    [x, y, w, h]
+}
+
 /// The guard's name tag text.
 pub const GUARD_TAG: &str = "SECURITY";
 
