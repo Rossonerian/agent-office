@@ -956,13 +956,13 @@ impl Renderer {
         }
 
         // Back-wall Pixel Credit / Vault Meter (top-right, next to the CEO corner)
-        let cr_rect = draw_credits_meter(img, decor_t, scene, lay, selected, self.hover.as_deref(), t);
+        let cr_rect = draw_credits_meter(img, decor_t, scene, lay, selected, self.hover.as_deref(), anim_t);
         hits.push((cr_rect, CREDITS_ID.to_string()));
 
         // council round on the meeting-room wall screen
         if let Some(round) = office_core::rosso::council_round(scene) {
             for pod in lay.pods.iter().filter(|p| p.kind == layout::PodKind::Council) {
-                extras::draw_council_steps(img, furn_t, pod.x + POD_W / 2 - 21, pod.y, round.reached, round.current(), t);
+                extras::draw_council_steps(img, furn_t, pod.x + POD_W / 2 - 21, pod.y, round.reached, round.current(), anim_t);
             }
         }
 
@@ -1031,7 +1031,7 @@ impl Renderer {
                     return (&a.id, Place::Hidden);
                 }
                 let qi = queue_pos.get(&a.id).copied().unwrap_or(0);
-                let base = place_with(a, lay, t, qi, self.show.ambient);
+                let base = place_with(a, lay, anim_t, qi, self.show.ambient);
                 let p = match trips.get(&a.id) {
                     Some(tr) if !matches!(base, Place::Hidden) => tr.place,
                     _ => base,
@@ -1118,7 +1118,7 @@ impl Renderer {
                     if !near_side {
                         blit(img, &council_table, px + tx, py + ty);
                     }
-                    draw_council_seat(img, furn_t, chair_back.as_ref(), (ox, oy, d), at_desk.map(|(a, _)| a), t);
+                    draw_council_seat(img, furn_t, chair_back.as_ref(), (ox, oy, d), at_desk.map(|(a, _)| a), anim_t);
                     continue;
                 }
                 let desk_top = oy + 48 - desk.h();
@@ -1136,7 +1136,7 @@ impl Renderer {
                 let mon = furn_t.sprite(if on_state.is_some() { "monitor_on" } else { "monitor_off" });
                 let mx = (desk_left + 3).max(ox + 13 - mon.w() / 2).min(desk_left + desk_w - mon.w() - 8);
                 let my = desk_top + 4 - mon.h();
-                blit(img, mon.frame((t / 500) as usize), mx, my);
+                blit(img, mon.frame((anim_t / 500) as usize), mx, my);
                 // keyboard, mouse and a mug on the desk top (lit from the top-left)
                 {
                     let ff = |c: u32| furn_t.fx.apply(rgb(c));
@@ -1204,7 +1204,7 @@ impl Renderer {
         // Peer chat dots / high-five spark between nearby free-standing agents
         for pair in free.windows(2) {
             let (a1, x1, y1, w1) = pair[0];
-            let (a2, x2, y2, w2) = pair[1];
+            let (_a2, x2, y2, w2) = pair[1];
             if w1.is_none() && w2.is_none() && (x1 - x2).abs() <= 28 && (y1 - y2).abs() <= 16 {
                 let cx = (x1 + x2) / 2;
                 let cy = (y1 + y2) / 2;
@@ -1252,7 +1252,7 @@ impl Renderer {
         if voting {
             if let Some([cx, cy, _, _]) = lay.ceo {
                 let (vx, vy) = (cx + 6, cy + 12);
-                draw_vote(img, char_t, vx, vy, t);
+                draw_vote(img, char_t, vx, vy, anim_t);
                 reserved.push([vx - 2, vy - font::GLYPH_H - 2, 24, font::GLYPH_H + 12]);
             }
         }
@@ -1277,7 +1277,7 @@ impl Renderer {
             let g = &scene.guard;
             let alert = g.last_deny_ms > 0 && t >= g.last_deny_ms && t - g.last_deny_ms < extras::GUARD_ALERT_MS;
             let (gx, gy) = (lay.door.0 + 24, lay.door.1);
-            extras::draw_guard(img, char_t, gx, gy, alert, t);
+            extras::draw_guard(img, char_t, gx, gy, alert, anim_t);
             hits.push((extras::guard_hit_rect(gx, gy), SECURITY_ID.to_string()));
             guard = Some((gx, gy, alert));
         }
@@ -1300,11 +1300,11 @@ impl Renderer {
             let strip_y = (WALL_H + 2).max(wb_y + wb_h + 2);
             let wave = office_core::rosso::latest_wave(scene);
             if let Some(aj) = office_core::rosso::latest_auto_job(scene).filter(|aj| aj.status == "running" || wave.is_none()) {
-                let t_sec = ((t % 1_000_000) as f32) / 1000.0;
+                let t_sec = ((anim_t % 1_000_000) as f32) / 1000.0;
                 let ar = extras::draw_auto_strip(img, furn_t, lay.w / 2, strip_y, aj, t_sec);
                 reserved.push(ar);
             } else if let Some(w) = wave {
-                let wr = extras::draw_wave_strip(img, furn_t, lay.w / 2, strip_y, w, t);
+                let wr = extras::draw_wave_strip(img, furn_t, lay.w / 2, strip_y, w, anim_t);
                 reserved.push(wr);
             }
         }

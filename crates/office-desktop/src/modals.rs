@@ -451,6 +451,25 @@ impl DispatchModal {
     }
 }
 
+/// Free RAM / Cleanup modal (idle agents, orphan agy processes, brain pruning).
+pub struct FreeRamModal;
+
+impl FreeRamModal {
+    pub fn draw(
+        ctx: &egui::Context,
+        state: &mut DesktopState,
+        scene: &Scene,
+        now_ms: u64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !state.show_free_ram_modal {
+            return;
+        }
+        let mut open = state.show_free_ram_modal;
+        let cands = idle_kill_candidates(scene, now_ms);
+        let idle_mb: u32 = cands.iter().map(|c| c.rss_mb).sum();
+        let orphans = scene.router_extra.orphans;
+
         egui::Window::new("Free RAM & Cleanup")
             .open(&mut open)
             .collapsible(false)

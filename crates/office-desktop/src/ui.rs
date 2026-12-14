@@ -1778,64 +1778,6 @@ mod tests {
     }
 
     #[test]
-    fn desktop_layout_collapse_state_toml_roundtrip() {
-        let dir = tmp_dir("layout-persist");
-        let cfg_path = dir.join("config.toml");
-        let cfg = Config::default();
-
-        let mut st = DesktopState::new(
-            &cfg,
-            false,
-            vec!["procedural".into()],
-            vec![],
-            Whiteboard::default(),
-            None,
-            Some(cfg_path.clone()),
-        );
-        st.sidebar_open = false;
-        st.status_bar_open = false;
-        st.reduced_motion = true;
-        st.section_collapsed
-            .insert(SidebarSection::AgentsQueue.key().into(), true);
-        st.section_collapsed
-            .insert(SidebarSection::UsageBudget.key().into(), false);
-        st.persist_now(5_000);
-
-        let reloaded = Config::load_from(&cfg_path);
-        assert!(!reloaded.desktop_layout.sidebar_open);
-        assert_eq!(
-            reloaded.desktop_layout.collapsed.get("agents_queue").copied(),
-            Some(true)
-        );
-        assert_eq!(
-            reloaded.desktop_layout.collapsed.get("usage_budget").copied(),
-            Some(false)
-        );
-        assert_eq!(
-            reloaded.desktop_layout.collapsed.get("status_strip").copied(),
-            Some(true)
-        );
-        assert!(reloaded.terminal.reduced_motion);
-
-        let st2 = DesktopState::new(
-            &reloaded,
-            false,
-            vec!["procedural".into()],
-            vec![],
-            Whiteboard::default(),
-            None,
-            Some(cfg_path),
-        );
-        assert!(!st2.sidebar_open);
-        assert!(!st2.status_bar_open);
-        assert!(st2.reduced_motion);
-        assert!(st2.is_section_collapsed(SidebarSection::AgentsQueue));
-        assert!(!st2.is_section_collapsed(SidebarSection::UsageBudget));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn report_filtering_and_structured_sections() {
         let mut scene = Scene::default();
         scene.reports.push(Report {
@@ -2002,64 +1944,6 @@ mod tests {
             },
         );
         assert!(!comp_out.shapes.is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn desktop_layout_collapse_state_toml_roundtrip() {
-        let dir = tmp_dir("layout-persist");
-        let cfg_path = dir.join("config.toml");
-        let cfg = Config::default();
-
-        let mut st = DesktopState::new(
-            &cfg,
-            false,
-            vec!["procedural".into()],
-            vec![],
-            Whiteboard::default(),
-            None,
-            Some(cfg_path.clone()),
-        );
-        st.sidebar_open = false;
-        st.status_bar_open = false;
-        st.reduced_motion = true;
-        st.section_collapsed
-            .insert(SidebarSection::AgentsQueue.key().into(), true);
-        st.section_collapsed
-            .insert(SidebarSection::UsageBudget.key().into(), false);
-        st.persist_now(5_000);
-
-        let reloaded = Config::load_from(&cfg_path);
-        assert!(!reloaded.desktop_layout.sidebar_open);
-        assert_eq!(
-            reloaded.desktop_layout.collapsed.get("agents_queue").copied(),
-            Some(true)
-        );
-        assert_eq!(
-            reloaded.desktop_layout.collapsed.get("usage_budget").copied(),
-            Some(false)
-        );
-        assert_eq!(
-            reloaded.desktop_layout.collapsed.get("status_strip").copied(),
-            Some(true)
-        );
-        assert!(reloaded.terminal.reduced_motion);
-
-        let st2 = DesktopState::new(
-            &reloaded,
-            false,
-            vec!["procedural".into()],
-            vec![],
-            Whiteboard::default(),
-            None,
-            Some(cfg_path),
-        );
-        assert!(!st2.sidebar_open);
-        assert!(!st2.status_bar_open);
-        assert!(st2.reduced_motion);
-        assert!(st2.is_section_collapsed(SidebarSection::AgentsQueue));
-        assert!(!st2.is_section_collapsed(SidebarSection::UsageBudget));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

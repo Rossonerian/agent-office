@@ -630,18 +630,18 @@ impl eframe::App for DesktopApp {
             self.state.handle_viewport_hit(hit);
         }
 
-        // 6. Execute UI-triggered control/asset/config actions.
-        for action in actions {
-            self.execute_action(action, now_ms);
-        }
-
-        // 7. Repaint throttling: <=150ms when idle, slower when reduced_motion is enabled (C4).
+        // 7 (computed before actions run, since `active_scene` borrows self). Repaint throttling: <=150ms when idle, slower when reduced_motion is enabled (C4).
         let frame_ms = compute_repaint_interval_ms(
             active_scene,
             self.is_walking,
             self.state.reduced_motion,
             self.fps,
         );
+
+        // 6. Execute UI-triggered control/asset/config actions.
+        for action in actions {
+            self.execute_action(action, now_ms);
+        }
         ctx.request_repaint_after(Duration::from_millis(frame_ms));
     }
 

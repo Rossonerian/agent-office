@@ -390,6 +390,8 @@ pub fn draw_sidebar(
                 .id_salt("office_sidebar_scroll")
                 .show(ui, |ui| {
                     let mut changed = false;
+                    // Move the map out so section closures can borrow `state` freely.
+                    let mut collapsed_map = std::mem::take(&mut state.section_collapsed);
 
                     let agents_badge = format!("{}", scene.agents.len());
                     changed |= collapsible_section(
@@ -398,7 +400,7 @@ pub fn draw_sidebar(
                         SidebarSection::AgentsQueue.label(),
                         Some(&agents_badge),
                         SidebarSection::AgentsQueue.default_collapsed(),
-                        &mut state.section_collapsed,
+                        &mut collapsed_map,
                         |ui| AgentsQueueSection::draw(ui, state, scene, now_ms, actions),
                     );
                     ui.add_space(theme::SPACE_XS);
@@ -412,7 +414,7 @@ pub fn draw_sidebar(
                         SidebarSection::ActivityLogs.label(),
                         activity_badge.as_deref(),
                         SidebarSection::ActivityLogs.default_collapsed(),
-                        &mut state.section_collapsed,
+                        &mut collapsed_map,
                         |ui| ActivityLogsSection::draw(ui, state, scene, now_ms),
                     );
                     ui.add_space(theme::SPACE_XS);
@@ -429,7 +431,7 @@ pub fn draw_sidebar(
                         SidebarSection::UsageBudget.label(),
                         Some(&usage_badge),
                         SidebarSection::UsageBudget.default_collapsed(),
-                        &mut state.section_collapsed,
+                        &mut collapsed_map,
                         |ui| UsageBudgetSection::draw(ui, state, scene, now_ms),
                     );
                     ui.add_space(theme::SPACE_XS);
@@ -442,7 +444,7 @@ pub fn draw_sidebar(
                         SidebarSection::BoardTeams.label(),
                         Some(&board_badge),
                         SidebarSection::BoardTeams.default_collapsed(),
-                        &mut state.section_collapsed,
+                        &mut collapsed_map,
                         |ui| BoardTeamsSection::draw(ui, state, scene, now_ms, actions),
                     );
                     ui.add_space(theme::SPACE_XS);
@@ -453,10 +455,11 @@ pub fn draw_sidebar(
                         SidebarSection::SettingsCustomize.label(),
                         None,
                         SidebarSection::SettingsCustomize.default_collapsed(),
-                        &mut state.section_collapsed,
+                        &mut collapsed_map,
                         |ui| SettingsCustomizeSection::draw(ui, state, now_ms, actions),
                     );
 
+                    state.section_collapsed = collapsed_map;
                     if changed {
                         state.persist_now(now_ms);
                     }

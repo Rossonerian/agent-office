@@ -510,7 +510,7 @@ fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
 }
 
 fn rgb_to_16(r: u8, g: u8, b: u8) -> Color {
-    let luma = (r as u16 * 299 + g as u16 * 587 + b as u16 * 114) / 1000;
+    let luma = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000;
     let bright = luma >= 128;
     match (r >= 128, g >= 128, b >= 128, bright) {
         (false, false, false, false) => Color::Black,
