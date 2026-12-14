@@ -1,9 +1,9 @@
 //! Zero-animation `⌘K` / `Ctrl+K` Command Palette for instant actions, agents, teams, and reports.
 
 use crate::components::{badge, keycap, truncate_end};
-use crate::dock::{focus_pane, DockPane, LayoutPreset};
+use crate::dock::SidebarSection;
 use crate::theme::{self, ThemePalette, UiTheme};
-use crate::ui::{DesktopState, UiAction};
+use crate::ui::{ActivityFilter, DesktopState, UiAction};
 use eframe::egui::{self, RichText, Rounding, Stroke, Vec2};
 use egui_phosphor::regular as icons;
 use office::app::fmt;
@@ -17,18 +17,19 @@ pub enum PaletteTarget {
     ApproveAll,
     ReapOrphans,
     PruneBrain,
-    Security,
-    Credits,
+    ToggleSidebar,
+    ToggleStatusBar,
+    ToggleDemo,
+    ToggleReducedMotion,
     ResetLayout,
     ToggleSound,
     ToggleNotify,
     ToggleLabels,
     ToggleZones,
     CycleOfficeTheme,
-    SetLayoutPreset(LayoutPreset),
     SetUiTheme(UiTheme),
     SelectAgent(String),
-    FocusPane(DockPane),
+    ExpandSection(SidebarSection),
     SelectReport(u64),
 }
 
@@ -101,17 +102,47 @@ pub fn collect_entries(state: &DesktopState, scene: &Scene, query: &str) -> Vec<
     });
     all.push(PaletteEntry {
         category: "View",
-        title: "Security Desk & Guard Log".into(),
-        subtitle: format!("{} allows · {} denials", scene.guard_allows, scene.guard_denials),
+        title: if state.sidebar_open {
+            "Collapse Right Sidebar".into()
+        } else {
+            "Expand Right Sidebar".into()
+        },
+        subtitle: "Toggle the collapsible inspector sidebar".into(),
         shortcut: None,
-        target: PaletteTarget::Security,
+        target: PaletteTarget::ToggleSidebar,
     });
     all.push(PaletteEntry {
         category: "View",
-        title: "Credits & Quota Breakdown".into(),
-        subtitle: "Daily spend, budget & per-model usage".into(),
+        title: if state.status_bar_open {
+            "Collapse Status Strip".into()
+        } else {
+            "Expand Status Strip".into()
+        },
+        subtitle: "Toggle the bottom status bar".into(),
         shortcut: None,
-        target: PaletteTarget::Credits,
+        target: PaletteTarget::ToggleStatusBar,
+    });
+    all.push(PaletteEntry {
+        category: "View",
+        title: if state.demo {
+            "Disable Demo Overlay".into()
+        } else {
+            "Enable Demo Overlay".into()
+        },
+        subtitle: "Toggle synthetic demo agents without affecting live sources".into(),
+        shortcut: None,
+        target: PaletteTarget::ToggleDemo,
+    });
+    all.push(PaletteEntry {
+        category: "Prefs",
+        title: if state.reduced_motion {
+            "Disable Reduced Motion".into()
+        } else {
+            "Enable Reduced Motion".into()
+        },
+        subtitle: "Slower repaint cadence when reduced motion is active".into(),
+        shortcut: None,
+        target: PaletteTarget::ToggleReducedMotion,
     });
     all.push(PaletteEntry {
         category: "View",
@@ -155,21 +186,11 @@ pub fn collect_entries(state: &DesktopState, scene: &Scene, query: &str) -> Vec<
     });
     all.push(PaletteEntry {
         category: "Layout",
-        title: "Reset Dock Layout".into(),
-        subtitle: "Restore default split arrangement".into(),
+        title: "Reset Sidebar & Sections".into(),
+        subtitle: "Restore default sidebar and section collapse state".into(),
         shortcut: None,
         target: PaletteTarget::ResetLayout,
     });
-
-    for preset in LayoutPreset::ALL {
-        all.push(PaletteEntry {
-            category: "Layout",
-            title: format!("Layout: {}", preset.label()),
-            subtitle: preset.description().into(),
-            shortcut: None,
-            target: PaletteTarget::SetLayoutPreset(preset),
-        });
-    }
 
     for ui_theme in UiTheme::ALL {
         all.push(PaletteEntry {
@@ -181,30 +202,20 @@ pub fn collect_entries(state: &DesktopState, scene: &Scene, query: &str) -> Vec<
         });
     }
 
-    for (idx, pane) in [
-        (1, DockPane::Floorplan),
-        (2, DockPane::Agents),
-        (3, DockPane::Teams),
-        (4, DockPane::Reports),
-        (5, DockPane::Activity),
-        (6, DockPane::Telemetry),
-        (7, DockPane::Whiteboard),
-    ] {
+    for (idx, sec) in SidebarSection::ALL.iter().copied().enumerate() {
         let sc = match idx {
-            1 => Some("1"),
-            2 => Some("2"),
-            3 => Some("3"),
-            4 => Some("4"),
-            5 => Some("5"),
-            6 => Some("6"),
-            _ => Some("7"),
+            0 => Some("1"),
+            1 => Some("2"),
+            2 => Some("3"),
+            3 => Some("4"),
+            _ => Some("5"),
         };
         all.push(PaletteEntry {
-            category: "Pane",
-            title: format!("Focus Pane: {}", pane.label()),
-            subtitle: "Jump to workspace tab".into(),
+            category: "Section",
+            title: format!("Open Section: {}", sec.label()),
+            subtitle: "Expand collapsible sidebar section".into(),
             shortcut: sc,
-            target: PaletteTarget::FocusPane(pane),
+            target: PaletteTarget::ExpandSection(sec),
         });
     }
 
@@ -237,7 +248,7 @@ pub fn collect_entries(state: &DesktopState, scene: &Scene, query: &str) -> Vec<
             title: truncate_end(&team.title, 48),
             subtitle: format!("{} · {} members", team.backend, team.members.len()),
             shortcut: None,
-            target: PaletteTarget::FocusPane(DockPane::Teams),
+            target: PaletteTarget::ExpandSection(SidebarSection::BoardTeams),
         });
     }
 
@@ -292,11 +303,23 @@ pub fn execute_target(
         PaletteTarget::ApproveAll => actions.push(UiAction::ApproveAllPermissions),
         PaletteTarget::ReapOrphans => actions.push(UiAction::ReapOrphans),
         PaletteTarget::PruneBrain => actions.push(UiAction::PruneAgyBrain),
-        PaletteTarget::Security => state.show_security_modal = true,
-        PaletteTarget::Credits => state.show_credits_modal = true,
+        PaletteTarget::ToggleSidebar => {
+            state.sidebar_open = !state.sidebar_open;
+            state.persist_now(now_ms);
+        }
+        PaletteTarget::ToggleStatusBar => {
+            state.status_bar_open = !state.status_bar_open;
+            state.persist_now(now_ms);
+        }
+        PaletteTarget::ToggleDemo => {
+            actions.push(UiAction::ToggleDemo);
+        }
+        PaletteTarget::ToggleReducedMotion => {
+            actions.push(UiAction::ToggleReducedMotion(!state.reduced_motion));
+        }
         PaletteTarget::ResetLayout => {
-            state.reset_dock_layout();
-            state.push_toast(AlertLevel::Info, "Dock layout reset", now_ms);
+            state.reset_layout(now_ms);
+            state.push_toast(AlertLevel::Info, "Sidebar layout reset", now_ms);
         }
         PaletteTarget::ToggleSound => {
             state.sound = !state.sound;
@@ -322,9 +345,6 @@ pub fn execute_target(
         PaletteTarget::CycleOfficeTheme => {
             actions.extend(state.cycle_theme_preset(now_ms));
         }
-        PaletteTarget::SetLayoutPreset(preset) => {
-            state.apply_layout_preset(preset, now_ms);
-        }
         PaletteTarget::SetUiTheme(ui_theme) => {
             state.ui_theme = ui_theme;
             theme::apply_ui_theme(ctx, ui_theme);
@@ -333,15 +353,16 @@ pub fn execute_target(
         }
         PaletteTarget::SelectAgent(id) => {
             state.selected_agent = Some(id);
-            focus_pane(&mut state.dock_state, DockPane::Agents);
+            state.open_section(SidebarSection::AgentsQueue);
         }
-        PaletteTarget::FocusPane(pane) => {
-            focus_pane(&mut state.dock_state, pane);
+        PaletteTarget::ExpandSection(sec) => {
+            state.open_section(sec);
         }
         PaletteTarget::SelectReport(id) => {
             state.selected_report_id = Some(id);
             state.inbox_only_boss = false;
-            focus_pane(&mut state.dock_state, DockPane::Reports);
+            state.activity_filter = ActivityFilter::Reports;
+            state.open_section(SidebarSection::ActivityLogs);
         }
     }
 }
@@ -527,5 +548,15 @@ mod tests {
         execute_target(&ctx, &mut state, &scene, 100, PaletteTarget::Dispatch, &mut actions);
         assert!(state.show_dispatch_modal);
         assert!(!state.palette_open);
+
+        execute_target(&ctx, &mut state, &scene, 100, PaletteTarget::ToggleDemo, &mut actions);
+        assert!(actions.contains(&UiAction::ToggleDemo));
+
+        execute_target(&ctx, &mut state, &scene, 100, PaletteTarget::ToggleReducedMotion, &mut actions);
+        assert!(actions.contains(&UiAction::ToggleReducedMotion(true)));
+
+        execute_target(&ctx, &mut state, &scene, 100, PaletteTarget::ExpandSection(SidebarSection::UsageBudget), &mut actions);
+        assert!(state.sidebar_open);
+        assert!(!state.is_section_collapsed(SidebarSection::UsageBudget));
     }
 }

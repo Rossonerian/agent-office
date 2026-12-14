@@ -4,11 +4,11 @@ use crate::components::{
     action_button, badge, card_frame, card_frame_styled, empty_state, empty_state_with_action,
     fmt_plural, metric_tile, search_bar, section_header, status_pill, tab_strip, truncate_end,
 };
-use crate::dock::{focus_pane, DockPane};
-use crate::theme::{self, ThemePalette};
+use crate::dock::SidebarSection;
+use crate::theme::{self, ThemePalette, UiTheme};
 use crate::ui::{
     parse_hex_color32, render_markdown_preview, ActivityFilter, AgentStatusFilter, AgentsViewMode,
-    DesktopState, DockTab, ReportSourceFilter, ReportViewMode, UiAction,
+    DesktopState, ImportKind, ReportSourceFilter, ReportViewMode, UiAction,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use egui_commonmark::CommonMarkViewer;
@@ -19,6 +19,7 @@ use office::app::fmt;
 use office::app::panels as app_panels;
 use office::app::reader;
 use office::app::state::{idle_kill_candidates, report_list_for};
+use office_core::anim::{queue_entries, QueueActivity};
 use office_core::model::{Agent, AgentId, AgentState, AlertLevel, Report, ReportKind, Scene, SwarmTeam};
 use office_core::whiteboard::TaskSource;
 
@@ -37,7 +38,10 @@ pub fn team_for_agent<'a>(scene: &'a Scene, agent_id: &str) -> Option<&'a str> {
 
 /// Classify a report's origin for filtering (`Claude`, `Agy`, `Rosso`, `Teams`).
 pub fn report_source(scene: &Scene, r: &Report) -> ReportSourceFilter {
-    if scene.report_jobs.contains_key(&r.id) || r.from.starts_with("rosso:") {
+    if scene.report_jobs.contains_key(&r.id)
+        || r.from.starts_with("rosso:")
+        || r.from.starts_with("rosso-auto:")
+    {
         return ReportSourceFilter::Rosso;
     }
     if r.from.starts_with("team:") || r.from_label.to_ascii_lowercase().contains("team") {
@@ -468,7 +472,7 @@ impl AgentsPanel {
                         if j.last_report > 0 && ui.small_button("View Report").clicked() {
                             state.selected_report_id = Some(j.last_report);
                             state.inbox_only_boss = false;
-                            state.active_tab = DockTab::Inbox;
+                            state.open_section(SidebarSection::ActivityLogs);
                         }
                         if let Some(ref aj) = j.auto {
                             if ui.small_button("Resume").clicked() {
@@ -1646,6 +1650,7 @@ impl ActivityPanel {
 
         egui::ScrollArea::vertical()
             .id_salt("activity_timeline_scroll")
+            .max_height(260.0)
             .show(ui, |ui| {
                 for (idx, row) in rows.into_iter().take(80).enumerate() {
                     ui.push_id(idx, |ui| {
@@ -1679,12 +1684,13 @@ impl ActivityPanel {
                                     if ui.small_button("Open Report →").clicked() {
                                         state.selected_report_id = Some(id);
                                         state.inbox_only_boss = false;
-                                        focus_pane(&mut state.dock_state, DockPane::Reports);
+                                        state.open_section(SidebarSection::ActivityLogs);
                                     }
                                 }
                                 TimelineKind::Security => {
-                                    if ui.small_button("Security Desk →").clicked() {
-                                        state.show_security_modal = true;
+                                    if ui.small_button("Filter Security →").clicked() {
+                                        state.activity_filter = ActivityFilter::Security;
+                                        state.open_section(SidebarSection::ActivityLogs);
                                     }
                                 }
                                 TimelineKind::Alert(Some(agent_id)) => {
@@ -1692,7 +1698,7 @@ impl ActivityPanel {
                                         && ui.small_button("Inspect Agent →").clicked()
                                     {
                                         state.selected_agent = Some(agent_id);
-                                        focus_pane(&mut state.dock_state, DockPane::Agents);
+                                        state.open_section(SidebarSection::AgentsQueue);
                                     }
                                 }
                                 TimelineKind::Alert(None) => {}
@@ -1702,6 +1708,290 @@ impl ActivityPanel {
                     });
                 }
             });
+    }
+}
+
+fn queue_activity_label(act: QueueActivity) -> &'static str {
+    match act {
+        QueueActivity::LineWait => "waiting in line",
+        QueueActivity::CheckWatch => "checking watch",
+        QueueActivity::ReadDoc => "reading docs",
+        QueueActivity::SipCoffee => "sipping coffee",
+        QueueActivity::Fidget => "fidgeting",
+    }
+}
+
+/// Consolidated Section 1: Agents + Queue line (`#pos` + `QueueActivity`).
+pub struct AgentsQueueSection;
+
+impl AgentsQueueSection {
+    pub fn draw(
+        ui: &mut egui::Ui,
+        state: &mut DesktopState,
+        scene: &Scene,
+        now_ms: u64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let q_entries = queue_entries(scene, now_ms, state.reduced_motion);
+        if !q_entries.is_empty() {
+            let pal = ThemePalette::from_ctx(ui.ctx());
+            card_frame(ui, Some(&format!("Queue ({})", q_entries.len())), |ui| {
+                for entry in &q_entries {
+                    let label = scene
+                        .agents
+                        .get(&entry.agent_id)
+                        .map(|a| a.label.as_str())
+                        .unwrap_or(entry.agent_id.as_str());
+                    let busy_tag = if entry.repo_busy { " · repo busy" } else { "" };
+                    ui.horizontal_wrapped(|ui| {
+                        badge(ui, &format!("#{}", entry.pos), pal.elevated, pal.status_waiting);
+                        ui.label(
+                            RichText::new(truncate_end(label, 24))
+                                .strong()
+                                .size(11.5)
+                                .color(pal.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({}){}",
+                                queue_activity_label(entry.activity),
+                                fmt::fmt_ago(now_ms, entry.since_ms),
+                                busy_tag
+                            ))
+                            .size(11.0)
+                            .color(pal.text_muted),
+                        );
+                    });
+                }
+            });
+            ui.add_space(theme::SPACE_XS);
+        }
+        AgentsPanel::draw(ui, state, scene, now_ms, actions);
+    }
+}
+
+/// Consolidated Section 2: Merged Reports, Activity Timeline & Security Guard log.
+pub struct ActivityLogsSection;
+
+impl ActivityLogsSection {
+    pub fn draw(ui: &mut egui::Ui, state: &mut DesktopState, scene: &Scene, now_ms: u64) {
+        let pal = ThemePalette::from_ctx(ui.ctx());
+        ActivityPanel::draw(ui, state, scene, now_ms);
+        ui.add_space(theme::SPACE_SM);
+        ui.separator();
+
+        // Security Guard summary & log (replaces SecurityModal).
+        card_frame(ui, Some("Security Desk (agy_guard)"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                status_pill(ui, &format!("{} Allows", scene.guard_allows), pal.status_working);
+                status_pill(
+                    ui,
+                    &format!("{} Denials", scene.guard_denials),
+                    if scene.guard_denials > 0 {
+                        pal.status_error
+                    } else {
+                        pal.status_muted
+                    },
+                );
+            });
+            ui.add_space(theme::SPACE_XS);
+            if scene.guard_events.is_empty() {
+                ui.label(RichText::new("No guard events").italics().size(11.0).color(pal.text_muted));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("security_log_scroll")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for ev in scene.guard_events.iter().rev().take(25) {
+                            let is_deny = ev.decision.eq_ignore_ascii_case("deny");
+                            let col = if is_deny { pal.status_error } else { pal.status_working };
+                            let tag = if is_deny { "DENY" } else { "ALLOW" };
+                            ui.horizontal_wrapped(|ui| {
+                                badge(ui, tag, pal.elevated, col);
+                                ui.label(
+                                    RichText::new(format!("{} · {} — {}", ev.agent, ev.tool, ev.reason))
+                                        .size(11.0),
+                                );
+                            });
+                        }
+                    });
+            }
+        });
+
+        ui.add_space(theme::SPACE_SM);
+        ui.separator();
+        ReportsPanel::draw(ui, state, scene, now_ms);
+    }
+}
+
+/// Consolidated Section 3: Merged Usage/Credits/Quota & Live Telemetry plots.
+pub struct UsageBudgetSection;
+
+impl UsageBudgetSection {
+    pub fn draw(ui: &mut egui::Ui, state: &DesktopState, scene: &Scene, now_ms: u64) {
+        let pal = ThemePalette::from_ctx(ui.ctx());
+        card_frame(ui, Some("Credits & Quota"), |ui| {
+            let live_sum: f64 = scene.agents.values().filter_map(|a| a.cost_usd).sum();
+            let spend = if scene.credits.today_cost_usd > 0.0 {
+                scene.credits.today_cost_usd
+            } else {
+                live_sum
+            };
+            let budget = if scene.credits.daily_budget_usd > 0.0 {
+                scene.credits.daily_budget_usd
+            } else {
+                20.0
+            };
+            let frac = if spend.is_finite() && budget.is_finite() && budget > 0.0 {
+                (spend / budget).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            ui.add(egui::ProgressBar::new(frac).text(format!("${spend:.2} / ${budget:.2}")));
+            ui.add_space(theme::SPACE_XS);
+            let q_col = if scene.credits.quota_exhausted {
+                pal.status_error
+            } else {
+                pal.status_working
+            };
+            let q_txt = if scene.credits.quota_exhausted {
+                "agy quota: EXHAUSTED"
+            } else {
+                "agy quota: OK"
+            };
+            status_pill(ui, q_txt, q_col);
+            if let Some(note) = scene.credits.quota_note.as_deref() {
+                ui.label(RichText::new(note).size(11.0).color(pal.text_secondary));
+            }
+            if let Some(hint) = scene.credits.reset_hint.as_deref() {
+                ui.label(RichText::new(format!("Reset: {hint}")).size(11.0).color(pal.text_muted));
+            }
+            ui.add_space(theme::SPACE_XS);
+
+            let mut by_model: std::collections::BTreeMap<&str, (usize, f64, bool, bool)> =
+                std::collections::BTreeMap::new();
+            for a in scene.agents.values() {
+                let m = a.model.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown");
+                let e = by_model.entry(m).or_insert((0, 0.0, false, false));
+                e.0 += 1;
+                if let Some(cost) = a.cost_usd {
+                    e.1 += cost;
+                    e.3 = true;
+                } else {
+                    e.2 = true;
+                }
+            }
+            if by_model.is_empty() {
+                ui.label(RichText::new("No active model sessions.").italics().size(11.0).color(pal.text_muted));
+            } else {
+                for (m, (cnt, cost, has_unknown, has_known)) in by_model {
+                    let cost_str = if has_unknown && !has_known {
+                        "unknown".to_string()
+                    } else if has_unknown {
+                        format!("${cost:.2} + unknown")
+                    } else {
+                        format!("${cost:.2}")
+                    };
+                    ui.label(RichText::new(format!("{m} ({cnt}x): {cost_str}")).monospace().size(11.0));
+                }
+            }
+        });
+
+        ui.add_space(theme::SPACE_SM);
+        TelemetryPanel::draw(ui, state, scene, now_ms);
+    }
+}
+
+/// Consolidated Section 4: Merged Whiteboard + Teams/Waves.
+pub struct BoardTeamsSection;
+
+impl BoardTeamsSection {
+    pub fn draw(
+        ui: &mut egui::Ui,
+        state: &mut DesktopState,
+        scene: &Scene,
+        now_ms: u64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        WhiteboardPanel::draw(ui, state, scene, now_ms, actions);
+        ui.add_space(theme::SPACE_SM);
+        ui.separator();
+        TeamsPanel::draw(ui, scene, now_ms);
+    }
+}
+
+/// Consolidated Section 5: Settings, UI Theme, Reduced Motion, Demo Overlay, CEO Outfit & Import.
+pub struct SettingsCustomizeSection;
+
+impl SettingsCustomizeSection {
+    pub fn draw(
+        ui: &mut egui::Ui,
+        state: &mut DesktopState,
+        now_ms: u64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        card_frame(ui, Some("Workspace & Motion"), |ui| {
+            ui.label(RichText::new("UI Theme").size(11.5).color(theme::TEXT_MUTED));
+            ui.horizontal_wrapped(|ui| {
+                for variant in UiTheme::ALL {
+                    if ui
+                        .selectable_label(state.ui_theme == variant, variant.label())
+                        .clicked()
+                    {
+                        state.ui_theme = variant;
+                        theme::apply_ui_theme(ui.ctx(), variant);
+                        state.persist_now(now_ms);
+                    }
+                }
+            });
+            ui.add_space(theme::SPACE_XS);
+            let mut rm = state.reduced_motion;
+            if ui.checkbox(&mut rm, "Reduced motion (slower repaint)").changed() {
+                actions.push(UiAction::ToggleReducedMotion(rm));
+            }
+            let demo_lbl = if state.demo { "Disable Demo Overlay" } else { "Enable Demo Overlay" };
+            if action_button(ui, demo_lbl, theme::ACCENT_PRIMARY).clicked() {
+                actions.push(UiAction::ToggleDemo);
+            }
+        });
+
+        ui.add_space(theme::SPACE_SM);
+        CeoOutfitPanel::draw(ui, state, now_ms, actions);
+        ui.add_space(theme::SPACE_SM);
+
+        card_frame(ui, Some("Import Assets"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Theme Pack…").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().set_title("Import Theme Pack Folder").pick_folder() {
+                        if let Err(e) = state.open_import_modal(dir, Some(ImportKind::ThemePack)) {
+                            state.push_banner(AlertLevel::Warn, e);
+                        }
+                    }
+                }
+                if ui.button("CEO Outfit PNG…").clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Import CEO Outfit PNG")
+                        .add_filter("PNG Image", &["png"])
+                        .pick_file()
+                    {
+                        if let Err(e) = state.open_import_modal(file, Some(ImportKind::CeoOutfit)) {
+                            state.push_banner(AlertLevel::Warn, e);
+                        }
+                    }
+                }
+                if ui.button("Sound WAV…").clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Import Custom Sound WAV")
+                        .add_filter("WAV Audio", &["wav"])
+                        .pick_file()
+                    {
+                        if let Err(e) = state.open_import_modal(file, Some(ImportKind::SoundWav)) {
+                            state.push_banner(AlertLevel::Warn, e);
+                        }
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -2091,5 +2381,68 @@ mod tests {
         assert!(tel_texts.iter().any(|(t, _)| t == "Live Telemetry (30-min Window)"));
         assert!(tel_texts.iter().any(|(t, _)| t == "30-min Cost ($) & Active Agents"));
         assert!(tel_texts.iter().any(|(t, _)| t == "Router RAM & Slot Usage"));
+    }
+
+    #[test]
+    fn report_source_classifies_rosso_auto_under_rosso() {
+        let mut scene = Scene::default();
+        let r = Report {
+            id: 99,
+            at_ms: 1_000,
+            kind: ReportKind::Result,
+            from: "rosso-auto:release-job".into(),
+            from_label: "rosso-auto".into(),
+            to: None,
+            to_label: "Boss".into(),
+            title: "Auto job complete".into(),
+            body: "Done".into(),
+            brief: String::new(),
+        };
+        assert_eq!(report_source(&scene, &r), ReportSourceFilter::Rosso);
+        scene.reports.push(r);
+        assert_eq!(filter_reports(&scene, true, ReportSourceFilter::Rosso, "").len(), 1);
+    }
+
+    #[test]
+    fn usage_budget_and_activity_logs_sections_render_credits_and_security() {
+        let mut scene = Scene::default();
+        let mut a1 = test_agent("cc:1", "A1", AgentState::Typing, Some(10));
+        a1.model = Some("model-unknown-only".into());
+        a1.cost_usd = None;
+        let mut a2 = test_agent("cc:2", "A2", AgentState::Queued, Some(11));
+        a2.model = Some("model-known".into());
+        a2.cost_usd = Some(1.25);
+        scene.agents.insert(a1.id.clone(), a1);
+        scene.agents.insert(a2.id.clone(), a2);
+        scene.credits.today_cost_usd = f64::NAN;
+        scene.credits.quota_exhausted = true;
+        scene.guard_allows = 3;
+        scene.guard_denials = 1;
+        scene.guard_events.push(office_core::model::GuardEvent {
+            at_ms: 1_000,
+            agent: "agy:1".into(),
+            tool: "rm".into(),
+            decision: "deny".into(),
+            reason: "blocked".into(),
+        });
+
+        let mut state = test_state();
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+
+        let aq_out = run_panel(&ctx, |ui| AgentsQueueSection::draw(ui, &mut state, &scene, 10_000, &mut actions));
+        let aq_texts = rendered_texts(&aq_out);
+        assert!(aq_texts.iter().any(|(t, _)| t == "#1"));
+
+        let usage_out = run_panel(&ctx, |ui| UsageBudgetSection::draw(ui, &state, &scene, 10_000));
+        let usage_texts = rendered_texts(&usage_out);
+        assert!(usage_texts.iter().any(|(t, _)| t.contains("model-unknown-only (1x): unknown")));
+        assert!(usage_texts.iter().any(|(t, _)| t.contains("model-known (1x): $1.25")));
+        assert!(usage_texts.iter().any(|(t, _)| t == "agy quota: EXHAUSTED"));
+
+        let act_out = run_panel(&ctx, |ui| ActivityLogsSection::draw(ui, &mut state, &scene, 10_000));
+        let act_texts = rendered_texts(&act_out);
+        assert!(act_texts.iter().any(|(t, _)| t == "DENY"));
+        assert!(act_texts.iter().any(|(t, _)| t.contains("agy:1 · rm — blocked")));
     }
 }

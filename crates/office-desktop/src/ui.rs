@@ -1,16 +1,13 @@
 //! Desktop UI state, pure coordinate & drag-and-drop helpers, and top-level `egui` layout orchestrator.
 
 use crate::components::{fmt_plural, keycap, primary_button, truncate_end};
-use crate::dock::{dock_state_for_preset, focus_pane, DockPane, LayoutPreset, OfficeDockViewer};
-use crate::modals::{
-    CreditsModal, DispatchModal, FreeRamModal, ImportModal, QuestionModal, SecurityModal,
-};
+use crate::dock::{draw_office_canvas, draw_sidebar, SidebarSection};
+use crate::modals::{DispatchModal, FreeRamModal, ImportModal, QuestionModal};
 use crate::palette::CommandPaletteModal;
 use crate::stress::DemoFixtureMode;
 use crate::theme::{self, ThemePalette, UiTheme};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, TextureOptions, Vec2};
 use egui_commonmark::CommonMarkCache;
-use egui_dock::{DockArea, DockState};
 use egui_phosphor::regular as icons;
 use office::app::chime::Chime;
 use office::app::fmt;
@@ -18,11 +15,13 @@ use office::app::panels as app_panels;
 use office::app::state::{persist_config, serde_json, PRESET_ORDER};
 use office::render::{CAT_ID, CEO_ID, CREDITS_ID, SECURITY_ID, WHITEBOARD_ID};
 use office_core::assets::{sanitize_pack_name, SOUND_SLOTS, SPRITE_NAMES};
-use office_core::config::{CeoConfig, Config, DesktopConfig, ShowConfig, SoundsConfig, ThemeMix};
+use office_core::config::{
+    CeoConfig, Config, DesktopConfig, DesktopLayoutConfig, ShowConfig, SoundsConfig, ThemeMix,
+};
 use office_core::model::{AgentId, AgentState, AlertLevel, Scene};
 use office_core::paths;
 use office_core::whiteboard::Whiteboard;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,16 +29,6 @@ pub use crate::theme::configure_visuals;
 
 /// Toast auto-expiration duration in milliseconds.
 pub const TOAST_DURATION_MS: u64 = 4_500;
-
-/// Active tab in the right docked panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DockTab {
-    Agents,
-    Teams,
-    Whiteboard,
-    CeoOutfit,
-    Inbox,
-}
 
 /// Filter for the Agents inspector list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +183,8 @@ pub enum UiAction {
     SyncWhiteboardToRenderer,
     ToggleSound(bool),
     ToggleNotifications(bool),
+    ToggleDemo,
+    ToggleReducedMotion(bool),
     SoundSlotUpdated(SoundsConfig),
     RefreshOutfits,
 }
@@ -438,11 +429,11 @@ pub struct DesktopState {
     pub available_outfits: Vec<String>,
     pub selected_agent: Option<AgentId>,
     pub hovered_id: Option<AgentId>,
-    pub active_tab: DockTab,
-    pub last_synced_tab: DockTab,
     pub ui_theme: UiTheme,
-    pub layout_preset: LayoutPreset,
-    pub dock_state: DockState<DockPane>,
+    pub sidebar_open: bool,
+    pub section_collapsed: BTreeMap<String, bool>,
+    pub status_bar_open: bool,
+    pub reduced_motion: bool,
 
     // Command Palette, Floorplan HUD & Demo Stress Switcher
     pub palette_open: bool,
@@ -476,8 +467,6 @@ pub struct DesktopState {
     pub question_modal_open: bool,
 
     // Modals
-    pub show_security_modal: bool,
-    pub show_credits_modal: bool,
     pub show_dispatch_modal: bool,
     pub show_free_ram_modal: bool,
     pub free_ram_search: String,
@@ -546,11 +535,11 @@ impl DesktopState {
             available_outfits: discovered_outfits,
             selected_agent: None,
             hovered_id: None,
-            active_tab: DockTab::Agents,
-            last_synced_tab: DockTab::Agents,
             ui_theme: UiTheme::from_key(&cfg.desktop.ui_theme),
-            layout_preset: LayoutPreset::from_key(&cfg.desktop.layout_preset),
-            dock_state: dock_state_for_preset(LayoutPreset::from_key(&cfg.desktop.layout_preset)),
+            sidebar_open: cfg.desktop_layout.sidebar_open,
+            section_collapsed: cfg.desktop_layout.collapsed.clone(),
+            status_bar_open: !cfg.desktop_layout.collapsed.get("status_strip").copied().unwrap_or(false),
+            reduced_motion: cfg.terminal.reduced_motion,
             palette_open: false,
             palette_query: String::new(),
             palette_sel: 0,
@@ -578,8 +567,6 @@ impl DesktopState {
             question_reply_draft: String::new(),
             question_answers: serde_json::Map::new(),
             question_modal_open: false,
-            show_security_modal: false,
-            show_credits_modal: false,
             show_dispatch_modal: false,
             show_free_ram_modal: false,
             free_ram_search: String::new(),
@@ -728,33 +715,42 @@ impl DesktopState {
         self.select_theme_preset(&next, now_ms)
     }
 
+    /// Open the right sidebar and expand the requested collapsible section.
+    pub fn open_section(&mut self, section: SidebarSection) {
+        self.sidebar_open = true;
+        self.section_collapsed.insert(section.key().to_string(), false);
+    }
+
+    /// Check whether a collapsible section is currently collapsed.
+    pub fn is_section_collapsed(&self, section: SidebarSection) -> bool {
+        self.section_collapsed
+            .get(section.key())
+            .copied()
+            .unwrap_or_else(|| section.default_collapsed())
+    }
+
     /// Handle a click hit-test result on the pixel-art office viewport.
     pub fn handle_viewport_hit(&mut self, hit: Option<AgentId>) {
         match hit {
             Some(id) if id == WHITEBOARD_ID => {
-                self.active_tab = DockTab::Whiteboard;
-                self.last_synced_tab = DockTab::Whiteboard;
-                focus_pane(&mut self.dock_state, DockPane::Whiteboard);
+                self.open_section(SidebarSection::BoardTeams);
             }
             Some(id) if id == CEO_ID => {
-                self.active_tab = DockTab::CeoOutfit;
-                self.last_synced_tab = DockTab::CeoOutfit;
-                focus_pane(&mut self.dock_state, DockPane::Customize);
+                self.open_section(SidebarSection::SettingsCustomize);
             }
             Some(id) if id == SECURITY_ID => {
-                self.show_security_modal = true;
+                self.activity_filter = ActivityFilter::Security;
+                self.open_section(SidebarSection::ActivityLogs);
             }
             Some(id) if id == CREDITS_ID => {
-                self.show_credits_modal = true;
+                self.open_section(SidebarSection::UsageBudget);
             }
             Some(id) if id == CAT_ID => {
                 self.selected_agent = None;
             }
             Some(id) => {
                 self.selected_agent = Some(id);
-                self.active_tab = DockTab::Agents;
-                self.last_synced_tab = DockTab::Agents;
-                focus_pane(&mut self.dock_state, DockPane::Agents);
+                self.open_section(SidebarSection::AgentsQueue);
             }
             None => {
                 self.selected_agent = None;
@@ -887,19 +883,12 @@ impl DesktopState {
         Ok(())
     }
 
-    /// Restore the active `layout_preset` dock layout.
-    pub fn reset_dock_layout(&mut self) {
-        self.dock_state = dock_state_for_preset(self.layout_preset);
-        self.active_tab = DockTab::Agents;
-        self.last_synced_tab = DockTab::Agents;
-    }
-
-    /// Switch workspace layout preset, rebuild dock, and persist.
-    pub fn apply_layout_preset(&mut self, preset: LayoutPreset, now_ms: u64) {
-        self.layout_preset = preset;
-        self.dock_state = dock_state_for_preset(preset);
+    /// Reset sidebar and collapsible sections to defaults.
+    pub fn reset_layout(&mut self, now_ms: u64) {
+        self.sidebar_open = true;
+        self.section_collapsed.clear();
+        self.status_bar_open = true;
         self.persist_now(now_ms);
-        self.push_toast(AlertLevel::Info, format!("Layout: {}", preset.label()), now_ms);
     }
 
     /// Hide idle/done/error agents without live PIDs, returning count cleared.
@@ -956,6 +945,8 @@ impl DesktopState {
                 self.push_toast(AlertLevel::Warn, "Config save failed", now_ms);
                 return;
             }
+            let mut collapsed = self.section_collapsed.clone();
+            collapsed.insert("status_strip".into(), !self.status_bar_open);
             let _ = persist_desktop_config(
                 path,
                 &DesktopConfig {
@@ -964,8 +955,13 @@ impl DesktopState {
                         AgentsViewMode::Cards => "cards".into(),
                         AgentsViewMode::Table => "table".into(),
                     },
-                    layout_preset: self.layout_preset.key().into(),
+                    layout_preset: "sidebar".into(),
                 },
+                &DesktopLayoutConfig {
+                    sidebar_open: self.sidebar_open,
+                    collapsed,
+                },
+                self.reduced_motion,
             );
         }
     }
@@ -1009,12 +1005,8 @@ pub fn draw_desktop_ui(
     // 0. Global keyboard shortcuts (Cmd/Ctrl+K Palette, Tab, 1-7, K, D, H, U, Esc).
     handle_global_shortcuts(ctx, state, scene, now_ms, &mut actions);
 
-    // 1. Record rolling telemetry & sync external `active_tab` changes into `dock_state`.
+    // 1. Record rolling telemetry.
     state.record_telemetry(scene, now_ms);
-    if state.active_tab != state.last_synced_tab {
-        focus_pane(&mut state.dock_state, DockPane::from_dock_tab(state.active_tab));
-        state.last_synced_tab = state.active_tab;
-    }
 
     // 2. Handle OS drag-and-drop files (SEC-7: opens confirmation modal; never silently overwrites).
     let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -1065,26 +1057,12 @@ pub fn draw_desktop_ui(
         }
     }
 
-    // 4b. Quiet 24px Bottom Status Bar (must be added before CentralPanel / DockArea).
-    draw_status_bar(ctx, state, scene);
+    // 4b. Collapsible bottom status strip (must be added before CentralPanel).
+    draw_status_bar(ctx, state, scene, now_ms);
 
-    // 5. Dockable multi-pane workspace (Floorplan + tabbed inspector).
-    {
-        let mut dock_state = std::mem::replace(&mut state.dock_state, DockState::new(vec![]));
-        let mut viewer = OfficeDockViewer {
-            state,
-            scene,
-            frame,
-            now_ms,
-            actions: &mut actions,
-            vp_out: &mut vp_out,
-        };
-        DockArea::new(&mut dock_state)
-            .style(theme::dock_style(ctx))
-            .show(ctx, &mut viewer);
-        state.dock_state = dock_state;
-        state.last_synced_tab = state.active_tab;
-    }
+    // 5. Collapsible right sidebar + primary full-bleed Office canvas.
+    draw_sidebar(ctx, state, scene, now_ms, &mut actions);
+    draw_office_canvas(ctx, state, scene, frame, now_ms, &mut actions, &mut vp_out);
 
     // 6. Floating toasts (`egui_notify`).
     state.notify_toasts.show(ctx);
@@ -1094,21 +1072,43 @@ pub fn draw_desktop_ui(
     ImportModal::draw(ctx, state, now_ms, &mut actions);
     QuestionModal::draw(ctx, state, scene, &mut actions);
     DispatchModal::draw(ctx, state, &mut actions);
-    SecurityModal::draw(ctx, state, scene);
-    CreditsModal::draw(ctx, state, scene);
     FreeRamModal::draw(ctx, state, scene, now_ms, &mut actions);
 
     (actions, vp_out)
 }
 
-fn persist_desktop_config(path: &Path, desktop: &DesktopConfig) -> anyhow::Result<()> {
+fn persist_desktop_config(
+    path: &Path,
+    desktop: &DesktopConfig,
+    layout: &DesktopLayoutConfig,
+    reduced_motion: bool,
+) -> anyhow::Result<()> {
     let raw = std::fs::read_to_string(path).unwrap_or_default();
     let mut doc: toml::Table = toml::from_str(&raw).unwrap_or_default();
+
     let mut tbl = toml::Table::new();
     tbl.insert("ui_theme".into(), toml::Value::String(desktop.ui_theme.clone()));
     tbl.insert("agents_view".into(), toml::Value::String(desktop.agents_view.clone()));
     tbl.insert("layout_preset".into(), toml::Value::String(desktop.layout_preset.clone()));
     doc.insert("desktop".into(), toml::Value::Table(tbl));
+
+    let mut layout_tbl = toml::Table::new();
+    layout_tbl.insert("sidebar_open".into(), toml::Value::Boolean(layout.sidebar_open));
+    let mut collapsed_tbl = toml::Table::new();
+    for (k, v) in &layout.collapsed {
+        collapsed_tbl.insert(k.clone(), toml::Value::Boolean(*v));
+    }
+    layout_tbl.insert("collapsed".into(), toml::Value::Table(collapsed_tbl));
+    doc.insert("desktop_layout".into(), toml::Value::Table(layout_tbl));
+
+    let mut term_tbl = doc
+        .get("terminal")
+        .and_then(|v| v.as_table())
+        .cloned()
+        .unwrap_or_default();
+    term_tbl.insert("reduced_motion".into(), toml::Value::Boolean(reduced_motion));
+    doc.insert("terminal".into(), toml::Value::Table(term_tbl));
+
     let out = toml::to_string_pretty(&doc)?;
     paths::atomic_write(path, out.as_bytes())?;
     Ok(())
@@ -1139,8 +1139,6 @@ fn handle_global_shortcuts(
         if i.key_pressed(egui::Key::Escape) {
             state.show_dispatch_modal = false;
             state.show_free_ram_modal = false;
-            state.show_security_modal = false;
-            state.show_credits_modal = false;
             state.question_modal_open = false;
         } else if i.key_pressed(egui::Key::Tab) {
             let rows = fmt::agent_rows(scene);
@@ -1157,7 +1155,7 @@ fn handle_global_shortcuts(
                     && state.selected_agent.as_ref() != Some(*id)
             }) {
                 state.selected_agent = Some(urgent.clone());
-                focus_pane(&mut state.dock_state, DockPane::Agents);
+                state.open_section(SidebarSection::AgentsQueue);
             } else if !visible.is_empty() {
                 let next_idx = state
                     .selected_agent
@@ -1166,22 +1164,18 @@ fn handle_global_shortcuts(
                     .map(|idx| (idx + 1) % visible.len())
                     .unwrap_or(0);
                 state.selected_agent = Some(visible[next_idx].clone());
-                focus_pane(&mut state.dock_state, DockPane::Agents);
+                state.open_section(SidebarSection::AgentsQueue);
             }
         } else if i.key_pressed(egui::Key::Num1) {
-            focus_pane(&mut state.dock_state, DockPane::Floorplan);
+            state.open_section(SidebarSection::AgentsQueue);
         } else if i.key_pressed(egui::Key::Num2) {
-            focus_pane(&mut state.dock_state, DockPane::Agents);
+            state.open_section(SidebarSection::ActivityLogs);
         } else if i.key_pressed(egui::Key::Num3) {
-            focus_pane(&mut state.dock_state, DockPane::Teams);
+            state.open_section(SidebarSection::UsageBudget);
         } else if i.key_pressed(egui::Key::Num4) {
-            focus_pane(&mut state.dock_state, DockPane::Reports);
+            state.open_section(SidebarSection::BoardTeams);
         } else if i.key_pressed(egui::Key::Num5) {
-            focus_pane(&mut state.dock_state, DockPane::Activity);
-        } else if i.key_pressed(egui::Key::Num6) {
-            focus_pane(&mut state.dock_state, DockPane::Telemetry);
-        } else if i.key_pressed(egui::Key::Num7) {
-            focus_pane(&mut state.dock_state, DockPane::Whiteboard);
+            state.open_section(SidebarSection::SettingsCustomize);
         } else if i.key_pressed(egui::Key::K) {
             state.show_free_ram_modal = !state.show_free_ram_modal;
         } else if i.key_pressed(egui::Key::D) {
@@ -1211,13 +1205,18 @@ fn draw_top_toolbar(
     state: &mut DesktopState,
     scene: &Scene,
     now_ms: u64,
-    actions: &mut Vec<UiAction>,
+    _actions: &mut Vec<UiAction>,
 ) {
     let pal = ThemePalette::from_ctx(ctx);
     let working_n = scene
         .agents
         .values()
         .filter(|a| app_panels::is_active(a.state))
+        .count();
+    let queued_n = scene
+        .agents
+        .values()
+        .filter(|a| a.state == AgentState::Queued)
         .count();
     let needs_you_id = scene
         .agents
@@ -1231,10 +1230,10 @@ fn draw_top_toolbar(
         .count();
 
     egui::TopBottomPanel::top("office_toolbar")
-        .exact_height(42.0)
+        .exact_height(40.0)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                // Zone 1: Brand + Live Health Pill
+                // Brand + Health/Queue Pill
                 ui.label(
                     RichText::new(format!("{} AGENT OFFICE", icons::BUILDINGS))
                         .strong()
@@ -1249,164 +1248,66 @@ fn draw_top_toolbar(
                     if crate::components::action_button(ui, &lbl, pal.status_error).clicked() {
                         if let Some(id) = needs_you_id {
                             state.selected_agent = Some(id);
-                            focus_pane(&mut state.dock_state, DockPane::Agents);
+                            state.open_section(SidebarSection::AgentsQueue);
                         }
                     }
                 } else {
+                    let pill_txt = if queued_n > 0 {
+                        format!("{working_n} active · {queued_n} queued")
+                    } else {
+                        format!("{working_n} active")
+                    };
                     crate::components::status_pill(
                         ui,
-                        &format!("{working_n} active"),
-                        if working_n > 0 { pal.status_working } else { pal.status_muted },
+                        &pill_txt,
+                        if working_n > 0 {
+                            pal.status_working
+                        } else if queued_n > 0 {
+                            pal.status_waiting
+                        } else {
+                            pal.status_muted
+                        },
                     );
                 }
 
-                ui.add_space(theme::SPACE_SM);
-
-                // Zone 2: Center Command Palette trigger (`⌘K`)
-                let palette_btn = egui::Button::new(
-                    RichText::new(format!("{} Search agents, commands…", icons::MAGNIFYING_GLASS))
-                        .size(11.5)
-                        .color(pal.text_muted),
-                )
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-                .rounding(Rounding::same(theme::ROUNDING_SM));
-                if ui.add(palette_btn).clicked() {
-                    state.palette_open = true;
-                }
-                keycap(ui, "⌘K");
-
-                // Zone 3: Primary CTA + Compact Security/Credits + Settings Popover
+                // Right-aligned: ⌘K, Dispatch, Sidebar toggle
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button(format!("{} Settings", icons::GEAR_SIX), |ui| {
-                        ui.label(RichText::new("UI Theme").strong().size(11.5).color(pal.text_muted));
-                        for variant in UiTheme::ALL {
-                            if ui.selectable_label(state.ui_theme == variant, variant.label()).clicked() {
-                                state.ui_theme = variant;
-                                theme::apply_ui_theme(ctx, variant);
-                                state.persist_now(now_ms);
-                                ui.close_menu();
-                            }
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Workspace Layout").strong().size(11.5).color(pal.text_muted));
-                        for preset in LayoutPreset::ALL {
-                            if ui.selectable_label(state.layout_preset == preset, preset.label()).clicked() {
-                                state.apply_layout_preset(preset, now_ms);
-                                ui.close_menu();
-                            }
-                        }
-                        if ui.button(format!("{} Reset Layout", icons::LAYOUT)).clicked() {
-                            state.reset_dock_layout();
-                            state.push_toast(AlertLevel::Info, "Dock layout reset", now_ms);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.menu_button(format!("{} Office Pixel Theme ({})", icons::MAP_TRIFOLD, state.active_theme_label()), |ui| {
-                            for name in state.available_themes.clone() {
-                                if ui.selectable_label(state.active_theme_label() == name, &name).clicked() {
-                                    actions.extend(state.select_theme_preset(&name, now_ms));
-                                    ui.close_menu();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button(format!("{} Reload from Disk", icons::ARROWS_CLOCKWISE)).clicked() {
-                                actions.push(UiAction::ReloadThemes);
-                                ui.close_menu();
-                            }
-                        });
-                        if ui.checkbox(&mut state.sound, "Sound Chimes").changed() {
-                            state.persist_now(now_ms);
-                            actions.push(UiAction::ToggleSound(state.sound));
-                        }
-                        if ui.checkbox(&mut state.notifications, "Desktop Notifications").changed() {
-                            state.persist_now(now_ms);
-                            actions.push(UiAction::ToggleNotifications(state.notifications));
-                        }
-                        ui.separator();
-                        ui.menu_button(format!("{} Import Asset…", icons::DOWNLOAD_SIMPLE), |ui| {
-                            if ui.button("Theme Pack (folder)…").clicked() {
-                                ui.close_menu();
-                                if let Some(dir) = rfd::FileDialog::new().set_title("Import Theme Pack Folder").pick_folder() {
-                                    if let Err(e) = state.open_import_modal(dir, Some(ImportKind::ThemePack)) {
-                                        state.push_banner(AlertLevel::Warn, e);
-                                    }
-                                }
-                            }
-                            if ui.button("CEO Outfit (PNG)…").clicked() {
-                                ui.close_menu();
-                                if let Some(file) = rfd::FileDialog::new()
-                                    .set_title("Import CEO Outfit PNG")
-                                    .add_filter("PNG Image", &["png"])
-                                    .pick_file()
-                                {
-                                    if let Err(e) = state.open_import_modal(file, Some(ImportKind::CeoOutfit)) {
-                                        state.push_banner(AlertLevel::Warn, e);
-                                    }
-                                }
-                            }
-                            if ui.button("CEO Outfit (folder)…").clicked() {
-                                ui.close_menu();
-                                if let Some(dir) = rfd::FileDialog::new().set_title("Import CEO Outfit Folder").pick_folder() {
-                                    if let Err(e) = state.open_import_modal(dir, Some(ImportKind::CeoOutfit)) {
-                                        state.push_banner(AlertLevel::Warn, e);
-                                    }
-                                }
-                            }
-                            if ui.button("Sprite Override (PNG)…").clicked() {
-                                ui.close_menu();
-                                if let Some(file) = rfd::FileDialog::new()
-                                    .set_title("Import Sprite Override PNG")
-                                    .add_filter("PNG Image", &["png"])
-                                    .pick_file()
-                                {
-                                    if let Err(e) = state.open_import_modal(file, Some(ImportKind::SpriteOverride)) {
-                                        state.push_banner(AlertLevel::Warn, e);
-                                    }
-                                }
-                            }
-                            if ui.button("Sound WAV…").clicked() {
-                                ui.close_menu();
-                                if let Some(file) = rfd::FileDialog::new()
-                                    .set_title("Import Custom Sound WAV")
-                                    .add_filter("WAV Audio", &["wav"])
-                                    .pick_file()
-                                {
-                                    if let Err(e) = state.open_import_modal(file, Some(ImportKind::SoundWav)) {
-                                        state.push_banner(AlertLevel::Warn, e);
-                                    }
-                                }
-                            }
-                        });
-                    });
+                    let sidebar_lbl = if state.sidebar_open {
+                        format!("{} Hide", icons::SIDEBAR)
+                    } else {
+                        format!("{} Sidebar", icons::SIDEBAR)
+                    };
+                    let sidebar_col = if state.sidebar_open {
+                        pal.accent
+                    } else {
+                        pal.text_secondary
+                    };
+                    if crate::components::action_button(ui, &sidebar_lbl, sidebar_col)
+                        .on_hover_text("Toggle collapsible sidebar")
+                        .clicked()
+                    {
+                        state.sidebar_open = !state.sidebar_open;
+                        state.persist_now(now_ms);
+                    }
 
                     if primary_button(ui, &format!("{} Dispatch", icons::PLUS)).clicked() {
                         state.show_dispatch_modal = true;
                     }
 
-                    let spend = if scene.credits.today_cost_usd > 0.0 {
-                        scene.credits.today_cost_usd
-                    } else {
-                        scene.agents.values().filter_map(|a| a.cost_usd).sum()
-                    };
-                    let quota_col = if scene.credits.quota_exhausted {
-                        pal.status_error
-                    } else {
-                        pal.status_done
-                    };
+                    let palette_btn = egui::Button::new(
+                        RichText::new(format!("{} ⌘K", icons::MAGNIFYING_GLASS))
+                            .size(11.5)
+                            .color(pal.text_secondary),
+                    )
+                    .fill(pal.card)
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .rounding(Rounding::same(theme::ROUNDING_MD));
                     if ui
-                        .small_button(RichText::new(format!("{} ${spend:.2}", icons::COINS)).color(quota_col))
-                        .on_hover_text("Credits & Quota breakdown")
+                        .add(palette_btn)
+                        .on_hover_text("Command Palette (⌘K)")
                         .clicked()
                     {
-                        state.show_credits_modal = !state.show_credits_modal;
-                    }
-                    if ui
-                        .small_button(format!("{} {}/{}", icons::SHIELD_CHECK, scene.guard_allows, scene.guard_denials))
-                        .on_hover_text("Security Desk (guard allows/denials)")
-                        .clicked()
-                    {
-                        state.show_security_modal = !state.show_security_modal;
+                        state.palette_open = true;
                     }
                 });
             });
@@ -1499,12 +1400,27 @@ fn draw_triage_bar(
     });
 }
 
-fn draw_status_bar(ctx: &egui::Context, state: &mut DesktopState, scene: &Scene) {
+fn draw_status_bar(ctx: &egui::Context, state: &mut DesktopState, scene: &Scene, now_ms: u64) {
     let pal = ThemePalette::from_ctx(ctx);
+    let height = if state.status_bar_open { 24.0 } else { 18.0 };
     egui::TopBottomPanel::bottom("office_status_bar")
-        .exact_height(24.0)
+        .exact_height(height)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
+                let toggle_icon = if state.status_bar_open { "▾" } else { "▸" };
+                if ui
+                    .small_button(RichText::new(toggle_icon).size(10.5).color(pal.text_muted))
+                    .on_hover_text("Collapse/expand status strip")
+                    .clicked()
+                {
+                    state.status_bar_open = !state.status_bar_open;
+                    state.persist_now(now_ms);
+                }
+                if !state.status_bar_open {
+                    ui.label(RichText::new("Status").size(10.0).color(pal.text_muted));
+                    return;
+                }
+
                 let agents_txt = fmt_plural(scene.agents.len(), "agent", "agents");
                 let tokens = fmt::fmt_tokens(scene.total_tokens);
                 let cost = fmt::fmt_cost(scene.total_cost_usd);
@@ -1721,6 +1637,64 @@ mod tests {
     }
 
     #[test]
+    fn desktop_layout_collapse_state_toml_roundtrip() {
+        let dir = tmp_dir("layout-persist");
+        let cfg_path = dir.join("config.toml");
+        let cfg = Config::default();
+
+        let mut st = DesktopState::new(
+            &cfg,
+            false,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            Some(cfg_path.clone()),
+        );
+        st.sidebar_open = false;
+        st.status_bar_open = false;
+        st.reduced_motion = true;
+        st.section_collapsed
+            .insert(SidebarSection::AgentsQueue.key().into(), true);
+        st.section_collapsed
+            .insert(SidebarSection::UsageBudget.key().into(), false);
+        st.persist_now(5_000);
+
+        let reloaded = Config::load_from(&cfg_path);
+        assert!(!reloaded.desktop_layout.sidebar_open);
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("agents_queue").copied(),
+            Some(true)
+        );
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("usage_budget").copied(),
+            Some(false)
+        );
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("status_strip").copied(),
+            Some(true)
+        );
+        assert!(reloaded.terminal.reduced_motion);
+
+        let st2 = DesktopState::new(
+            &reloaded,
+            false,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            Some(cfg_path),
+        );
+        assert!(!st2.sidebar_open);
+        assert!(!st2.status_bar_open);
+        assert!(st2.reduced_motion);
+        assert!(st2.is_section_collapsed(SidebarSection::AgentsQueue));
+        assert!(!st2.is_section_collapsed(SidebarSection::UsageBudget));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn desktop_state_whiteboard_tabs_and_outfit_transitions() {
         let dir = tmp_dir("state");
         let wb_path = dir.join("whiteboard.json");
@@ -1739,18 +1713,25 @@ mod tests {
 
         assert_eq!(st.available_themes, vec!["procedural", "cozy", "zebra"]);
 
-        assert_eq!(st.active_tab, DockTab::Agents);
+        assert!(st.is_section_collapsed(SidebarSection::BoardTeams));
         st.handle_viewport_hit(Some(WHITEBOARD_ID.into()));
-        assert_eq!(st.active_tab, DockTab::Whiteboard);
+        assert!(st.sidebar_open);
+        assert!(!st.is_section_collapsed(SidebarSection::BoardTeams));
+
         st.handle_viewport_hit(Some("cc:alpha".into()));
-        assert_eq!(st.active_tab, DockTab::Agents);
+        assert!(!st.is_section_collapsed(SidebarSection::AgentsQueue));
         assert_eq!(st.selected_agent.as_deref(), Some("cc:alpha"));
+
         st.handle_viewport_hit(Some(CEO_ID.into()));
-        assert_eq!(st.active_tab, DockTab::CeoOutfit);
+        assert!(!st.is_section_collapsed(SidebarSection::SettingsCustomize));
+
         st.handle_viewport_hit(Some(SECURITY_ID.into()));
-        assert!(st.show_security_modal);
+        assert!(!st.is_section_collapsed(SidebarSection::ActivityLogs));
+        assert_eq!(st.activity_filter, ActivityFilter::Security);
+
         st.handle_viewport_hit(Some(CREDITS_ID.into()));
-        assert!(st.show_credits_modal);
+        assert!(!st.is_section_collapsed(SidebarSection::UsageBudget));
+
         st.handle_viewport_hit(None);
         assert_eq!(st.selected_agent, None);
 
@@ -1792,6 +1773,64 @@ mod tests {
         let bid = st.banners[0].id;
         st.dismiss_banner(bid);
         assert!(st.banners.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_layout_collapse_state_toml_roundtrip() {
+        let dir = tmp_dir("layout-persist");
+        let cfg_path = dir.join("config.toml");
+        let cfg = Config::default();
+
+        let mut st = DesktopState::new(
+            &cfg,
+            false,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            Some(cfg_path.clone()),
+        );
+        st.sidebar_open = false;
+        st.status_bar_open = false;
+        st.reduced_motion = true;
+        st.section_collapsed
+            .insert(SidebarSection::AgentsQueue.key().into(), true);
+        st.section_collapsed
+            .insert(SidebarSection::UsageBudget.key().into(), false);
+        st.persist_now(5_000);
+
+        let reloaded = Config::load_from(&cfg_path);
+        assert!(!reloaded.desktop_layout.sidebar_open);
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("agents_queue").copied(),
+            Some(true)
+        );
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("usage_budget").copied(),
+            Some(false)
+        );
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("status_strip").copied(),
+            Some(true)
+        );
+        assert!(reloaded.terminal.reduced_motion);
+
+        let st2 = DesktopState::new(
+            &reloaded,
+            false,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            Some(cfg_path),
+        );
+        assert!(!st2.sidebar_open);
+        assert!(!st2.status_bar_open);
+        assert!(st2.reduced_motion);
+        assert!(st2.is_section_collapsed(SidebarSection::AgentsQueue));
+        assert!(!st2.is_section_collapsed(SidebarSection::UsageBudget));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1909,8 +1948,6 @@ mod tests {
         st.push_banner(AlertLevel::Warn, "Non-fatal banner test");
         st.push_toast(AlertLevel::Info, "Toast test", 50_000);
         st.open_import_modal(sample_png, None).unwrap();
-        st.show_security_modal = true;
-        st.show_credits_modal = true;
         st.show_dispatch_modal = true;
         st.show_free_ram_modal = true;
 
@@ -1923,14 +1960,8 @@ mod tests {
         let backdrop = lf.backdrop;
         let tex = ctx.load_texture("test_office", color_img, pixel_texture_options());
 
-        for tab in [
-            DockTab::Agents,
-            DockTab::Teams,
-            DockTab::Whiteboard,
-            DockTab::CeoOutfit,
-            DockTab::Inbox,
-        ] {
-            st.active_tab = tab;
+        for sec in SidebarSection::ALL {
+            st.open_section(sec);
             let raw_input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0))),
                 ..Default::default()
@@ -1976,6 +2007,64 @@ mod tests {
     }
 
     #[test]
+    fn desktop_layout_collapse_state_toml_roundtrip() {
+        let dir = tmp_dir("layout-persist");
+        let cfg_path = dir.join("config.toml");
+        let cfg = Config::default();
+
+        let mut st = DesktopState::new(
+            &cfg,
+            false,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            Some(cfg_path.clone()),
+        );
+        st.sidebar_open = false;
+        st.status_bar_open = false;
+        st.reduced_motion = true;
+        st.section_collapsed
+            .insert(SidebarSection::AgentsQueue.key().into(), true);
+        st.section_collapsed
+            .insert(SidebarSection::UsageBudget.key().into(), false);
+        st.persist_now(5_000);
+
+        let reloaded = Config::load_from(&cfg_path);
+        assert!(!reloaded.desktop_layout.sidebar_open);
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("agents_queue").copied(),
+            Some(true)
+        );
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("usage_budget").copied(),
+            Some(false)
+        );
+        assert_eq!(
+            reloaded.desktop_layout.collapsed.get("status_strip").copied(),
+            Some(true)
+        );
+        assert!(reloaded.terminal.reduced_motion);
+
+        let st2 = DesktopState::new(
+            &reloaded,
+            false,
+            vec!["procedural".into()],
+            vec![],
+            Whiteboard::default(),
+            None,
+            Some(cfg_path),
+        );
+        assert!(!st2.sidebar_open);
+        assert!(!st2.status_bar_open);
+        assert!(st2.reduced_motion);
+        assert!(st2.is_section_collapsed(SidebarSection::AgentsQueue));
+        assert!(!st2.is_section_collapsed(SidebarSection::UsageBudget));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn draw_desktop_ui_renders_stress_fixtures_and_light_mode_without_panics() {
         let ctx = egui::Context::default();
         configure_visuals(&ctx);
@@ -1991,7 +2080,7 @@ mod tests {
             None,
         );
 
-        for ui_theme in [UiTheme::Linear, UiTheme::Latte] {
+        for ui_theme in [UiTheme::Office, UiTheme::Linear, UiTheme::Latte] {
             theme::apply_ui_theme(&ctx, ui_theme);
             for mode in [
                 DemoFixtureMode::Empty,
@@ -2042,7 +2131,7 @@ mod tests {
                 },
                 |c| {
                     egui::CentralPanel::default().show(c, |ui| {
-                        crate::panels::ActivityPanel::draw(ui, &mut state, &scene, 1_000_000);
+                        crate::panels::ActivityLogsSection::draw(ui, &mut state, &scene, 1_000_000);
                     });
                 },
             );

@@ -2,6 +2,7 @@
 
 use crate::theme::{self, ThemePalette};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke};
+use std::collections::BTreeMap;
 
 /// Compact pill showing a colored status dot and label.
 pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
@@ -77,6 +78,70 @@ pub fn card_frame_styled<R>(
             }
             add_contents(ui)
         })
+}
+
+/// Framed collapsible sidebar section synced with `collapsed_map`.
+/// Returns `true` if the collapse state changed.
+pub fn collapsible_section(
+    ui: &mut egui::Ui,
+    section_key: &str,
+    title: &str,
+    badge_text: Option<&str>,
+    default_collapsed: bool,
+    collapsed_map: &mut BTreeMap<String, bool>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let pal = ThemePalette::from_ctx(ui.ctx());
+    let mut is_collapsed = collapsed_map
+        .get(section_key)
+        .copied()
+        .unwrap_or(default_collapsed);
+    let prev_collapsed = is_collapsed;
+
+    let id = ui.make_persistent_id(format!("sidebar_sec_{section_key}"));
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        !is_collapsed,
+    );
+    state.set_open(!is_collapsed);
+
+    egui::Frame::none()
+        .fill(pal.card)
+        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+        .rounding(Rounding::same(theme::ROUNDING_MD))
+        .inner_margin(egui::Margin::symmetric(theme::SPACE_MD, theme::SPACE_SM))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            state.show_header(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .strong()
+                            .size(12.5)
+                            .color(pal.text_primary),
+                    );
+                    if let Some(b) = badge_text {
+                        badge(ui, b, pal.elevated, pal.text_secondary);
+                    }
+                });
+            })
+            .body(|ui| {
+                ui.add_space(theme::SPACE_XS);
+                add_contents(ui);
+            });
+        });
+
+    let now_open = egui::collapsing_header::CollapsingState::load(ui.ctx(), id)
+        .map(|s| s.is_open())
+        .unwrap_or(!is_collapsed);
+    is_collapsed = !now_open;
+    if is_collapsed != prev_collapsed {
+        collapsed_map.insert(section_key.to_string(), is_collapsed);
+        true
+    } else {
+        false
+    }
 }
 
 /// Section title with optional muted subtitle underneath.
@@ -330,5 +395,34 @@ mod tests {
         assert_eq!(truncate_end("Jo", 10), "Jo");
         assert_eq!(truncate_end("northwind-billing", 10), "northwind…");
         assert_eq!(truncate_middle("northwind-billing-worker", 12), "north…worker");
+    }
+
+    #[test]
+    fn collapsible_section_renders_when_open_and_collapsed() {
+        let ctx = egui::Context::default();
+        let mut collapsed = BTreeMap::new();
+        collapsed.insert("agents_queue".into(), false);
+        collapsed.insert("usage_budget".into(), true);
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(360.0, 500.0),
+                )),
+                ..Default::default()
+            },
+            |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    collapsible_section(ui, "agents_queue", "Agents & Queue", Some("2"), false, &mut collapsed, |ui| {
+                        ui.label("Visible body");
+                    });
+                    collapsible_section(ui, "usage_budget", "Usage & Budget", None, true, &mut collapsed, |ui| {
+                        ui.label("Hidden body");
+                    });
+                });
+            },
+        );
+        assert!(!out.shapes.is_empty());
     }
 }

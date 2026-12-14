@@ -77,6 +77,7 @@ struct DesktopApp {
     agy_route_bin: String,
     last_avail_points: (f32, f32),
     last_frame_view: (u32, u32, f32),
+    is_walking: bool,
     last_sweep_ms: u64,
     last_theme_err_count: usize,
     prev_states: HashMap<AgentId, AgentState>,
@@ -161,6 +162,7 @@ impl DesktopApp {
             agy_route_bin: cfg.agy_route.clone(),
             last_avail_points: (900.0, 660.0),
             last_frame_view: (0, 0, 1.0),
+            is_walking: false,
             last_sweep_ms: now_ms,
             last_theme_err_count,
             prev_states: HashMap::new(),
@@ -478,6 +480,26 @@ impl DesktopApp {
             UiAction::RefreshOutfits => {
                 self.state.available_outfits = office_core::assets::list_outfits();
             }
+            UiAction::ToggleDemo => {
+                // C3 (REL-9): render-only overlay; never stop or respawn live source threads.
+                self.state.demo = !self.state.demo;
+                let msg = if self.state.demo {
+                    "Demo overlay enabled (live sources unchanged)"
+                } else {
+                    "Demo overlay disabled"
+                };
+                self.state.push_toast(AlertLevel::Info, msg, now_ms);
+            }
+            UiAction::ToggleReducedMotion(on) => {
+                self.state.reduced_motion = on;
+                self.state.persist_now(now_ms);
+                let msg = if on {
+                    "Reduced motion enabled"
+                } else {
+                    "Reduced motion disabled"
+                };
+                self.state.push_toast(AlertLevel::Info, msg, now_ms);
+            }
         }
     }
 
@@ -554,20 +576,21 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // 3. Compose 1× logical pixel-art frame & upload with TextureOptions::NEAREST.
+        // 3. Compose 1× logical pixel-art frame & upload with TextureOptions::NEAREST (per C4: no compose skipping).
         let ppp = ctx.pixels_per_point().max(1.0);
         let vp_w = (self.last_avail_points.0 * ppp).round().max(64.0) as u32;
         let vp_h = (self.last_avail_points.1 * ppp).round().max(64.0) as u32;
 
-        let stress_scene = (self.state.demo && self.state.demo_fixture != stress::DemoFixtureMode::Normal)
-            .then(|| stress::build_fixture_scene(self.state.demo_fixture, now_ms));
-        let active_scene = stress_scene.as_ref().unwrap_or_else(|| self.reducer.scene());
+        let overlay_scene =
+            merge_demo_overlay(self.reducer.scene(), self.state.demo, self.state.demo_fixture, now_ms);
+        let active_scene = overlay_scene.as_ref().unwrap_or_else(|| self.reducer.scene());
 
         let (logical_size, backdrop) = {
             let lf = self
                 .renderer
                 .compose_logical(active_scene, self.state.selected_agent.as_ref(), vp_w, vp_h, now_ms);
             self.last_frame_view = (lf.ox, lf.oy, lf.scale);
+            self.is_walking = lf.is_walking;
             let (lw, lh) = (lf.img.width(), lf.img.height());
             let color_img = rgba_to_color_image(lf.img);
             match &mut self.texture {
@@ -612,14 +635,55 @@ impl eframe::App for DesktopApp {
             self.execute_action(action, now_ms);
         }
 
-        // 7. Request smooth repaint at `cfg.fps`.
-        let frame_ms = (1000 / self.fps.max(1) as u64).max(16);
+        // 7. Repaint throttling: <=150ms when idle, slower when reduced_motion is enabled (C4).
+        let frame_ms = compute_repaint_interval_ms(
+            active_scene,
+            self.is_walking,
+            self.state.reduced_motion,
+            self.fps,
+        );
         ctx.request_repaint_after(Duration::from_millis(frame_ms));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         drop_sock_guard();
     }
+}
+
+fn merge_demo_overlay(
+    live_scene: &office_core::model::Scene,
+    demo_on: bool,
+    fixture: stress::DemoFixtureMode,
+    now_ms: u64,
+) -> Option<office_core::model::Scene> {
+    if !demo_on {
+        return None;
+    }
+    if fixture != stress::DemoFixtureMode::Normal {
+        return Some(stress::build_fixture_scene(fixture, now_ms));
+    }
+    let demo_scene = office::render::demo::demo_scene(now_ms);
+    let mut merged = live_scene.clone();
+    merged.now_ms = now_ms;
+    for (id, agent) in demo_scene.agents {
+        merged.agents.entry(id).or_insert(agent);
+    }
+    Some(merged)
+}
+
+fn compute_repaint_interval_ms(
+    scene: &office_core::model::Scene,
+    is_walking: bool,
+    reduced_motion: bool,
+    fps: u32,
+) -> u64 {
+    if reduced_motion {
+        return office_core::anim::frame_interval_ms(scene, true).max(250);
+    }
+    if is_walking {
+        return (1000 / fps.clamp(1, 60) as u64).max(16);
+    }
+    office_core::anim::frame_interval_ms(scene, false).min(150)
 }
 
 fn parse_args(args: &[String]) -> Result<Option<bool>, String> {
@@ -705,5 +769,39 @@ mod tests {
         assert_eq!(parse_args(&["-V".into()]).unwrap(), None);
         assert_eq!(parse_args(&["--version".into()]).unwrap(), None);
         assert!(parse_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn toggle_demo_overlay_preserves_live_scene() {
+        let mut live = office_core::model::Scene::default();
+        let mut live_agent = office::render::demo::demo_scene(10_000)
+            .agents
+            .into_values()
+            .next()
+            .unwrap();
+        live_agent.id = "live:1".into();
+        live_agent.label = "Live Agent".into();
+        live.agents.insert(live_agent.id.clone(), live_agent);
+
+        assert!(merge_demo_overlay(&live, false, stress::DemoFixtureMode::Normal, 20_000).is_none());
+
+        let overlaid =
+            merge_demo_overlay(&live, true, stress::DemoFixtureMode::Normal, 20_000).unwrap();
+        assert!(overlaid.agents.contains_key("live:1"));
+        assert!(overlaid.agents.len() > live.agents.len());
+        assert_eq!(live.agents.len(), 1);
+    }
+
+    #[test]
+    fn repaint_interval_respects_idle_cap_and_reduced_motion() {
+        let idle_scene = office_core::model::Scene::default();
+        let idle_ms = compute_repaint_interval_ms(&idle_scene, false, false, 30);
+        assert!(idle_ms <= 150, "idle repaint interval {idle_ms}ms exceeded 150ms");
+
+        let walk_ms = compute_repaint_interval_ms(&idle_scene, true, false, 30);
+        assert!(walk_ms <= idle_ms);
+
+        let rm_ms = compute_repaint_interval_ms(&idle_scene, false, true, 30);
+        assert!(rm_ms > idle_ms, "reduced_motion ({rm_ms}ms) should be slower than idle ({idle_ms}ms)");
     }
 }

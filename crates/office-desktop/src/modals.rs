@@ -1,5 +1,4 @@
-//! Modal dialog components (`ImportModal`, `QuestionModal`, `DispatchModal`,
-//! `SecurityModal`, `CreditsModal`, `FreeRamModal`).
+//! Modal dialog components (`ImportModal`, `QuestionModal`, `DispatchModal`, `FreeRamModal`).
 
 use crate::components::{action_button, badge, card_frame, empty_state, metric_tile, search_bar, status_pill};
 use crate::theme;
@@ -452,155 +451,6 @@ impl DispatchModal {
     }
 }
 
-/// Security Desk (`agy-guard`) modal.
-pub struct SecurityModal;
-
-impl SecurityModal {
-    pub fn draw(ctx: &egui::Context, state: &mut DesktopState, scene: &Scene) {
-        if !state.show_security_modal {
-            return;
-        }
-        let mut open = state.show_security_modal;
-        egui::Window::new("Security Desk — agy-guard")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(480.0)
-            .show(ctx, |ui| {
-                let pal = theme::ThemePalette::from_ctx(ctx);
-                ui.horizontal(|ui| {
-                    metric_tile(ui, "Allows", &scene.guard_allows.to_string(), pal.status_working);
-                    metric_tile(ui, "Denials", &scene.guard_denials.to_string(), pal.status_error);
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    if scene.guard_events.is_empty() {
-                        empty_state(ui, "No guard events", "Decisions from agy-guard appear here.");
-                    } else {
-                        for ev in scene.guard_events.iter().rev() {
-                            let is_deny = ev.decision.eq_ignore_ascii_case("deny");
-                            let col = if is_deny { pal.status_error } else { pal.status_working };
-                            let tag = if is_deny { "DENY" } else { "ALLOW" };
-                            ui.horizontal_wrapped(|ui| {
-                                badge(ui, tag, pal.elevated, col);
-                                ui.label(
-                                    RichText::new(format!("{} · {} — {}", ev.agent, ev.tool, ev.reason))
-                                        .size(11.5),
-                                );
-                            });
-                        }
-                    }
-                });
-            });
-        state.show_security_modal = open;
-    }
-}
-
-/// Credits & Quota breakdown modal.
-pub struct CreditsModal;
-
-impl CreditsModal {
-    pub fn draw(ctx: &egui::Context, state: &mut DesktopState, scene: &Scene) {
-        if !state.show_credits_modal {
-            return;
-        }
-        let mut open = state.show_credits_modal;
-        egui::Window::new("Credits & Quota")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                let pal = theme::ThemePalette::from_ctx(ctx);
-                let live_sum: f64 = scene.agents.values().filter_map(|a| a.cost_usd).sum();
-                let spend = if scene.credits.today_cost_usd > 0.0 {
-                    scene.credits.today_cost_usd
-                } else {
-                    live_sum
-                };
-                let budget = if scene.credits.daily_budget_usd > 0.0 {
-                    scene.credits.daily_budget_usd
-                } else {
-                    20.0
-                };
-                let frac = if spend.is_finite() && budget.is_finite() && budget > 0.0 {
-                    (spend / budget).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                };
-                ui.add(egui::ProgressBar::new(frac).text(format!("${spend:.2} / ${budget:.2}")));
-                ui.add_space(theme::SPACE_XS);
-                let q_col = if scene.credits.quota_exhausted {
-                    pal.status_error
-                } else {
-                    pal.status_working
-                };
-                let q_txt = if scene.credits.quota_exhausted {
-                    "agy quota: EXHAUSTED"
-                } else {
-                    "agy quota: OK"
-                };
-                status_pill(ui, q_txt, q_col);
-                if let Some(note) = scene.credits.quota_note.as_deref() {
-                    ui.label(note);
-                }
-                if let Some(hint) = scene.credits.reset_hint.as_deref() {
-                    ui.label(RichText::new(format!("Reset: {hint}")).size(11.5).color(pal.text_muted));
-                }
-                ui.separator();
-                card_frame(ui, Some("Per-model breakdown"), |ui| {
-                    let mut by_model: std::collections::BTreeMap<&str, (usize, f64, bool, bool)> =
-                        std::collections::BTreeMap::new();
-                    for a in scene.agents.values() {
-                        let m = a.model.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown");
-                        let e = by_model.entry(m).or_insert((0, 0.0, false, false));
-                        e.0 += 1;
-                        if let Some(cost) = a.cost_usd {
-                            e.1 += cost;
-                            e.3 = true;
-                        } else {
-                            e.2 = true;
-                        }
-                    }
-                    if by_model.is_empty() {
-                        ui.label(RichText::new("No active model sessions.").italics().color(pal.text_muted));
-                    } else {
-                        for (m, (cnt, cost, has_unknown, has_known)) in by_model {
-                            let cost = if has_unknown && !has_known {
-                                "unknown".to_string()
-                            } else if has_unknown {
-                                format!("${cost:.2} + unknown")
-                            } else {
-                                format!("${cost:.2}")
-                            };
-                            ui.label(format!("  {m} ({cnt}x): {cost}"));
-                        }
-                    }
-                });
-            });
-        state.show_credits_modal = open;
-    }
-}
-
-/// Free RAM / Cleanup modal (idle agents, orphan agy processes, brain pruning).
-pub struct FreeRamModal;
-
-impl FreeRamModal {
-    pub fn draw(
-        ctx: &egui::Context,
-        state: &mut DesktopState,
-        scene: &Scene,
-        now_ms: u64,
-        actions: &mut Vec<UiAction>,
-    ) {
-        if !state.show_free_ram_modal {
-            return;
-        }
-        let mut open = state.show_free_ram_modal;
-        let cands = idle_kill_candidates(scene, now_ms);
-        let idle_mb: u32 = cands.iter().map(|c| c.rss_mb).sum();
-        let orphans = scene.router_extra.orphans;
-
         egui::Window::new("Free RAM & Cleanup")
             .open(&mut open)
             .collapsible(false)
@@ -739,7 +589,7 @@ mod tests {
     use crate::ui::DesktopState;
     use eframe::egui::{self, epaint::Shape, Pos2, Rect, Vec2};
     use office_core::config::Config;
-    use office_core::model::{Agent, AgentKind, GuardEvent, PendingQuestion, QuestionOption, QuestionPrompt};
+    use office_core::model::{Agent, AgentKind, PendingQuestion, QuestionOption, QuestionPrompt};
     use office_core::whiteboard::Whiteboard;
 
     fn test_state() -> DesktopState {
@@ -936,68 +786,6 @@ mod tests {
         let out = run_frame(&ctx, |c| FreeRamModal::draw(c, &mut state, &scene, 20_000, &mut actions));
         let texts = rendered_texts(&out);
         assert!(texts.iter().any(|(t, _)| t == "No matching idle agents"));
-    }
-
-    #[test]
-    fn credits_modal_handles_optional_cost_and_mixed_known_unknown() {
-        let mut scene = Scene::default();
-        let mut a1 = test_agent("cc:1", "A1", AgentState::Typing, Some(10));
-        a1.model = Some("model-unknown-only".into());
-        a1.cost_usd = None;
-
-        let mut a2 = test_agent("cc:2", "A2", AgentState::Typing, Some(11));
-        a2.model = Some("model-zero-plus-unknown".into());
-        a2.cost_usd = Some(0.0);
-        let mut a3 = test_agent("cc:3", "A3", AgentState::Typing, Some(12));
-        a3.model = Some("model-zero-plus-unknown".into());
-        a3.cost_usd = None;
-
-        let mut a4 = test_agent("cc:4", "A4", AgentState::Typing, Some(13));
-        a4.model = Some("model-known".into());
-        a4.cost_usd = Some(1.25);
-
-        scene.agents.insert(a1.id.clone(), a1);
-        scene.agents.insert(a2.id.clone(), a2);
-        scene.agents.insert(a3.id.clone(), a3);
-        scene.agents.insert(a4.id.clone(), a4);
-        scene.credits.today_cost_usd = f64::NAN;
-        scene.credits.quota_exhausted = true;
-        scene.credits.quota_note = Some("Rate limited".into());
-
-        let mut state = test_state();
-        state.show_credits_modal = true;
-        let ctx = egui::Context::default();
-        let out = run_frame(&ctx, |c| CreditsModal::draw(c, &mut state, &scene));
-        let texts = rendered_texts(&out);
-        assert!(texts.iter().any(|(t, _)| t.contains("model-unknown-only (1x): unknown")));
-        assert!(texts.iter().any(|(t, _)| t.contains("model-zero-plus-unknown (2x): $0.00 + unknown")));
-        assert!(texts.iter().any(|(t, _)| t.contains("model-known (1x): $1.25")));
-        assert!(texts.iter().any(|(t, _)| t == "agy quota: EXHAUSTED"));
-    }
-
-    #[test]
-    fn security_modal_renders_empty_and_events() {
-        let mut scene = Scene::default();
-        let mut state = test_state();
-        state.show_security_modal = true;
-        let ctx = egui::Context::default();
-
-        let out = run_frame(&ctx, |c| SecurityModal::draw(c, &mut state, &scene));
-        assert!(rendered_texts(&out).iter().any(|(t, _)| t == "No guard events"));
-
-        scene.guard_allows = 3;
-        scene.guard_denials = 1;
-        scene.guard_events.push(GuardEvent {
-            at_ms: 1_000,
-            agent: "agy:1".into(),
-            tool: "rm".into(),
-            decision: "deny".into(),
-            reason: "blocked".into(),
-        });
-        let out = run_frame(&ctx, |c| SecurityModal::draw(c, &mut state, &scene));
-        let texts = rendered_texts(&out);
-        assert!(texts.iter().any(|(t, _)| t == "DENY"));
-        assert!(texts.iter().any(|(t, _)| t.contains("agy:1 · rm — blocked")));
     }
 
     #[test]

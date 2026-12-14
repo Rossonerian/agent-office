@@ -61,6 +61,7 @@ const CTX_THEME_KEY: &str = "office_ui_theme";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {
     #[default]
+    Office,
     Linear,
     Mocha,
     Macchiato,
@@ -69,7 +70,8 @@ pub enum UiTheme {
 }
 
 impl UiTheme {
-    pub const ALL: [UiTheme; 5] = [
+    pub const ALL: [UiTheme; 6] = [
+        UiTheme::Office,
         UiTheme::Linear,
         UiTheme::Mocha,
         UiTheme::Macchiato,
@@ -79,6 +81,7 @@ impl UiTheme {
 
     pub fn key(self) -> &'static str {
         match self {
+            UiTheme::Office => "office",
             UiTheme::Linear => "linear",
             UiTheme::Mocha => "mocha",
             UiTheme::Macchiato => "macchiato",
@@ -89,16 +92,18 @@ impl UiTheme {
 
     pub fn from_key(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "linear" => UiTheme::Linear,
             "mocha" => UiTheme::Mocha,
             "macchiato" => UiTheme::Macchiato,
             "frappe" => UiTheme::Frappe,
             "latte" => UiTheme::Latte,
-            _ => UiTheme::Linear,
+            _ => UiTheme::Office,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            UiTheme::Office => "Office (TUI Default)",
             UiTheme::Linear => "Linear Obsidian",
             UiTheme::Mocha => "Catppuccin Mocha",
             UiTheme::Macchiato => "Catppuccin Macchiato",
@@ -109,7 +114,7 @@ impl UiTheme {
 
     pub fn catppuccin_theme(self) -> Option<catppuccin_egui::Theme> {
         match self {
-            UiTheme::Linear => None,
+            UiTheme::Office | UiTheme::Linear => None,
             UiTheme::Mocha => Some(catppuccin_egui::MOCHA),
             UiTheme::Macchiato => Some(catppuccin_egui::MACCHIATO),
             UiTheme::Frappe => Some(catppuccin_egui::FRAPPE),
@@ -147,6 +152,29 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub fn for_theme(theme: UiTheme) -> Self {
         match theme {
+            UiTheme::Office => Self {
+                canvas: Color32::from_rgb(0x14, 0x16, 0x1a),
+                panel: Color32::from_rgb(0x19, 0x1c, 0x22),
+                card: Color32::from_rgb(0x1e, 0x22, 0x29),
+                elevated: Color32::from_rgb(0x25, 0x2a, 0x33),
+                selected: Color32::from_rgb(0x2e, 0x1c, 0x22),
+                border_subtle: Color32::from_rgb(0x2d, 0x32, 0x3d),
+                border_selected: Color32::from_rgb(0xc8, 0x10, 0x2e),
+                accent: Color32::from_rgb(0xc8, 0x10, 0x2e),
+                accent_hover: Color32::from_rgb(0xe0, 0x28, 0x45),
+                on_accent: Color32::from_rgb(0xf4, 0xf1, 0xe8),
+                text_primary: Color32::from_rgb(0xf4, 0xf1, 0xe8),
+                text_secondary: Color32::from_rgb(0xc9, 0xc5, 0xbc),
+                text_muted: Color32::from_rgb(0x88, 0x8d, 0x99),
+                status_working: Color32::from_rgb(0x3f, 0xb9, 0x50),
+                status_waiting: Color32::from_rgb(0xe3, 0xb3, 0x41),
+                status_done: Color32::from_rgb(0x56, 0xd3, 0x64),
+                status_error: Color32::from_rgb(0xf8, 0x51, 0x49),
+                status_thinking: Color32::from_rgb(0xbc, 0x8c, 0xff),
+                status_reading: Color32::from_rgb(0x58, 0xa6, 0xff),
+                status_muted: Color32::from_rgb(0x88, 0x8d, 0x99),
+                is_dark: true,
+            },
             UiTheme::Linear => Self {
                 canvas: Color32::from_rgb(0x01, 0x01, 0x02),
                 panel: Color32::from_rgb(0x0f, 0x10, 0x11),
@@ -335,8 +363,9 @@ pub fn apply_ui_theme(ctx: &egui::Context, ui_theme: UiTheme) {
         return;
     }
 
-    // Linear Obsidian visual configuration.
+    // Office / Linear Obsidian visual configuration with subtle shadows and ROUNDING_MD.
     ctx.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
         let mut v = egui::Visuals::dark();
         v.dark_mode = true;
         v.override_text_color = Some(pal.text_primary);
@@ -344,8 +373,20 @@ pub fn apply_ui_theme(ctx: &egui::Context, ui_theme: UiTheme) {
         v.panel_fill = pal.panel;
         v.faint_bg_color = pal.canvas;
         v.extreme_bg_color = pal.canvas;
-        v.window_rounding = Rounding::same(ROUNDING_LG);
+        v.window_rounding = Rounding::same(ROUNDING_MD);
         v.window_stroke = Stroke::new(1.0_f32, pal.border_subtle);
+        v.window_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 4.0),
+            blur: 12.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(90),
+        };
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 2.0),
+            blur: 8.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(75),
+        };
         v.selection.bg_fill = pal.selected;
         v.selection.stroke = Stroke::new(1.0_f32, pal.accent);
 
@@ -353,55 +394,32 @@ pub fn apply_ui_theme(ctx: &egui::Context, ui_theme: UiTheme) {
         v.widgets.noninteractive.weak_bg_fill = pal.card;
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border_subtle);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text_secondary);
-        v.widgets.noninteractive.rounding = Rounding::same(ROUNDING_SM);
+        v.widgets.noninteractive.rounding = Rounding::same(ROUNDING_MD);
 
         v.widgets.inactive.bg_fill = pal.card;
         v.widgets.inactive.weak_bg_fill = pal.elevated;
         v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border_subtle);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
-        v.widgets.inactive.rounding = Rounding::same(ROUNDING_SM);
+        v.widgets.inactive.rounding = Rounding::same(ROUNDING_MD);
 
         v.widgets.hovered.bg_fill = pal.elevated;
         v.widgets.hovered.weak_bg_fill = pal.elevated;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.border_selected);
         v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
-        v.widgets.hovered.rounding = Rounding::same(ROUNDING_SM);
+        v.widgets.hovered.rounding = Rounding::same(ROUNDING_MD);
 
         v.widgets.active.bg_fill = pal.selected;
         v.widgets.active.weak_bg_fill = pal.selected;
         v.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
         v.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
-        v.widgets.active.rounding = Rounding::same(ROUNDING_SM);
+        v.widgets.active.rounding = Rounding::same(ROUNDING_MD);
 
         style.visuals = v;
     });
 }
 
-/// Build an `egui_dock::Style` derived from the active `ThemePalette`.
-pub fn dock_style(ctx: &egui::Context) -> egui_dock::Style {
-    let pal = ThemePalette::from_ctx(ctx);
-    let egui_style = ctx.style();
-    let mut style = egui_dock::Style::from_egui(egui_style.as_ref());
-    style.tab_bar.bg_fill = pal.canvas;
-    style.tab_bar.hline_color = pal.border_subtle;
-    style.tab.tab_body.bg_fill = pal.panel;
-    style.tab.tab_body.stroke = Stroke::new(1.0_f32, pal.border_subtle);
-    style.tab.active.bg_fill = pal.panel;
-    style.tab.active.text_color = pal.text_primary;
-    style.tab.focused.bg_fill = pal.panel;
-    style.tab.focused.text_color = pal.accent;
-    style.tab.inactive.bg_fill = pal.canvas;
-    style.tab.inactive.text_color = pal.text_muted;
-    style.tab.hovered.bg_fill = pal.elevated;
-    style.tab.hovered.text_color = pal.text_primary;
-    style.separator.color_idle = pal.border_subtle;
-    style.separator.color_hovered = pal.accent;
-    style.separator.color_dragged = pal.accent;
-    style
-}
-
 pub fn state_badge_color(state: AgentState) -> Color32 {
-    ThemePalette::for_theme(UiTheme::Linear).state_color(state)
+    ThemePalette::for_theme(UiTheme::Office).state_color(state)
 }
 
 pub fn kind_badge_color(kind: AgentKind) -> Color32 {
@@ -436,30 +454,32 @@ mod tests {
     }
 
     #[test]
-    fn ui_theme_defaults_to_linear_and_applies_all_variants() {
-        assert_eq!(UiTheme::default(), UiTheme::Linear);
-        assert_eq!(UiTheme::ALL.len(), 5);
+    fn ui_theme_defaults_to_office_and_applies_all_variants() {
+        assert_eq!(UiTheme::default(), UiTheme::Office);
+        assert_eq!(UiTheme::ALL.len(), 6);
         assert_eq!(UiTheme::from_key("latte"), UiTheme::Latte);
-        assert_eq!(UiTheme::from_key("unknown"), UiTheme::Linear);
+        assert_eq!(UiTheme::from_key("linear"), UiTheme::Linear);
+        assert_eq!(UiTheme::from_key("unknown"), UiTheme::Office);
 
         let ctx = egui::Context::default();
         configure_visuals(&ctx);
 
         for variant in UiTheme::ALL {
             apply_ui_theme(&ctx, variant);
-            let style = dock_style(&ctx);
             let pal = ThemePalette::from_ctx(&ctx);
             let expected_light = matches!(variant, UiTheme::Latte);
             assert_eq!(ctx.style().visuals.dark_mode, !expected_light);
             assert_eq!(pal.is_dark, !expected_light);
-            assert_eq!(style.tab.active.bg_fill, pal.panel);
         }
     }
 
     #[test]
-    fn linear_and_latte_palettes_maintain_text_contrast() {
-        let dark = ThemePalette::for_theme(UiTheme::Linear);
+    fn office_and_latte_palettes_maintain_text_contrast() {
+        let dark = ThemePalette::for_theme(UiTheme::Office);
         assert!(dark.is_dark);
+        assert_eq!(dark.canvas, Color32::from_rgb(0x14, 0x16, 0x1a));
+        assert_eq!(dark.text_primary, Color32::from_rgb(0xf4, 0xf1, 0xe8));
+        assert_eq!(dark.accent, Color32::from_rgb(0xc8, 0x10, 0x2e));
         assert!(luma(dark.text_primary) - luma(dark.card) > 160.0);
 
         let light = ThemePalette::for_theme(UiTheme::Latte);
