@@ -7,9 +7,38 @@ use ratatui::{
     style::Color,
 };
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const ID_A: u32 = 0x00A6_0F01;
 pub const ID_B: u32 = 0x00A6_0F02;
+
+pub static KITTY_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TMUX_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_kitty_active(active: bool) {
+    KITTY_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn is_kitty_active() -> bool {
+    KITTY_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn set_sync_active(active: bool) {
+    SYNC_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn is_sync_active() -> bool {
+    SYNC_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn set_tmux(tmux: bool) {
+    TMUX_ACTIVE.store(tmux, Ordering::SeqCst);
+}
+
+pub fn is_tmux() -> bool {
+    TMUX_ACTIVE.load(Ordering::SeqCst)
+}
 
 /// Encode an opaque RGBA image as compressed 24-bit RGB (`f=24,o=z`) Kitty virtual placement (`U=1`).
 pub fn encode_rgb_zlib(img: &RgbaImage, id: u32, area: Rect, is_tmux: bool, rgb_scratch: &mut Vec<u8>) -> Vec<u8> {
