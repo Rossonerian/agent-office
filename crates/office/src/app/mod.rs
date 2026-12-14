@@ -18,7 +18,12 @@ use crossterm::{
         LeaveAlternateScreen,
     },
 };
-use office_core::{config::Config, config::ThemeMix, Agent, AgentId, AlertLevel, Event, EventKind, Reducer, Scene, SourceKind};
+use office_core::{
+    config::Config,
+    config::ThemeMix,
+    term::{Multiplexer, RenderProtocol, TermCaps, TermEnv},
+    Agent, AgentId, AlertLevel, Event, EventKind, Reducer, Scene, SourceKind,
+};
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 use ratatui_image::picker::{Picker, ProtocolType};
 use state::{App, Control, Outcome, ThemeHost};
@@ -217,22 +222,26 @@ fn spawn_quit_watchdog(quit_flag: Arc<AtomicBool>, start_ppid: i32) {
     });
 }
 
+fn restore_sequences_to<W: Write>(so: &mut W) -> std::io::Result<()> {
+    if kitty::KITTY_ACTIVE.swap(false, Ordering::SeqCst) {
+        let del = kitty::delete_seqs(kitty::is_tmux());
+        so.write_all(&del)?;
+    }
+    if kitty::SYNC_ACTIVE.swap(false, Ordering::SeqCst) {
+        execute!(so, EndSynchronizedUpdate)?;
+    }
+    so.flush()?;
+    Ok(())
+}
+
 fn restore_terminal() {
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         if TERMINAL_GONE.load(Ordering::SeqCst) {
             return;
         }
-        let is_tmux = std::env::var_os("TMUX").is_some();
-        let del = kitty::delete_seqs(is_tmux);
         let mut so = std::io::stdout();
         // A write error (EIO on a hung-up pty) means the terminal is gone: don't try anything else.
-        if so.write_all(&del).is_err() {
-            TERMINAL_GONE.store(true, Ordering::SeqCst);
-            return;
-        }
-        // Harmless if no synchronized update is open; unfreezes the screen if one was left open.
-        let _ = execute!(so, EndSynchronizedUpdate);
-        if so.flush().is_err() {
+        if restore_sequences_to(&mut so).is_err() {
             TERMINAL_GONE.store(true, Ordering::SeqCst);
             return;
         }
@@ -450,31 +459,44 @@ impl Control for DemoControl {
 
 // ---------- the loop ----------
 
-fn make_picker() -> Picker {
+fn halfblocks_picker() -> Picker {
+    let mut p = Picker::from_fontsize((10, 20));
+    p.set_protocol_type(ProtocolType::Halfblocks);
+    p
+}
+
+pub fn make_picker(caps: &TermCaps) -> Option<Picker> {
+    if caps.is_dumb || caps.protocol == RenderProtocol::Text {
+        return None;
+    }
+    if caps.multiplexer == Multiplexer::Screen || caps.protocol == RenderProtocol::Halfblocks {
+        return Some(halfblocks_picker());
+    }
     match Picker::from_query_stdio() {
-        Ok(p) => p,
-        Err(_) => {
-            let mut p = Picker::from_fontsize((10, 20));
-            p.set_protocol_type(ProtocolType::Halfblocks);
-            p
-        }
+        Ok(p) => Some(p),
+        Err(_) => Some(halfblocks_picker()),
     }
 }
 
 /// Target redraw cadence in ms: `fps` when active or walking, 6 FPS for smooth ambient cat/CEO/queued motion,
-/// or 1000 ms for elapsed counters only.
+/// or 1000 ms for elapsed counters only. Throttled when `reduced_motion` is true.
 pub fn frame_interval_ms(scene: &Scene, cfg: &Config, now_ms: u64, walking: bool) -> u64 {
     use office_core::AgentState::*;
     let active = scene.agents.values().any(|a| {
         !matches!(a.state, Idle | Done | Queued)
             || (a.state == Done && now_ms.saturating_sub(a.last_event_ms) < 3_000)
     });
-    if active || walking {
+    let base = if active || walking {
         (1000 / cfg.fps.clamp(1, 60) as u64).max(16)
     } else if cfg.cat.enabled || cfg.ceo.enabled || scene.agents.values().any(|a| a.state == Queued) {
         166
     } else {
         1000
+    };
+    if cfg.terminal.reduced_motion {
+        base.max(500)
+    } else {
+        base
     }
 }
 
@@ -483,8 +505,12 @@ pub fn poll_wait_ms(cadence_ms: u64, since_draw_ms: u64) -> u64 {
 }
 
 pub fn run(cfg: Config, demo: bool) -> anyhow::Result<()> {
+    let term_caps = TermCaps::detect(&TermEnv::from_process(), &cfg.terminal);
+    kitty::set_tmux(term_caps.multiplexer == Multiplexer::Tmux);
+    kitty::set_kitty_active(false);
+    kitty::set_sync_active(false);
     // The capability query toggles raw mode itself, so it runs before our terminal setup.
-    let picker = make_picker();
+    let picker = make_picker(&term_caps);
     install_panic_hook();
     let quit_flag = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -498,7 +524,7 @@ pub fn run(cfg: Config, demo: bool) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let start_ppid = 0;
     spawn_quit_watchdog(Arc::clone(&quit_flag), start_ppid);
-    let res = event_loop(&mut term, cfg, demo, picker, Arc::clone(&quit_flag), start_ppid);
+    let res = event_loop(&mut term, cfg, demo, term_caps, picker, Arc::clone(&quit_flag), start_ppid);
     // The loop is over (quit key, signal, orphan or error): arm the watchdog in case teardown hangs.
     quit_flag.store(true, Ordering::Relaxed);
     drop(term);
@@ -512,12 +538,14 @@ fn event_loop(
     term: &mut Terminal<CrosstermBackend<Stdout>>,
     cfg: Config,
     demo: bool,
-    picker: Picker,
+    term_caps: TermCaps,
+    picker: Option<Picker>,
     quit_flag: Arc<AtomicBool>,
     start_ppid: i32,
 ) -> anyhow::Result<()> {
     let now = office_core::paths::now_ms;
     let mut app = App::new(&cfg, demo);
+    app.set_term_caps(term_caps.clone());
     let wb_path = office_core::paths::whiteboard_file();
     let (wb, wb_warn) = office_core::whiteboard::Whiteboard::load_from(&wb_path);
     if let Some(warn) = wb_warn {
@@ -572,7 +600,8 @@ fn event_loop(
         }
     };
     let _ = app.take_whiteboard_dirty();
-    let mut office = ui::OfficeCtx::new(view, Some(picker));
+    let mut office = ui::OfficeCtx::new(view, picker);
+    office.is_tmux = term_caps.multiplexer == Multiplexer::Tmux;
     if office.view.is_none() {
         office.error = Some("renderer unavailable".into());
     }
@@ -631,7 +660,8 @@ fn event_loop(
         }
         // 3. Draw with Ghostty synchronized output (DEC 2026) and zero-redundant Kitty uploads.
         let since = t.saturating_sub(last_draw);
-        let cadence = frame_interval_ms(reducer.scene(), &cfg, t, office.last_walking);
+        let base_cadence = frame_interval_ms(reducer.scene(), &cfg, t, office.last_walking);
+        let cadence = if app.reduced_motion { base_cadence.max(500) } else { base_cadence };
         if app.dirty || since >= cadence {
             app.dirty = false;
             let scene = reducer.scene();
@@ -641,9 +671,13 @@ fn event_loop(
             let pending = office.take_pending_kitty();
 
             let sync = matches!(office.picker.as_ref().map(|p| p.protocol_type()), Some(ProtocolType::Kitty));
+            if pending.is_some() {
+                kitty::set_kitty_active(true);
+            }
             if sync || pending.is_some() {
                 let backend = term.backend_mut();
                 if sync {
+                    kitty::set_sync_active(true);
                     let _ = execute!(backend, BeginSynchronizedUpdate);
                 }
                 if let Some(bytes) = pending {
@@ -654,6 +688,7 @@ fn event_loop(
             if sync {
                 // Always close the sync block, even when the draw failed, or the terminal stays frozen.
                 let _ = execute!(term.backend_mut(), EndSynchronizedUpdate);
+                kitty::set_sync_active(false);
             }
             drawn?;
             last_draw = now();
@@ -1127,5 +1162,37 @@ mod tests {
         // A working agent drives the full rate.
         s.agents.get_mut("d").unwrap().state = office_core::AgentState::Typing;
         assert_eq!(frame_interval_ms(&s, &cfg, 99_000, false), 33);
+    }
+
+    #[test]
+    fn make_picker_respects_dumb_text_and_screen() {
+        let dumb = TermCaps { is_dumb: true, ..Default::default() };
+        assert!(make_picker(&dumb).is_none());
+
+        let text = TermCaps { protocol: RenderProtocol::Text, ..Default::default() };
+        assert!(make_picker(&text).is_none());
+
+        let screen = TermCaps { multiplexer: Multiplexer::Screen, ..Default::default() };
+        let p = make_picker(&screen).expect("screen uses halfblocks");
+        assert_eq!(p.protocol_type(), ProtocolType::Halfblocks);
+    }
+
+    #[test]
+    fn restore_sequences_gated_on_active_flags() {
+        kitty::set_kitty_active(false);
+        kitty::set_sync_active(false);
+        kitty::set_tmux(false);
+        let mut buf = Vec::new();
+        restore_sequences_to(&mut buf).unwrap();
+        assert!(buf.is_empty(), "expected no sequences when inactive: {buf:?}");
+
+        kitty::set_kitty_active(true);
+        kitty::set_sync_active(false);
+        kitty::set_tmux(false);
+        buf.clear();
+        restore_sequences_to(&mut buf).unwrap();
+        assert!(!buf.is_empty());
+        assert!(!buf.windows(2).any(|w| w == b"\x1bP"));
+        assert!(!kitty::is_kitty_active());
     }
 }

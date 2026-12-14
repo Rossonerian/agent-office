@@ -6,10 +6,17 @@ use super::panels::{self, SideTab};
 use super::state::{layer_get, App, Popup, LAYERS};
 use super::{guarded, OfficeView};
 use crate::render;
-use office_core::{model::AgentKind, whiteboard::TaskSource, Agent, AlertLevel, Scene};
+use office_core::{
+    anim::{cat_interaction, idle_stage, peer_interaction, queue_entries, work_anim, CatInteraction, IdleStage, PeerInteraction, QueueActivity, WorkAnim},
+    model::AgentKind,
+    term::{ColorDepth, GlyphMode, TermCaps},
+    whiteboard::TaskSource,
+    Agent, AgentState, AlertLevel, Scene,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
+    symbols,
     text::{Line, Span},
     widgets::{
         Bar, BarChart, BarGroup, Block, BorderType, Borders, Cell, Clear, Gauge, LineGauge, List, ListItem, ListState,
@@ -67,8 +74,10 @@ struct HalfblockCache {
     oy: u32,
     scale_bits: u32,
     dims: (u32, u32),
+    color_depth: Option<ColorDepth>,
+    glyph_mode: Option<GlyphMode>,
     logical: Vec<u8>,
-    cells: Vec<(Color, Color)>,
+    cells: Vec<(Color, Color, &'static str)>,
     xmap: Vec<i32>,
     ymap: Vec<i32>,
 }
@@ -105,7 +114,7 @@ impl OfficeCtx {
         OfficeCtx {
             view,
             picker,
-            is_tmux: std::env::var_os("TMUX").is_some(),
+            is_tmux: kitty::is_tmux(),
             kitty_flip: false,
             active_kitty_id: 0,
             pending_kitty_bytes: None,
@@ -304,12 +313,12 @@ pub fn popup_rect(area: Rect, app: &App, scene: &Scene) -> Option<Rect> {
         Popup::View { .. } => Some(centered(area, 68, (office_core::config::ShowConfig::ITEMS.len() as u16 + 8).min(max_h))),
         Popup::Reports { only, inbox, .. } => {
             let n = crate::app::state::report_list_for(scene, only.as_deref(), *inbox).len() as u16;
-            Some(centered(area, 100, (n + 4).clamp(6, max_h)))
+            Some(centered(area, 100, (n + 4).max(6).min(max_h)))
         }
         Popup::ReportView { .. } => Some(centered(area, 104, max_h)),
         Popup::FreeRam { targets, .. } => {
             let rows = targets.len().max(1) as u16;
-            Some(centered(area, 78, (rows + 7).clamp(8, max_h)))
+            Some(centered(area, 78, (rows + 7).max(8).min(max_h)))
         }
         Popup::Dispatch { .. } => Some(centered(area, 76, 14.min(max_h))),
         Popup::Actions { .. } => {
@@ -328,11 +337,11 @@ pub fn popup_rect(area: Rect, app: &App, scene: &Scene) -> Option<Rect> {
         }
         Popup::CeoOutfit { outfits, .. } => {
             let rows = outfits.len().max(1) as u16;
-            Some(centered(area, 58, (rows + 6).clamp(7, max_h)))
+            Some(centered(area, 58, (rows + 6).max(7).min(max_h)))
         }
         Popup::Whiteboard { .. } => {
             let rows = app.whiteboard.items.len().clamp(3, 14) as u16;
-            Some(centered(area, 76, (rows + 7).clamp(10, max_h)))
+            Some(centered(area, 76, (rows + 7).max(10).min(max_h)))
         }
         Popup::Question { questions, q_idx, .. } => {
             let opts = questions.get(*q_idx).map(|q| q.options.len()).unwrap_or(1);
@@ -362,7 +371,7 @@ pub fn card_rect(office: Rect) -> Option<Rect> {
     Some(Rect::new(office.x + office.width - w, office.y + office.height - h, w, h))
 }
 
-fn draw_card(f: &mut Frame, app: &mut App, scene: &Scene, office: Rect) {
+fn draw_card(f: &mut Frame, app: &mut App, scene: &Scene, office: Rect, caps: &TermCaps) {
     app.layout.card = Rect::default();
     if app.popup != Popup::None {
         return;
@@ -371,38 +380,60 @@ fn draw_card(f: &mut Frame, app: &mut App, scene: &Scene, office: Rect) {
         return;
     };
     app.layout.card = r;
-    let (tag, c) = if rep.title.starts_with('⚠') {
-        ("⚠ escalation", Color::LightRed)
+    let ascii = caps.glyphs == GlyphMode::Ascii;
+    let (tag, raw_c) = if rep.title.starts_with('⚠') {
+        (if ascii { "! escalation" } else { "⚠ escalation" }, Color::LightRed)
     } else if rep.kind == office_core::ReportKind::Result {
         ("result", Color::LightBlue)
     } else {
         ("report", Color::Yellow)
     };
-    let pal = ui_palette(app);
+    let c = adapt_color(raw_c, caps.color);
+    let pal = ui_palette(app, caps);
     let unread = app.unread_count(scene);
-    let b = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(c))
-        .title(format!(" ✉ boss inbox{} ", if unread > 1 { format!(" · {unread} unread") } else { String::new() }))
-        .title_bottom(Line::from(" enter read · esc dismiss · i inbox ").right_aligned())
-        .style(Style::new().bg(pal.popup_bg));
+    let mail = if ascii { "M" } else { "✉" };
+    let dot = if ascii { "|" } else { "·" };
+    let b = apply_border_mode(
+        Block::bordered()
+            .border_style(Style::new().fg(c))
+            .title(format!(
+                " {mail} boss inbox{} ",
+                if unread > 1 { format!(" {dot} {unread} unread") } else { String::new() }
+            ))
+            .title_bottom(
+                Line::from(if ascii {
+                    " enter read | esc dismiss | i inbox "
+                } else {
+                    " enter read · esc dismiss · i inbox "
+                })
+                .right_aligned(),
+            )
+            .style(Style::new().bg(pal.popup_bg)),
+        caps,
+    );
     let inner = b.inner(r);
     let w = inner.width as usize;
     let mut lines = vec![
         Line::from(vec![
             Span::styled(tag.to_string(), Style::new().fg(c).bold()),
-            Span::styled(format!("  from {}", trunc(&rep.from_label, w.saturating_sub(tag.chars().count() + 8))), Style::new().fg(Color::Gray)),
+            Span::styled(
+                format!("  from {}", trunc(&rep.from_label, w.saturating_sub(tag.chars().count() + 8))),
+                Style::new().fg(adapt_color(Color::Gray, caps.color)),
+            ),
         ]),
         Line::from(Span::styled(trunc(&rep.title, w), Style::new().bold())),
     ];
     let parsed = reader::parse_body(&rep.body);
     let mut room = 2usize;
     if let Some((st, col)) = reader::status_line(&parsed) {
-        lines.push(Line::from(Span::styled(trunc(&st, w), Style::new().fg(col))));
+        lines.push(Line::from(Span::styled(trunc(&st, w), Style::new().fg(adapt_color(col, caps.color)))));
         room -= 1;
     }
     for l in reader::summary_of(&parsed.content).lines().map(reader::first_line).filter(|l| !l.is_empty()).take(room) {
-        lines.push(Line::from(Span::styled(trunc(&l, w), Style::new().fg(Color::Gray))));
+        lines.push(Line::from(Span::styled(
+            trunc(&l, w),
+            Style::new().fg(adapt_color(Color::Gray, caps.color)),
+        )));
     }
     f.render_widget(Clear, r);
     f.render_widget(b, r);
@@ -410,10 +441,11 @@ fn draw_card(f: &mut Frame, app: &mut App, scene: &Scene, office: Rect) {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App, scene: &Scene, office: &mut OfficeCtx, now_ms: u64) {
+    let caps = app.term_caps.clone();
     let [header, body, footer] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
-    draw_header(f, app, scene, header);
-    draw_footer(f, app, scene, footer);
+    draw_header(f, app, scene, header, &caps);
+    draw_footer(f, app, scene, footer, &caps);
 
     let (office_area, side_area) = match app.sidebar.then(|| sidebar_width_for(body.width)).flatten() {
         Some(sw) => {
@@ -428,7 +460,7 @@ pub fn draw(f: &mut Frame, app: &mut App, scene: &Scene, office: &mut OfficeCtx,
     let occ = popup_rect(f.area(), app, scene).or(card);
     draw_office(f, app, scene, office, office_area, occ, now_ms);
     match side_area {
-        Some(s) => draw_sidebar(f, app, scene, s, now_ms),
+        Some(s) => draw_sidebar(f, app, scene, s, now_ms, &caps),
         None => {
             app.layout.row_ids.clear();
             app.layout.agent_rows = Rect::default();
@@ -438,8 +470,81 @@ pub fn draw(f: &mut Frame, app: &mut App, scene: &Scene, office: &mut OfficeCtx,
             app.layout.free_ram_btn = Rect::default();
         }
     }
-    draw_card(f, app, scene, office_area);
+    draw_card(f, app, scene, office_area, &caps);
     draw_popup(f, app, scene, office, now_ms);
+}
+
+const ASCII_BORDER: symbols::border::Set = symbols::border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
+fn apply_border_mode<'a>(b: Block<'a>, caps: &TermCaps) -> Block<'a> {
+    if caps.glyphs == GlyphMode::Ascii {
+        b.border_set(ASCII_BORDER)
+    } else {
+        b.border_type(BorderType::Rounded)
+    }
+}
+
+fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
+    if r == g && g == b {
+        if r < 8 {
+            return 16;
+        }
+        if r > 248 {
+            return 231;
+        }
+        return 232 + ((r as u16 - 8) * 24 / 247) as u8;
+    }
+    let r6 = (r as u16 * 5 / 255) as u8;
+    let g6 = (g as u16 * 5 / 255) as u8;
+    let b6 = (b as u16 * 5 / 255) as u8;
+    16 + 36 * r6 + 6 * g6 + b6
+}
+
+fn rgb_to_16(r: u8, g: u8, b: u8) -> Color {
+    let luma = (r as u16 * 299 + g as u16 * 587 + b as u16 * 114) / 1000;
+    let bright = luma >= 128;
+    match (r >= 128, g >= 128, b >= 128, bright) {
+        (false, false, false, false) => Color::Black,
+        (false, false, false, true) => Color::DarkGray,
+        (true, false, false, false) => Color::Red,
+        (true, false, false, true) => Color::LightRed,
+        (false, true, false, false) => Color::Green,
+        (false, true, false, true) => Color::LightGreen,
+        (true, true, false, false) => Color::Yellow,
+        (true, true, false, true) => Color::LightYellow,
+        (false, false, true, false) => Color::Blue,
+        (false, false, true, true) => Color::LightBlue,
+        (true, false, true, false) => Color::Magenta,
+        (true, false, true, true) => Color::LightMagenta,
+        (false, true, true, false) => Color::Cyan,
+        (false, true, true, true) => Color::LightCyan,
+        (true, true, true, false) => Color::Gray,
+        (true, true, true, true) => Color::White,
+    }
+}
+
+pub fn adapt_color(c: Color, depth: ColorDepth) -> Color {
+    match depth {
+        ColorDepth::TrueColor => c,
+        ColorDepth::Mono => Color::Reset,
+        ColorDepth::Color256 => match c {
+            Color::Rgb(r, g, b) => Color::Indexed(rgb_to_256(r, g, b)),
+            other => other,
+        },
+        ColorDepth::Color16 => match c {
+            Color::Rgb(r, g, b) => rgb_to_16(r, g, b),
+            other => other,
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,7 +556,7 @@ pub struct UiPalette {
     pub sel_bg: Color,
 }
 
-pub fn ui_palette(app: &App) -> UiPalette {
+pub fn ui_palette(app: &App, caps: &TermCaps) -> UiPalette {
     let default = UiPalette {
         border: Color::DarkGray,
         accent: Color::Rgb(0xE0, 0x7A, 0x3F),
@@ -459,79 +564,92 @@ pub fn ui_palette(app: &App) -> UiPalette {
         popup_bg: Color::Rgb(0x16, 0x18, 0x20),
         sel_bg: Color::Rgb(0x2A, 0x30, 0x40),
     };
-    if !app.show.theme_chrome {
-        return default;
-    }
-    match app.mix.walls.as_str() {
-        "tokyo-night" => UiPalette {
-            border: Color::Rgb(0x41, 0x48, 0x68),
-            accent: Color::Rgb(0x7A, 0xA2, 0xF7),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x16, 0x16, 0x1E),
-            sel_bg: Color::Rgb(0x28, 0x34, 0x57),
-        },
-        "nord" => UiPalette {
-            border: Color::Rgb(0x4C, 0x56, 0x6A),
-            accent: Color::Rgb(0x88, 0xC0, 0xD0),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x24, 0x29, 0x33),
-            sel_bg: Color::Rgb(0x3B, 0x42, 0x52),
-        },
-        "midnight" => UiPalette {
-            border: Color::Rgb(0x3A, 0x44, 0x59),
-            accent: Color::Rgb(0xF5, 0xA6, 0x42),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x11, 0x13, 0x19),
-            sel_bg: Color::Rgb(0x25, 0x29, 0x34),
-        },
-        "cyberpunk" => UiPalette {
-            border: Color::Rgb(0xFF, 0x2B, 0xD6),
-            accent: Color::Rgb(0x00, 0xE5, 0xFF),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x0B, 0x06, 0x14),
-            sel_bg: Color::Rgb(0x24, 0x15, 0x40),
-        },
-        "retro" | "retro-gameboy" => UiPalette {
-            border: Color::Rgb(0x8B, 0xAC, 0x0F),
-            accent: Color::Rgb(0x9B, 0xBC, 0x0F),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x0F, 0x38, 0x0F),
-            sel_bg: Color::Rgb(0x30, 0x62, 0x30),
-        },
-        "retro-1bit" => UiPalette {
-            border: Color::Rgb(0x2F, 0xC2, 0x4A),
-            accent: Color::Rgb(0xB8, 0xFF, 0xC0),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x00, 0x1A, 0x05),
-            sel_bg: Color::Rgb(0x0A, 0x4D, 0x1A),
-        },
-        "retro-amber" => UiPalette {
-            border: Color::Rgb(0xC2, 0x7A, 0x00),
-            accent: Color::Rgb(0xFF, 0xC3, 0x4D),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x14, 0x0A, 0x00),
-            sel_bg: Color::Rgb(0x3A, 0x20, 0x00),
-        },
-        "cozy" => UiPalette {
-            border: Color::Rgb(0x8A, 0x55, 0x30),
-            accent: Color::Rgb(0xE7, 0xB3, 0x6A),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x20, 0x15, 0x0E),
-            sel_bg: Color::Rgb(0x3B, 0x27, 0x19),
-        },
-        "modern" => UiPalette {
-            border: Color::Rgb(0x6B, 0x6F, 0x78),
-            accent: Color::Rgb(0x7F, 0x8F, 0xE6),
-            badge_fg: Color::Black,
-            popup_bg: Color::Rgb(0x18, 0x1B, 0x22),
-            sel_bg: Color::Rgb(0x2A, 0x30, 0x3C),
-        },
-        _ => default,
+    let raw = if !app.show.theme_chrome {
+        default
+    } else {
+        match app.mix.walls.as_str() {
+            "tokyo-night" => UiPalette {
+                border: Color::Rgb(0x41, 0x48, 0x68),
+                accent: Color::Rgb(0x7A, 0xA2, 0xF7),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x16, 0x16, 0x1E),
+                sel_bg: Color::Rgb(0x28, 0x34, 0x57),
+            },
+            "nord" => UiPalette {
+                border: Color::Rgb(0x4C, 0x56, 0x6A),
+                accent: Color::Rgb(0x88, 0xC0, 0xD0),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x24, 0x29, 0x33),
+                sel_bg: Color::Rgb(0x3B, 0x42, 0x52),
+            },
+            "midnight" => UiPalette {
+                border: Color::Rgb(0x3A, 0x44, 0x59),
+                accent: Color::Rgb(0xF5, 0xA6, 0x42),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x11, 0x13, 0x19),
+                sel_bg: Color::Rgb(0x25, 0x29, 0x34),
+            },
+            "cyberpunk" => UiPalette {
+                border: Color::Rgb(0xFF, 0x2B, 0xD6),
+                accent: Color::Rgb(0x00, 0xE5, 0xFF),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x0B, 0x06, 0x14),
+                sel_bg: Color::Rgb(0x24, 0x15, 0x40),
+            },
+            "retro" | "retro-gameboy" => UiPalette {
+                border: Color::Rgb(0x8B, 0xAC, 0x0F),
+                accent: Color::Rgb(0x9B, 0xBC, 0x0F),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x0F, 0x38, 0x0F),
+                sel_bg: Color::Rgb(0x30, 0x62, 0x30),
+            },
+            "retro-1bit" => UiPalette {
+                border: Color::Rgb(0x2F, 0xC2, 0x4A),
+                accent: Color::Rgb(0xB8, 0xFF, 0xC0),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x00, 0x1A, 0x05),
+                sel_bg: Color::Rgb(0x0A, 0x4D, 0x1A),
+            },
+            "retro-amber" => UiPalette {
+                border: Color::Rgb(0xC2, 0x7A, 0x00),
+                accent: Color::Rgb(0xFF, 0xC3, 0x4D),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x14, 0x0A, 0x00),
+                sel_bg: Color::Rgb(0x3A, 0x20, 0x00),
+            },
+            "cozy" => UiPalette {
+                border: Color::Rgb(0x8A, 0x55, 0x30),
+                accent: Color::Rgb(0xE7, 0xB3, 0x6A),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x20, 0x15, 0x0E),
+                sel_bg: Color::Rgb(0x3B, 0x27, 0x19),
+            },
+            "modern" => UiPalette {
+                border: Color::Rgb(0x6B, 0x6F, 0x78),
+                accent: Color::Rgb(0x7F, 0x8F, 0xE6),
+                badge_fg: Color::Black,
+                popup_bg: Color::Rgb(0x18, 0x1B, 0x22),
+                sel_bg: Color::Rgb(0x2A, 0x30, 0x3C),
+            },
+            _ => default,
+        }
+    };
+    UiPalette {
+        border: adapt_color(raw.border, caps.color),
+        accent: adapt_color(raw.accent, caps.color),
+        badge_fg: adapt_color(raw.badge_fg, caps.color),
+        popup_bg: adapt_color(raw.popup_bg, caps.color),
+        sel_bg: adapt_color(raw.sel_bg, caps.color),
     }
 }
 
-fn chrome_block<'a>(title: impl Into<Line<'a>>, pal: UiPalette) -> Block<'a> {
-    Block::bordered().title(title).border_style(Style::new().fg(pal.border))
+fn chrome_block<'a>(title: impl Into<Line<'a>>, pal: UiPalette, caps: &TermCaps) -> Block<'a> {
+    let b = Block::bordered().title(title).border_style(Style::new().fg(pal.border));
+    if caps.glyphs == GlyphMode::Ascii {
+        b.border_set(ASCII_BORDER)
+    } else {
+        b
+    }
 }
 
 fn theme_tag(mix: &office_core::config::ThemeMix) -> String {
@@ -542,54 +660,69 @@ fn theme_tag(mix: &office_core::config::ThemeMix) -> String {
     }
 }
 
-fn draw_header(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
+fn draw_header(f: &mut Frame, app: &App, scene: &Scene, area: Rect, caps: &TermCaps) {
     let (c, s, g, o) = kind_counts(scene);
     let total = c + s + g + o;
     let tag = theme_tag(&app.mix);
-    let pal = ui_palette(app);
+    let pal = ui_palette(app, caps);
+    let ascii = caps.glyphs == GlyphMode::Ascii;
+    let sep = if ascii { " | " } else { "  │ " };
+    let dot = if ascii { " - " } else { " · " };
+    let mail = if ascii { "M" } else { "✉" };
     let badge_st = Style::new().bold().fg(pal.badge_fg).bg(pal.accent);
+    let dim_fg = adapt_color(Color::DarkGray, caps.color);
     let known_cost = fmt_cost(scene.total_cost_usd);
     let mut spans = if area.width >= 105 {
+        let title = if ascii { " ROSSO - agent office " } else { " ROSSO · agent office " };
         vec![
-            Span::styled(" ROSSO · agent office ", badge_st),
+            Span::styled(title, badge_st),
             Span::raw(format!(" {total} {} (", if total == 1 { "agent" } else { "agents" })),
-            Span::styled(format!("sessions {c}"), Style::new().fg(kind_color(AgentKind::Claude))),
-            Span::raw(" · "),
-            Span::styled(format!("subs {s}"), Style::new().fg(kind_color(AgentKind::ClaudeSub))),
-            Span::raw(" · "),
-            Span::styled(format!("agy {g}"), Style::new().fg(kind_color(AgentKind::Agy))),
-            Span::raw(format!(")  │ tokens {} (excl. cache reads)  │ known cost {known_cost}", fmt_tokens(scene.total_tokens))),
-            Span::styled(format!("  │ [{tag}]"), Style::new().fg(Color::DarkGray)),
+            Span::styled(format!("sessions {c}"), Style::new().fg(adapt_color(kind_color(AgentKind::Claude), caps.color))),
+            Span::raw(dot),
+            Span::styled(format!("subs {s}"), Style::new().fg(adapt_color(kind_color(AgentKind::ClaudeSub), caps.color))),
+            Span::raw(dot),
+            Span::styled(format!("agy {g}"), Style::new().fg(adapt_color(kind_color(AgentKind::Agy), caps.color))),
+            Span::raw(format!("){sep}tokens {} (excl. cache reads){sep}known cost {known_cost}", fmt_tokens(scene.total_tokens))),
+            Span::styled(format!("{sep}[{tag}]"), Style::new().fg(dim_fg)),
         ]
     } else {
         vec![
             Span::styled(" ROSSO ", badge_st),
             Span::raw(format!(" {total}a (")),
-            Span::styled(format!("{c}r"), Style::new().fg(kind_color(AgentKind::Claude))),
+            Span::styled(format!("{c}r"), Style::new().fg(adapt_color(kind_color(AgentKind::Claude), caps.color))),
             Span::raw("/"),
-            Span::styled(format!("{s}s"), Style::new().fg(kind_color(AgentKind::ClaudeSub))),
+            Span::styled(format!("{s}s"), Style::new().fg(adapt_color(kind_color(AgentKind::ClaudeSub), caps.color))),
             Span::raw("/"),
-            Span::styled(format!("{g}g"), Style::new().fg(kind_color(AgentKind::Agy))),
-            Span::raw(format!(") │ {} │ known cost {known_cost}", fmt_tokens(scene.total_tokens))),
-            Span::styled(format!(" [{tag}]"), Style::new().fg(Color::DarkGray)),
+            Span::styled(format!("{g}g"), Style::new().fg(adapt_color(kind_color(AgentKind::Agy), caps.color))),
+            Span::raw(format!(") {} {} {} known cost {known_cost}", if ascii { "|" } else { "│" }, fmt_tokens(scene.total_tokens), if ascii { "|" } else { "│" })),
+            Span::styled(format!(" [{tag}]"), Style::new().fg(dim_fg)),
         ]
     };
     let unread = app.unread_count(scene);
     if unread > 0 {
-        spans.insert(1, Span::styled(format!(" ✉ {unread} "), Style::new().fg(Color::Black).bg(Color::Yellow).bold()));
+        spans.insert(
+            1,
+            Span::styled(
+                format!(" {mail} {unread} "),
+                Style::new()
+                    .fg(adapt_color(Color::Black, caps.color))
+                    .bg(adapt_color(Color::Yellow, caps.color))
+                    .bold(),
+            ),
+        );
     }
     if app.sound {
-        spans.push(Span::styled("  │ sound", Style::new().fg(Color::Cyan)));
+        spans.push(Span::styled(format!("{sep}sound"), Style::new().fg(adapt_color(Color::Cyan, caps.color))));
     }
     if !app.notifications {
-        spans.push(Span::styled("  │ notif off", Style::new().fg(Color::DarkGray)));
+        spans.push(Span::styled(format!("{sep}notif off"), Style::new().fg(dim_fg)));
     }
     if app.demo {
-        spans.push(Span::styled("  │ DEMO", Style::new().fg(Color::Yellow).bold()));
+        spans.push(Span::styled(format!("{sep}DEMO"), Style::new().fg(adapt_color(Color::Yellow, caps.color)).bold()));
     }
     let left_w: usize = spans.iter().map(|s| s.width()).sum();
     f.render_widget(Paragraph::new(Line::from(spans)), area);
-    let strip = status_strip(app, scene);
+    let strip = status_strip(app, scene, caps);
     let strip_w: usize = strip.iter().map(|s| s.width()).sum();
     if area.width as usize >= left_w + strip_w + 3 {
         let r = Rect::new(area.x + area.width - strip_w as u16 - 1, area.y, strip_w as u16, 1);
@@ -598,8 +731,11 @@ fn draw_header(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
 }
 
 /// The compact ROSSO status strip on the right of the header: "● 3 active · ✉ 2 · $4.12 · router 2/5".
-pub fn status_strip(app: &App, scene: &Scene) -> Vec<Span<'static>> {
-    let dim = Style::new().fg(Color::DarkGray);
+pub fn status_strip(app: &App, scene: &Scene, caps: &TermCaps) -> Vec<Span<'static>> {
+    let ascii = caps.glyphs == GlyphMode::Ascii;
+    let dim_fg = adapt_color(Color::DarkGray, caps.color);
+    let gray_fg = adapt_color(Color::Gray, caps.color);
+    let dim = Style::new().fg(dim_fg);
     let active = panels::active_count(scene);
     let unread = app.unread_count(scene);
     let r = &scene.router;
@@ -608,64 +744,89 @@ pub fn status_strip(app: &App, scene: &Scene) -> Vec<Span<'static>> {
         Some(c) => format!("router {}/{}", r.busy_slots, c),
         None => format!("router {}/?", r.busy_slots),
     };
-    let rc = match cap {
-        Some(c) if c > 0 && r.busy_slots >= c => Color::LightRed,
-        Some(c) if c > 0 && r.busy_slots * 3 >= c * 2 => Color::Yellow,
-        _ => Color::Green,
-    };
+    let rc = adapt_color(
+        match cap {
+            Some(c) if c > 0 && r.busy_slots >= c => Color::LightRed,
+            Some(c) if c > 0 && r.busy_slots * 3 >= c * 2 => Color::Yellow,
+            _ => Color::Green,
+        },
+        caps.color,
+    );
+    let bullet = if ascii { "* " } else { "● " };
+    let sep = if ascii { " | " } else { " · " };
+    let mail = if ascii { "M" } else { "✉" };
     vec![
-        Span::styled("● ", Style::new().fg(if active > 0 { Color::Green } else { Color::DarkGray })),
-        Span::styled(format!("{active} active"), Style::new().fg(Color::Gray)),
-        Span::styled(" · ", dim),
-        Span::styled(format!("✉ {unread}"), Style::new().fg(if unread > 0 { Color::Yellow } else { Color::DarkGray }).bold()),
-        Span::styled(" · ", dim),
-        Span::styled(format!("known cost {}", fmt_cost(scene.total_cost_usd)), Style::new().fg(Color::Gray)),
-        Span::styled(" · ", dim),
+        Span::styled(bullet, Style::new().fg(if active > 0 { adapt_color(Color::Green, caps.color) } else { dim_fg })),
+        Span::styled(format!("{active} active"), Style::new().fg(gray_fg)),
+        Span::styled(sep, dim),
+        Span::styled(
+            format!("{mail} {unread}"),
+            Style::new().fg(if unread > 0 { adapt_color(Color::Yellow, caps.color) } else { dim_fg }).bold(),
+        ),
+        Span::styled(sep, dim),
+        Span::styled(format!("known cost {}", fmt_cost(scene.total_cost_usd)), Style::new().fg(gray_fg)),
+        Span::styled(sep, dim),
         Span::styled(router, Style::new().fg(rc)),
     ]
 }
 
-fn draw_footer(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
+fn draw_footer(f: &mut Frame, app: &App, scene: &Scene, area: Rect, caps: &TermCaps) {
     if let Some(t) = app.current_toast() {
-        let bg = match t.level {
-            AlertLevel::Info => Color::Rgb(0x2A, 0x3A, 0x55),
-            AlertLevel::Warn => Color::Rgb(0x66, 0x55, 0x10),
-            AlertLevel::Critical => Color::Rgb(0x77, 0x18, 0x18),
-        };
+        let bg = adapt_color(
+            match t.level {
+                AlertLevel::Info => Color::Rgb(0x2A, 0x3A, 0x55),
+                AlertLevel::Warn => Color::Rgb(0x66, 0x55, 0x10),
+                AlertLevel::Critical => Color::Rgb(0x77, 0x18, 0x18),
+            },
+            caps.color,
+        );
+        let fg = adapt_color(Color::White, caps.color);
         f.render_widget(
             Paragraph::new(format!(" {} ", trunc(&t.text, area.width.saturating_sub(2) as usize)))
-                .style(Style::new().bg(bg).fg(Color::White)),
+                .style(Style::new().bg(bg).fg(fg)),
             area,
         );
         return;
     }
-    let dim = Style::new().fg(Color::DarkGray);
-    let mut spans = vec![Span::styled(" q quit  ↑↓/jk select  ⏎ detail", dim)];
+    let ascii = caps.glyphs == GlyphMode::Ascii;
+    let dim = Style::new().fg(adapt_color(Color::DarkGray, caps.color));
+    let mut spans = vec![Span::styled(
+        if ascii { " q quit  up/dn/jk select  enter detail" } else { " q quit  ↑↓/jk select  ⏎ detail" },
+        dim,
+    )];
     if let Some(a) = app.selected_agent(scene) {
         if a.pending_permission.is_some() || a.state == office_core::AgentState::NeedsYou {
-            spans.push(Span::styled("  a/d approve/deny", Style::new().fg(Color::Yellow).bold()));
+            spans.push(Span::styled("  a/d approve/deny", Style::new().fg(adapt_color(Color::Yellow, caps.color)).bold()));
         }
         if a.kind == AgentKind::Agy {
-            spans.push(Span::styled("  x cancel", Style::new().fg(Color::LightRed)));
+            spans.push(Span::styled("  x cancel", Style::new().fg(adapt_color(Color::LightRed, caps.color))));
         } else if a.pid.is_some() {
-            spans.push(Span::styled("  x stop", Style::new().fg(Color::LightRed)));
+            spans.push(Span::styled("  x stop", Style::new().fg(adapt_color(Color::LightRed, caps.color))));
         }
         if matches!(a.kind, AgentKind::Claude | AgentKind::ClaudeSub) || a.resume_id.as_deref().is_some_and(|s| !s.is_empty()) {
-            spans.push(Span::styled("  o resume", Style::new().fg(Color::Cyan)));
+            spans.push(Span::styled("  o resume", Style::new().fg(adapt_color(Color::Cyan, caps.color))));
         }
     }
     if !scene.reports.is_empty() {
         spans.push(Span::styled("  r reports", dim));
     }
     if scene.reports.iter().any(|r| r.to.is_none()) {
-        spans.push(Span::styled("  i inbox", Style::new().fg(Color::Yellow)));
+        spans.push(Span::styled("  i inbox", Style::new().fg(adapt_color(Color::Yellow, caps.color))));
     }
     spans.push(Span::styled("  b board  p task  f reply  K ram  Space menu  ? help", dim));
     spans.push(Span::styled("  1-4 tabs  Tab jump  t theme  [ ] cycle  T mix  v view  z fit  L labels  s side", dim));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_halfblocks_cached(buf: &mut ratatui::buffer::Buffer, area: Rect, lf: &render::LogicalFrame<'_>, cache: &mut HalfblockCache) {
+const ASCII_SHADE: [&str; 10] = [" ", ".", ":", "-", "=", "+", "*", "#", "%", "@"];
+
+fn draw_halfblocks_cached(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    lf: &render::LogicalFrame<'_>,
+    cache: &mut HalfblockCache,
+    caps: &TermCaps,
+) {
     let dims = lf.img.dimensions();
     let scale_bits = lf.scale.to_bits();
     let expected_cells = area.width as usize * area.height as usize;
@@ -674,6 +835,8 @@ fn draw_halfblocks_cached(buf: &mut ratatui::buffer::Buffer, area: Rect, lf: &re
         && cache.oy == lf.oy
         && cache.scale_bits == scale_bits
         && cache.dims == dims
+        && cache.color_depth == Some(caps.color)
+        && cache.glyph_mode == Some(caps.glyphs)
         && cache.cells.len() == expected_cells
         && cache.logical == *lf.img.as_raw();
 
@@ -683,6 +846,8 @@ fn draw_halfblocks_cached(buf: &mut ratatui::buffer::Buffer, area: Rect, lf: &re
         cache.oy = lf.oy;
         cache.scale_bits = scale_bits;
         cache.dims = dims;
+        cache.color_depth = Some(caps.color);
+        cache.glyph_mode = Some(caps.glyphs);
         cache.logical.clear();
         cache.logical.extend_from_slice(lf.img.as_raw());
 
@@ -700,24 +865,36 @@ fn draw_halfblocks_cached(buf: &mut ratatui::buffer::Buffer, area: Rect, lf: &re
 
         let (lw, lh) = (dims.0 as i32, dims.1 as i32);
         let raw = lf.img.as_raw();
-        let bg_fallback = Color::Rgb(lf.backdrop[0], lf.backdrop[1], lf.backdrop[2]);
-        let sample = |lx: i32, ly: i32| -> Color {
+        let sample_rgb = |lx: i32, ly: i32| -> [u8; 3] {
             if lx >= 0 && ly >= 0 && lx < lw && ly < lh {
                 let idx = (ly as usize * lw as usize + lx as usize) * 4;
-                Color::Rgb(raw[idx], raw[idx + 1], raw[idx + 2])
+                [raw[idx], raw[idx + 1], raw[idx + 2]]
             } else {
-                bg_fallback
+                [lf.backdrop[0], lf.backdrop[1], lf.backdrop[2]]
             }
         };
 
         cache.cells.clear();
         cache.cells.reserve(expected_cells);
+        let ascii = caps.glyphs == GlyphMode::Ascii;
         for cy in 0..area.height as usize {
             let ly0 = cache.ymap[cy * 2];
             let ly1 = cache.ymap[cy * 2 + 1];
             for cx in 0..w {
                 let lx = cache.xmap[cx];
-                cache.cells.push((sample(lx, ly0), sample(lx, ly1)));
+                let c0 = sample_rgb(lx, ly0);
+                let c1 = sample_rgb(lx, ly1);
+                let fg = adapt_color(Color::Rgb(c0[0], c0[1], c0[2]), caps.color);
+                if ascii {
+                    let l0 = (c0[0] as u32 * 299 + c0[1] as u32 * 587 + c0[2] as u32 * 114) / 1000;
+                    let l1 = (c1[0] as u32 * 299 + c1[1] as u32 * 587 + c1[2] as u32 * 114) / 1000;
+                    let avg = ((l0 + l1) / 2).min(255) as usize;
+                    let sym = ASCII_SHADE[(avg * (ASCII_SHADE.len() - 1)) / 255];
+                    cache.cells.push((fg, Color::Reset, sym));
+                } else {
+                    let bg = adapt_color(Color::Rgb(c1[0], c1[1], c1[2]), caps.color);
+                    cache.cells.push((fg, bg, "▀"));
+                }
             }
         }
     }
@@ -726,9 +903,9 @@ fn draw_halfblocks_cached(buf: &mut ratatui::buffer::Buffer, area: Rect, lf: &re
     for cy in 0..area.height {
         let row_off = cy as usize * w;
         for cx in 0..area.width {
-            let (fg, bg) = cache.cells[row_off + cx as usize];
+            let (fg, bg, sym) = cache.cells[row_off + cx as usize];
             if let Some(cell) = buf.cell_mut((area.left() + cx, area.top() + cy)) {
-                cell.set_symbol("▀");
+                cell.set_symbol(sym);
                 cell.set_fg(fg);
                 cell.set_bg(bg);
             }
@@ -749,7 +926,7 @@ fn draw_office(f: &mut Frame, app: &App, scene: &Scene, office: &mut OfficeCtx, 
             let sel = app.selected.clone();
             v.set_hover(app.hover.clone());
             if let Some(lf) = v.compose_logical(scene, sel.as_ref(), px_w, px_h, now_ms) {
-                draw_halfblocks_cached(f.buffer_mut(), area, &lf, &mut office.hb_cache);
+                draw_halfblocks_cached(f.buffer_mut(), area, &lf, &mut office.hb_cache, &app.term_caps);
                 office.last_walking = lf.is_walking;
                 office.error = None;
                 return;
@@ -781,6 +958,7 @@ fn draw_office(f: &mut Frame, app: &App, scene: &Scene, office: &mut OfficeCtx, 
                 if let Some(pending) = office.pending_kitty_bytes.take() {
                     // Direct draw fallback (tests without event_loop flush): keep working via stdout if needed,
                     // though live event_loop drains pending_kitty_bytes inside DEC 2026 before term.draw.
+                    kitty::set_kitty_active(true);
                     let _ = std::io::Write::write_all(&mut std::io::stdout(), &pending);
                 }
                 if office.active_kitty_id != 0 {
@@ -790,7 +968,7 @@ fn draw_office(f: &mut Frame, app: &App, scene: &Scene, office: &mut OfficeCtx, 
             } else {
                 // Iterm2 / Sixel: hide image behind open centered modals to prevent terminal z-bleed.
                 if occluded.is_some() {
-                    draw_text_office(f, app, scene, None, area);
+                    draw_text_office(f, app, scene, None, area, now_ms);
                     return;
                 }
                 if let Some(proto) = &office.cached_proto {
@@ -800,44 +978,198 @@ fn draw_office(f: &mut Frame, app: &App, scene: &Scene, office: &mut OfficeCtx, 
             }
         }
     }
-    draw_text_office(f, app, scene, office.error.as_deref(), area);
+    draw_text_office(f, app, scene, office.error.as_deref(), area, now_ms);
 }
 
-/// Fallback when no renderer / image protocol is available: one line per agent.
-fn draw_text_office(f: &mut Frame, app: &App, scene: &Scene, err: Option<&str>, area: Rect) {
+fn text_agent_icon(a: &Agent, now_ms: u64, ascii: bool, stale_cobweb: bool) -> &'static str {
+    if stale_cobweb {
+        return if ascii { "~" } else { "🕸" };
+    }
+    match a.state {
+        AgentState::NeedsYou => "!",
+        AgentState::Error => if ascii { "X" } else { "✗" },
+        AgentState::Queued => if ascii { "Q" } else { "⏳" },
+        AgentState::Done => if ascii { "v" } else { "✓" },
+        AgentState::Idle => match idle_stage(a, now_ms) {
+            IdleStage::Cobweb => if ascii { "~" } else { "🕸" },
+            IdleStage::Doze => if ascii { "z" } else { "💤" },
+            IdleStage::Yawn => if ascii { "o" } else { "🥱" },
+            IdleStage::Active => if ascii { "." } else { "·" },
+        },
+        AgentState::Thinking => if ascii { "?" } else { "💭" },
+        AgentState::Typing | AgentState::Reading | AgentState::Running | AgentState::Delegating => {
+            match work_anim(a) {
+                WorkAnim::Search => if ascii { "/" } else { "🔍" },
+                WorkAnim::RunTests => if ascii { "*" } else { "▶" },
+                WorkAnim::Read => if ascii { "r" } else { "📖" },
+                WorkAnim::Edit => if ascii { "e" } else { "✎" },
+                WorkAnim::TypeCode => if ascii { ">" } else { "⌨" },
+            }
+        }
+        AgentState::Arriving | AgentState::Leaving => if ascii { "-" } else { "→" },
+    }
+}
+
+fn queue_activity_label(q: QueueActivity) -> &'static str {
+    match q {
+        QueueActivity::LineWait => "waiting in line",
+        QueueActivity::CheckWatch => "checking watch",
+        QueueActivity::ReadDoc => "reading doc",
+        QueueActivity::SipCoffee => "sipping coffee",
+        QueueActivity::Fidget => "fidgeting",
+    }
+}
+
+fn cat_interaction_label(c: CatInteraction) -> &'static str {
+    match c {
+        CatInteraction::WalkDesk => "walking desks",
+        CatInteraction::SleepKeyboard => "sleeping on keyboard",
+        CatInteraction::Petted => "being petted",
+        CatInteraction::Chase => "chasing cursor",
+    }
+}
+
+fn peer_interaction_label(p: PeerInteraction) -> &'static str {
+    match p {
+        PeerInteraction::Chat => "chatting",
+        PeerInteraction::HighFive => "high-five",
+    }
+}
+
+/// Text-mode dashboard fallback when no renderer / image protocol is available.
+fn draw_text_office(f: &mut Frame, app: &App, scene: &Scene, err: Option<&str>, area: Rect, now_ms: u64) {
+    let caps = &app.term_caps;
+    let ascii = caps.glyphs == GlyphMode::Ascii;
+    let pal = ui_palette(app, caps);
+    let sep = if ascii { " | " } else { " · " };
+    let dim_fg = adapt_color(Color::DarkGray, caps.color);
+
     let mut lines = Vec::new();
+    let (r_lbl, _) = router_gauge_label(scene);
+    lines.push(Line::from(vec![
+        Span::styled(format!("router {r_lbl}"), Style::new().fg(adapt_color(Color::Cyan, caps.color)).bold()),
+        Span::styled(
+            format!("{sep}queued {}{sep}cost {}", scene.router.queued, fmt_cost(scene.total_cost_usd)),
+            Style::new().fg(adapt_color(Color::Gray, caps.color)),
+        ),
+    ]));
+
     for (id, depth) in agent_rows(scene) {
+        if app.is_hidden(&id) {
+            continue;
+        }
         let Some(a) = scene.agents.get(&id) else { continue };
         let sel = app.selected.as_deref() == Some(id.as_str());
-        let mark = if sel { "▶ " } else { "  " };
-        lines.push(Line::from(vec![
-            Span::raw(mark),
-            Span::styled(format!("{:<22}", trunc(&tree_label(&a.label, depth), 22)), Style::new().fg(kind_color(a.kind))),
-            Span::styled(format!("{:<11}", state_name(a.state)), Style::new().fg(state_color(a.state))),
-            Span::raw(a.activity.clone()),
-        ]));
+        let mark = if sel { if ascii { "> " } else { "▶ " } } else { "  " };
+        let stale_cobweb = a.state == AgentState::Idle && idle_stage(a, now_ms) == IdleStage::Cobweb;
+        let icon = text_agent_icon(a, now_ms, ascii, stale_cobweb);
+        let row_bg = if sel { Style::new().bg(pal.sel_bg) } else { Style::new() };
+        let label_fg = if stale_cobweb {
+            dim_fg
+        } else {
+            adapt_color(kind_color(a.kind), caps.color)
+        };
+        let state_fg = if stale_cobweb {
+            dim_fg
+        } else {
+            adapt_color(state_color(a.state), caps.color)
+        };
+        let mut label_st = row_bg.fg(label_fg);
+        let mut state_st = row_bg.fg(state_fg);
+        if stale_cobweb {
+            label_st = label_st.add_modifier(Modifier::DIM);
+            state_st = state_st.add_modifier(Modifier::DIM);
+        }
+        let mut spans = vec![
+            Span::styled(mark, row_bg.fg(adapt_color(Color::Yellow, caps.color)).bold()),
+            Span::styled(format!("{icon} "), state_st),
+            Span::styled(format!("{:<20}", trunc(&tree_label(&a.label, depth), 20)), label_st),
+            Span::styled(format!("{:<11}", state_name(a.state)), state_st),
+            Span::styled(a.activity.clone(), row_bg),
+        ];
+        if a.pending_permission.is_some() {
+            spans.push(Span::styled(
+                " [PERM]",
+                row_bg.fg(adapt_color(Color::LightRed, caps.color)).bold(),
+            ));
+        }
+        lines.push(Line::from(spans));
     }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled("  the office is empty: no agents yet", Style::new().fg(Color::DarkGray))));
+    if lines.len() == 1 {
+        lines.push(Line::from(Span::styled(
+            "  the office is empty: no agents yet",
+            Style::new().fg(dim_fg),
+        )));
     }
+
+    let q_entries = queue_entries(scene, now_ms, app.reduced_motion);
+    if !q_entries.is_empty() {
+        let q_txt: Vec<String> = q_entries
+            .iter()
+            .take(3)
+            .map(|q| {
+                let lbl = scene.agents.get(&q.agent_id).map(|a| a.label.as_str()).unwrap_or(q.agent_id.as_str());
+                let busy = if q.repo_busy { " [busy]" } else { "" };
+                format!("#{} {} ({}){busy}", q.pos, trunc(lbl, 12), queue_activity_label(q.activity))
+            })
+            .collect();
+        lines.push(Line::from(Span::styled(
+            format!("queue: {}", q_txt.join(sep)),
+            Style::new().fg(adapt_color(Color::Yellow, caps.color)),
+        )));
+    }
+
+    if let Some(first) = scene.agents.values().next() {
+        let cat_act = cat_interaction_label(cat_interaction(scene, first, now_ms, app.reduced_motion));
+        let mut inter = format!("cat: {cat_act}");
+        if scene.agents.len() >= 2 {
+            let peer_act = peer_interaction_label(peer_interaction(scene, first, now_ms, app.reduced_motion));
+            inter.push_str(&format!("{sep}peers: {peer_act}"));
+        }
+        lines.push(Line::from(Span::styled(inter, Style::new().fg(dim_fg))));
+    }
+
+    let pending_perms = scene
+        .agents
+        .values()
+        .filter(|a| a.pending_permission.is_some() || a.state == AgentState::NeedsYou)
+        .count();
+    let alerts = app.visible_alerts(scene);
+    if pending_perms > 0 || !alerts.is_empty() {
+        let mut parts = Vec::new();
+        if pending_perms > 0 {
+            parts.push(format!("{pending_perms} approval(s)"));
+        }
+        if let Some(top) = alerts.first() {
+            parts.push(format!("{} {}: {}", level_tag(top.level), top.code, top.message));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("alerts: {}", parts.join(sep)),
+            Style::new().fg(adapt_color(Color::LightRed, caps.color)),
+        )));
+    }
+
     if let Some(e) = err {
         lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(format!("  (text mode: {e})"), Style::new().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled(format!("  (text mode: {e})"), Style::new().fg(dim_fg))));
     }
     f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" office ")).wrap(Wrap { trim: false }),
+        Paragraph::new(lines)
+            .block(chrome_block(" office ", pal, caps))
+            .wrap(Wrap { trim: false }),
         area,
     );
 }
 
-/// Visual progress bar using `█` and `░` clamped to 0..=100%.
-pub fn ctx_bar(pct: f32, width: usize) -> String {
+/// Visual progress bar using `█` and `░` (or `#` and `.` in ASCII mode) clamped to 0..=100%.
+pub fn ctx_bar(pct: f32, width: usize, caps: &TermCaps) -> String {
     let pct = pct.clamp(0.0, 100.0);
     let filled = (((pct / 100.0) * width as f32).round() as usize).min(width);
-    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+    let (on, off) = if caps.glyphs == GlyphMode::Ascii { ("#", ".") } else { ("█", "░") };
+    format!("{}{}", on.repeat(filled), off.repeat(width - filled))
 }
 
-fn draw_sidebar(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: u64) {
+fn draw_sidebar(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: u64, caps: &TermCaps) {
     let (bar, content) = if area.height >= 6 {
         let [b, c] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
         (b, c)
@@ -846,7 +1178,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms:
     };
     app.layout.side_tabs = bar;
     if bar.height > 0 {
-        draw_tab_bar(f, app, bar);
+        draw_tab_bar(f, app, bar, caps);
     }
     match app.side_tab {
         SideTab::Agents => draw_agents_panel(f, app, scene, content, now_ms),
@@ -859,26 +1191,27 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms:
             match other {
                 SideTab::Jobs => {
                     app.layout.free_ram_btn = Rect::default();
-                    draw_jobs(f, app, scene, content, now_ms);
+                    draw_jobs(f, app, scene, content, now_ms, caps);
                 }
                 SideTab::Activity => {
                     app.layout.free_ram_btn = Rect::default();
-                    draw_activity(f, app, scene, content, now_ms);
+                    draw_activity(f, app, scene, content, now_ms, caps);
                 }
-                _ => draw_stats(f, app, scene, content, now_ms),
+                _ => draw_stats(f, app, scene, content, now_ms, caps),
             }
         }
     }
 }
 
-fn draw_tab_bar(f: &mut Frame, app: &App, area: Rect) {
-    let pal = ui_palette(app);
+fn draw_tab_bar(f: &mut Frame, app: &App, area: Rect, caps: &TermCaps) {
+    let pal = ui_palette(app, caps);
+    let ascii = caps.glyphs == GlyphMode::Ascii;
     let titles: Vec<Line> = SideTab::ALL.iter().map(|t| Line::from(t.title())).collect();
     let tabs = Tabs::new(titles)
         .select(app.side_tab.index())
         .padding("", "")
-        .divider(Span::styled("│", Style::new().fg(Color::DarkGray)))
-        .style(Style::new().fg(Color::Gray))
+        .divider(Span::styled(if ascii { "|" } else { "│" }, Style::new().fg(adapt_color(Color::DarkGray, caps.color))))
+        .style(Style::new().fg(adapt_color(Color::Gray, caps.color)))
         .highlight_style(Style::new().fg(pal.badge_fg).bg(pal.accent).bold());
     f.render_widget(tabs, area);
 }
@@ -954,10 +1287,10 @@ fn short_chip(v: reader::Verdict) -> Span<'static> {
     reader::chip(&trunc(v.label(), 8), v.color())
 }
 
-fn draw_jobs(f: &mut Frame, app: &App, scene: &Scene, area: Rect, now_ms: u64) {
-    let pal = ui_palette(app);
+fn draw_jobs(f: &mut Frame, app: &App, scene: &Scene, area: Rect, now_ms: u64, caps: &TermCaps) {
+    let pal = ui_palette(app, caps);
     let rows = panels::jobs(scene);
-    let block = chrome_block(format!(" Jobs ({}) ", rows.len()), pal);
+    let block = chrome_block(format!(" Jobs ({}) ", rows.len()), pal, caps);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.height == 0 || inner.width < 8 {
@@ -1139,10 +1472,10 @@ fn draw_jobs(f: &mut Frame, app: &App, scene: &Scene, area: Rect, now_ms: u64) {
     }
 }
 
-fn draw_activity(f: &mut Frame, app: &App, scene: &Scene, area: Rect, now_ms: u64) {
-    let pal = ui_palette(app);
+fn draw_activity(f: &mut Frame, app: &App, scene: &Scene, area: Rect, now_ms: u64, caps: &TermCaps) {
+    let pal = ui_palette(app, caps);
     let items = panels::feed(scene, &app.state_log, panels::FEED_MAX);
-    let block = chrome_block(format!(" Activity ({}) ", items.len()), pal);
+    let block = chrome_block(format!(" Activity ({}) ", items.len()), pal, caps);
     let inner = block.inner(area);
     if items.is_empty() {
         f.render_widget(
@@ -1171,9 +1504,9 @@ fn draw_activity(f: &mut Frame, app: &App, scene: &Scene, area: Rect, now_ms: u6
     f.render_stateful_widget(l, area, &mut st);
 }
 
-fn draw_stats(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: u64) {
-    let pal = ui_palette(app);
-    let block = chrome_block(" Stats ", pal);
+fn draw_stats(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: u64, caps: &TermCaps) {
+    let pal = ui_palette(app, caps);
+    let block = chrome_block(" Stats ", pal, caps);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.height == 0 || inner.width < 10 {
@@ -1385,13 +1718,13 @@ fn draw_agents(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: 
     let offset = if cap > 0 && sel_idx >= cap { sel_idx + 1 - cap } else { 0 };
     let visible: Vec<&(String, usize)> = rows.iter().skip(offset).take(cap).collect();
 
-    let pal = ui_palette(app);
+    let pal = ui_palette(app, &app.term_caps);
     let title = if cap > 0 && rows.len() > cap && !visible.is_empty() {
         format!(" Agents ({}) [{}-{}] ", rows.len(), offset + 1, offset + visible.len())
     } else {
         format!(" Agents ({}) ", rows.len())
     };
-    let block = chrome_block(title, pal);
+    let block = chrome_block(title, pal, &app.term_caps);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.height < 2 {
@@ -1505,7 +1838,7 @@ fn draw_agents(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: 
             ]);
             let mut parts = Vec::new();
             if let Some(p) = a.context_pct {
-                parts.push(format!("ctx [{}] {p:.0}%", ctx_bar(p, 5)));
+                parts.push(format!("ctx [{}] {p:.0}%", ctx_bar(p, 5, &app.term_caps)));
             }
             if let Some(r) = a.rss_mb {
                 parts.push(format!("{r}M"));
@@ -1631,7 +1964,7 @@ pub fn router_gauge_label(scene: &Scene) -> (String, f64) {
 }
 
 fn draw_router(f: &mut Frame, app: &App, scene: &Scene, area: Rect) {
-    let block = chrome_block(" Router ", ui_palette(app));
+    let block = chrome_block(" Router ", ui_palette(app, &app.term_caps), &app.term_caps);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.height == 0 {
@@ -1668,7 +2001,7 @@ fn draw_alerts(f: &mut Frame, app: &mut App, scene: &Scene, area: Rect, now_ms: 
     } else {
         format!(" Alerts ({}) ", alerts.len())
     };
-    let block = chrome_block(title, ui_palette(app));
+    let block = chrome_block(title, ui_palette(app, &app.term_caps), &app.term_caps);
     let inner = block.inner(area);
     app.layout.alert_rows = inner;
     app.layout.alert_agent_ids = alerts.iter().take(inner.height as usize).map(|a| a.agent.clone()).collect();
@@ -1810,7 +2143,7 @@ pub fn detail_lines(app: &App, a: &Agent, scene: &Scene, now_ms: u64) -> Vec<Lin
         kv("cost", fmt_cost_optional(a.cost_usd)),
         kv(
             "context",
-            a.context_pct.map(|p| format!("[{}] {p:.0}%", ctx_bar(p, 10))).unwrap_or_else(|| "-".into()),
+            a.context_pct.map(|p| format!("[{}] {p:.0}%", ctx_bar(p, 10, &app.term_caps))).unwrap_or_else(|| "-".into()),
         ),
         kv("rss", a.rss_mb.map(|m| format!("{m} MB")).unwrap_or_else(|| "-".into())),
         kv("tools", format!("{} calls · {} failed", a.tool_calls, a.tool_failures)),
@@ -1909,7 +2242,7 @@ fn popup_frame_pal(f: &mut Frame, r: Rect, title: String, pal: UiPalette) -> Rec
 fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, now_ms: u64) {
     let area = f.area();
     let max_h = area.height.saturating_sub(2).max(5);
-    let pal = ui_palette(app);
+    let pal = ui_palette(app, &app.term_caps);
     match &app.popup {
         Popup::None => {
             app.layout.popup = Rect::default();
@@ -1969,7 +2302,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
         Popup::Reports { sel, only, inbox } => {
             let list = crate::app::state::report_list_for(scene, only.as_deref(), *inbox);
             let n = list.len() as u16;
-            let r = centered(area, 100, (n + 4).clamp(6, max_h));
+            let r = centered(area, 100, (n + 4).max(6).min(max_h));
             app.layout.popup = r;
             let who = only.as_ref().map(|id| scene.agents.get(id).map(|a| a.label.clone()).unwrap_or_else(|| id.clone()));
             let title = if *inbox {
@@ -2073,7 +2406,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             let items = office_core::config::ShowConfig::ITEMS;
             let r = centered(area, 68, (items.len() as u16 + 8).min(max_h));
             app.layout.popup = r;
-            let pal = ui_palette(app);
+            let pal = ui_palette(app, &app.term_caps);
             let inner = popup_frame_pal(f, r, " view: what the office shows ".into(), pal);
             let w = inner.width as usize;
             let cap = inner.height.saturating_sub(5).max(1) as usize;
@@ -2103,7 +2436,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
         Popup::Theme { sel, names, .. } => {
             let r = centered(area, 56, (names.len() as u16 + 4).min(max_h));
             app.layout.popup = r;
-            let pal = ui_palette(app);
+            let pal = ui_palette(app, &app.term_caps);
             let inner = popup_frame_pal(f, r, " theme ".into(), pal);
             let cur = names.iter().position(|n| crate::app::state::mix_eq(&app.preset_mix(n), &app.mix)).unwrap_or(names.len());
             let w = inner.width as usize;
@@ -2181,7 +2514,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
                 })
                 .collect();
             let rows = filtered.len().max(1) as u16;
-            let r = centered(area, 86, (rows + 9).clamp(10, max_h));
+            let r = centered(area, 86, (rows + 9).max(10).min(max_h));
             app.layout.popup = r;
             let inner = popup_frame_pal(f, r, " Free RAM — Idle Agent Kill Switch ".into(), pal);
             let total_mb: u32 = targets.iter().zip(checked.iter()).filter(|(_, c)| **c).map(|(t, _)| t.rss_mb).sum();
@@ -2370,7 +2703,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
         }
         Popup::CeoOutfit { sel, outfits, mode_full } => {
             let rows = outfits.len().max(1) as u16;
-            let r = centered(area, 58, (rows + 6).clamp(7, max_h));
+            let r = centered(area, 58, (rows + 6).max(7).min(max_h));
             app.layout.popup = r;
             let inner = popup_frame_pal(f, r, " CEO Outfit ".into(), pal);
             let w = inner.width as usize;
@@ -2430,7 +2763,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
             let (done, total) = app.whiteboard.counts();
             let pct = app.whiteboard.completion_pct();
             let rows = app.whiteboard.items.len().clamp(3, 14) as u16;
-            let r = centered(area, 76, (rows + 7).clamp(10, max_h));
+            let r = centered(area, 76, (rows + 7).max(10).min(max_h));
             app.layout.popup = r;
             let waves_badge = if app.whiteboard.sync_waves {
                 Span::styled(" [waves: on] ", Style::new().fg(Color::Green).bold())
@@ -2540,7 +2873,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, scene: &Scene, office: &OfficeCtx, n
         Popup::Question { label, questions, q_idx, sel, multi_checked, other_text, typing_other, .. } => {
             let q = questions.get(*q_idx);
             let opts = q.map(|q| q.options.len()).unwrap_or(0);
-            let r = centered(area, 76, ((opts + 10) as u16).clamp(12, max_h));
+            let r = centered(area, 76, ((opts + 10) as u16).max(12).min(max_h));
             app.layout.popup = r;
             let title = format!(" Question · {label} ({}/{}) ", q_idx + 1, questions.len().max(1));
             f.render_widget(Clear, r);
@@ -3399,10 +3732,10 @@ mod tests {
     fn ui_palette_syncs_with_theme_chrome_and_theme_picker_shows_swatches() {
         let (mut app, scene) = test_app();
         app.mix = crate::app::state::uniform_mix("tokyo-night");
-        let themed = ui_palette(&app);
+        let themed = ui_palette(&app, &app.term_caps);
         assert_eq!(themed.accent, Color::Rgb(0x7A, 0xA2, 0xF7));
         app.show.theme_chrome = false;
-        let neutral = ui_palette(&app);
+        let neutral = ui_palette(&app, &app.term_caps);
         assert_eq!(neutral.accent, Color::Rgb(0xE0, 0x7A, 0x3F));
 
         let mut office = OfficeCtx::new(None, None);
@@ -3462,5 +3795,61 @@ mod tests {
         assert!(s_help.contains("Whiteboard checklist"), "{s_help}");
         assert!(s_help.contains("CEO Outfit picker"), "{s_help}");
         assert!(s_help.contains("sound chimes"), "{s_help}");
+    }
+
+    #[test]
+    fn tiny_panes_color_depths_and_ascii_render_without_panic() {
+        for (w, h) in [(40, 12), (80, 24)] {
+            for color in [ColorDepth::TrueColor, ColorDepth::Color256, ColorDepth::Color16, ColorDepth::Mono] {
+                for glyphs in [GlyphMode::Unicode, GlyphMode::Ascii] {
+                    let (mut app, mut scene) = test_app();
+                    app.set_term_caps(TermCaps {
+                        color,
+                        glyphs,
+                        ..Default::default()
+                    });
+                    scene.agents.get_mut("agy:4242").unwrap().state = AgentState::Queued;
+                    scene.queue_tickets.insert(
+                        "agy:4242".into(),
+                        office_core::QueueTicket { pos: 1, since_ms: 10_000, repo_busy: true },
+                    );
+                    let mut office = OfficeCtx::new(None, None);
+                    let out = render(&mut app, &scene, &mut office, w, h);
+                    assert!(out.contains("ROSSO"), "missing header for {w}x{h} {color:?} {glyphs:?}");
+
+                    // Tiny pane popups must not panic on clamp(min, max_h) when area is small.
+                    app.popup = Popup::Whiteboard { sel: 0, input: String::new(), adding: false };
+                    let _ = render(&mut app, &scene, &mut office, w, h);
+                    app.popup = Popup::Reports { sel: 0, only: None, inbox: true };
+                    let _ = render(&mut app, &scene, &mut office, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_office_shows_queue_cat_peers_alerts_and_cobweb() {
+        let (mut app, mut scene) = test_app();
+        app.sidebar = false;
+        scene.agents.get_mut("agy:4242").unwrap().state = AgentState::Queued;
+        scene.queue_tickets.insert(
+            "agy:4242".into(),
+            office_core::QueueTicket { pos: 1, since_ms: 10_000, repo_busy: true },
+        );
+        // Make cc-sub:dice/1 long-stale Idle so IdleStage::Cobweb triggers at now_ms = 600_000.
+        let sub = scene.agents.get_mut("cc-sub:dice/1").unwrap();
+        sub.state = AgentState::Idle;
+        sub.last_event_ms = 1_000;
+
+        let mut office = OfficeCtx::new(None, None);
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| draw(f, &mut app, &scene, &mut office, 600_000)).unwrap();
+        let s = buffer_text(&t);
+        assert!(s.contains("queue: #1"), "{s}");
+        assert!(s.contains("cat:"), "{s}");
+        assert!(s.contains("peers:"), "{s}");
+        assert!(s.contains("alerts:"), "{s}");
+        assert!(s.contains("router busy 2/3"), "{s}");
+        assert!(s.contains("🕸"), "{s}");
     }
 }

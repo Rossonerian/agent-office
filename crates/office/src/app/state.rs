@@ -417,6 +417,8 @@ pub struct App {
     pub samples: panels::Samples,
     /// The report reader's current tab.
     pub reader_tab: ReaderTab,
+    pub term_caps: office_core::term::TermCaps,
+    pub reduced_motion: bool,
 }
 
 impl App {
@@ -462,7 +464,18 @@ impl App {
             state_log: VecDeque::new(),
             samples: panels::Samples::default(),
             reader_tab: ReaderTab::Summary,
+            term_caps: office_core::term::TermCaps {
+                reduced_motion: cfg.terminal.reduced_motion,
+                ..Default::default()
+            },
+            reduced_motion: cfg.terminal.reduced_motion,
         }
+    }
+
+    pub fn set_term_caps(&mut self, caps: office_core::term::TermCaps) {
+        self.reduced_motion = caps.reduced_motion;
+        self.term_caps = caps;
+        self.dirty = true;
     }
 
     /// Configure the persistent whiteboard store (called by the event loop; tests keep `None`).
