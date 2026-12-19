@@ -29,6 +29,15 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: sh -n scripts/install.sh
 
+      - name: Check PowerShell install script syntax
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $errors = $null
+          $path = (Resolve-Path scripts/install.ps1).Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+          if ($errors) { $errors | ForEach-Object { Write-Host $_ }; exit 1 }
+
       - name: Run tests
         run: cargo test --workspace
 

@@ -1773,6 +1773,8 @@ mod tests {
             extract_hook_bin("OFFICE_SOURCE=claude '/home/u/office-hook-src/target/release/office-hook' --permission").as_deref(),
             Some("/home/u/office-hook-src/target/release/office-hook")
         );
+        // POSIX `'\''` joins: on Windows a bare backslash is a path separator, not an escape.
+        #[cfg(not(windows))]
         assert_eq!(
             extract_hook_bin("OFFICE_SOURCE=claude '/a b/it'\\''s/office-hook'").as_deref(),
             Some("/a b/it's/office-hook")

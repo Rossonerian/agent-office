@@ -4,8 +4,6 @@ Pixel-art native desktop studio (`office-desktop`) and terminal office (`office`
 
 ## v2.1.0
 
-> **Local-Only Release Policy:** `v2.1.0` is a local-only workspace release. `packaging/homebrew/office_mode.rb` and `packaging/scoop/office_mode.json` version numbers, archive URLs, and SHA-256 hashes are intentionally kept at `2.0.0` until a tagged GitHub release is published.
-
 ### Highlights in v2.1.0
 
 - **Any-Terminal Engine & Global Flags:**
