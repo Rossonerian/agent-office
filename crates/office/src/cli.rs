@@ -551,11 +551,13 @@ pub fn write_opencode_plugin(dir: &Path, hook: &Path) -> anyhow::Result<bool> {
     let main_owned = managed_file(&main, OPENCODE_PLUGIN_MARKER)?;
     let protocol_owned = managed_file(&protocol, OPENCODE_PROTOCOL_MARKER)?;
     let (main_source, protocol_source) = render_opencode_plugin(hook)?;
-    let created = if directory_exists { false } else { std::fs::create_dir_all(dir)?; true };
-    #[cfg(unix)]
-    if created {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    if !directory_exists {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     let main_changed = !main_owned || std::fs::read_to_string(&main)? != main_source;
     let protocol_changed = !protocol_owned || std::fs::read_to_string(&protocol)? != protocol_source;
