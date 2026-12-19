@@ -78,8 +78,21 @@ fn find_sibling_binary(exe: &Path, bin_name: &str) -> Option<PathBuf> {
 
 /// Resolve `office-hook` strictly beside the canonical running `office` executable.
 /// Never falls back to `~/.cargo/bin`, `PATH`, or CWD, and refuses symlinks / non-regular files.
+/// The path is saved in hook configs, so a Homebrew keg path becomes its stable `bin` link.
 fn find_office_hook_next_to(exe: &Path) -> Option<PathBuf> {
-    find_sibling_binary(exe, hook_bin_name())
+    let hook = find_sibling_binary(exe, hook_bin_name())?;
+    Some(stable_homebrew_link(&hook).unwrap_or(hook))
+}
+
+/// `<prefix>/Cellar/<formula>/<version>/bin/<name>` is deleted on upgrade; return
+/// `<prefix>/bin/<name>` instead, but only when it resolves to that same file.
+fn stable_homebrew_link(keg_bin: &Path) -> Option<PathBuf> {
+    let cellar = keg_bin.ancestors().nth(4)?;
+    if cellar.file_name()? != "Cellar" {
+        return None;
+    }
+    let link = cellar.parent()?.join("bin").join(keg_bin.file_name()?);
+    (std::fs::canonicalize(&link).ok()? == keg_bin).then_some(link)
 }
 
 /// Resolve `office-hook` strictly beside the canonical running `office` executable.
@@ -1766,6 +1779,35 @@ mod tests {
             .find(|e| e.file_name().to_string_lossy().contains(".bak-office-"))
             .unwrap();
         assert_eq!(bak.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_hook_path_survives_upgrades() {
+        use std::os::unix::fs::symlink;
+        let d = std::fs::canonicalize(tmpdir("brewhook")).unwrap();
+        let keg = d.join("Cellar/office_mode/2.1.0/bin");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&keg).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(keg.join("office"), "").unwrap();
+        std::fs::write(keg.join("office-hook"), "").unwrap();
+        symlink(keg.join("office"), bin.join("office")).unwrap();
+
+        // Not linked: the keg path is all there is.
+        assert_eq!(find_office_hook_next_to(&bin.join("office")), Some(keg.join("office-hook")));
+
+        // Linked: use the stable path, however `office` was started.
+        symlink(keg.join("office-hook"), bin.join("office-hook")).unwrap();
+        assert_eq!(find_office_hook_next_to(&bin.join("office")), Some(bin.join("office-hook")));
+        assert_eq!(find_office_hook_next_to(&keg.join("office")), Some(bin.join("office-hook")));
+
+        // A link to some other binary is never trusted.
+        std::fs::remove_file(bin.join("office-hook")).unwrap();
+        std::fs::write(d.join("evil"), "").unwrap();
+        symlink(d.join("evil"), bin.join("office-hook")).unwrap();
+        assert_eq!(find_office_hook_next_to(&bin.join("office")), Some(keg.join("office-hook")));
         let _ = std::fs::remove_dir_all(&d);
     }
 
