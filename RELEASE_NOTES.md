@@ -2,6 +2,13 @@
 
 Pixel-art native desktop studio (`office-desktop`) and terminal office (`office` / `office_mode`) for your AI coding agents (**Claude Code**, **Antigravity**, and **OpenCode**).
 
+## v2.1.1
+
+- **Homebrew hook paths survive upgrades:** In 2.1.0, `office setup` and `office install-hooks` saved a versioned Homebrew path (`Cellar/office_mode/2.1.0/bin/office-hook`). Homebrew removes that folder on the next upgrade, which stops agent hooks from working. They now save the permanent `bin/office-hook` link.
+- **OpenCode check in `office doctor`:** It no longer reports the OpenCode metadata plugin as outdated when the plugin uses the permanent Homebrew path.
+
+**If you installed 2.1.0 with Homebrew and ran `office setup` or `office install-hooks`:** upgrade to 2.1.1, then run `office install-hooks` again. If you use OpenCode, also run `office install-hooks --opencode`.
+
 ## v2.1.0
 
 ### Highlights in v2.1.0
