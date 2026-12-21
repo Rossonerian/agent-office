@@ -56,6 +56,11 @@ if ($Uninstall) {
         }
     }
     Write-Host "Done."
+    Write-Host "Agent hooks are removed with 'office install-hooks --uninstall', and 'office install-hooks --uninstall --opencode' for OpenCode, before uninstalling."
+    Write-Host "If you did not do that, remove the office-hook entries from $HOME\.claude\settings.json and delete:"
+    Write-Host "  $HOME\.gemini\config\plugins\agent-office"
+    Write-Host "  $HOME\.config\opencode\plugins\agent-office.ts"
+    Write-Host "  $HOME\.config\opencode\plugins\agent-office-protocol.mjs"
     exit 0
 }
 
@@ -149,7 +154,7 @@ try {
     Write-Host ""
     Write-Host "Installed office_mode ($Version) to $InstallDir"
     Write-Host "Next steps:"
-    Write-Host "  office setup           # wire Claude Code + Antigravity hooks"
+    Write-Host "  office setup           # wire Claude Code, Antigravity & optional OpenCode hooks"
     Write-Host "  office cleanup-legacy  # remove legacy/duplicate binaries (dry-run by default)"
     Write-Host "  office doctor          # check setup & bundled themes"
     Write-Host "  office desktop --demo  # preview native desktop app (or run 'office-desktop.exe' directly)"

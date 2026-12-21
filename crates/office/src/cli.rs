@@ -122,7 +122,7 @@ pub fn find_office_desktop() -> Option<PathBuf> {
     find_office_desktop_next_to(&exe)
 }
 
-pub fn launch_desktop(demo: bool) -> anyhow::Result<()> {
+pub fn launch_desktop(demo: bool, reduced_motion: bool) -> anyhow::Result<()> {
     let bin = find_office_desktop().ok_or_else(|| {
         anyhow::anyhow!(
             "office-desktop not installed next to office (install `office-desktop` alongside `office`)"
@@ -131,6 +131,9 @@ pub fn launch_desktop(demo: bool) -> anyhow::Result<()> {
     let mut cmd = std::process::Command::new(&bin);
     if demo {
         cmd.arg("--demo");
+    }
+    if reduced_motion {
+        cmd.arg("--reduced-motion");
     }
     let status = cmd
         .status()
@@ -422,18 +425,32 @@ fn prompt_yes_no(prompt: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn report_readiness(cfg: &Config) {
-    let codex_dir = std::env::var_os("OFFICE_CODEX_SESSIONS")
+fn resolve_codex_dir(cfg: &Config, env_override: Option<&std::ffi::OsStr>, home: Option<&Path>) -> PathBuf {
+    env_override
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| cfg.codex.sessions_dir.as_deref().filter(|s| !s.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".codex/sessions"));
+        .unwrap_or_else(|| home.map(Path::to_path_buf).unwrap_or_default().join(".codex/sessions"))
+}
+
+fn resolve_ollama_endpoint(cfg: &Config, env_override: Option<&str>) -> (String, u16) {
+    let env_url = env_override.map(str::trim).filter(|s| !s.is_empty());
+    let cfg_url = Some(cfg.ollama.url.trim()).filter(|s| !s.is_empty());
+    parse_ollama_endpoint(env_url.or(cfg_url))
+}
+
+fn report_readiness(cfg: &Config) {
+    let codex_dir = resolve_codex_dir(
+        cfg,
+        std::env::var_os("OFFICE_CODEX_SESSIONS").as_deref(),
+        dirs::home_dir().as_deref(),
+    );
     println!(
         "   codex        {} [{}]",
         codex_dir.display(),
         if codex_dir.is_dir() { "present" } else { "absent" }
     );
-    let (oh, op) = parse_ollama_endpoint(std::env::var("OLLAMA_HOST").ok().as_deref().or(Some(cfg.ollama.url.as_str())));
+    let (oh, op) = resolve_ollama_endpoint(cfg, std::env::var("OLLAMA_HOST").ok().as_deref());
     println!(
         "   ollama       {oh}:{op} [{}]",
         if ollama_reachable(&oh, op) { "reachable" } else { "not running" }
@@ -967,23 +984,64 @@ fn opencode_embedded_hook(main_src: &str) -> Option<String> {
     serde_json::from_str::<String>(rest.trim()).ok()
 }
 
-/// First hook binary found in an Antigravity hooks.json.
-fn antigravity_embedded_hook(v: &Value) -> Option<String> {
-    fn walk(v: &Value) -> Option<String> {
+#[derive(Default, Debug, PartialEq, Eq)]
+struct AgHooksReport {
+    present: usize,
+    missing: Vec<&'static str>,
+    bins: Vec<String>,
+    missing_bins: Vec<String>,
+    other_bins: Vec<String>,
+}
+
+/// Audit an Antigravity `hooks.json` against `AG_EVENTS`, verifying our commands and binaries.
+fn audit_antigravity_hooks(v: &Value, expected: Option<&Path>) -> AgHooksReport {
+    fn collect_our_commands<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
         match v {
             Value::Object(m) => {
                 if let Some(c) = m.get("command").and_then(Value::as_str) {
                     if is_ours(c) {
-                        return extract_hook_bin(c);
+                        out.push(c);
                     }
                 }
-                m.values().find_map(walk)
+                for val in m.values() {
+                    collect_our_commands(val, out);
+                }
             }
-            Value::Array(a) => a.iter().find_map(walk),
-            _ => None,
+            Value::Array(a) => {
+                for val in a {
+                    collect_our_commands(val, out);
+                }
+            }
+            _ => {}
         }
     }
-    walk(v)
+
+    let mut report = AgHooksReport::default();
+    let events = v.get(AG_PLUGIN).and_then(Value::as_object);
+    for &ev in AG_EVENTS {
+        let mut cmds = Vec::new();
+        if let Some(ev_val) = events.and_then(|m| m.get(ev)) {
+            collect_our_commands(ev_val, &mut cmds);
+        }
+        if cmds.is_empty() {
+            report.missing.push(ev);
+        } else {
+            report.present += 1;
+            for cmd in cmds {
+                if let Some(bin) = extract_hook_bin(cmd) {
+                    if !report.bins.contains(&bin) {
+                        report.bins.push(bin.clone());
+                        if !Path::new(&bin).is_file() {
+                            report.missing_bins.push(bin);
+                        } else if expected.is_some_and(|e| !same_path(Path::new(&bin), e)) {
+                            report.other_bins.push(bin);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report
 }
 
 /// Host:port from OLLAMA_HOST-style input (`host`, `host:port`, `http://host:port/..`).
@@ -1041,14 +1099,13 @@ pub fn doctor_with(cfg: &Config) -> anyhow::Result<()> {
     match std::env::var("OFFICE_CONFIG_DIR") {
         Ok(raw) if !raw.is_empty() => {
             let effective = paths::config_dir();
-            if effective == Path::new(&raw) {
-                println!("ok config-dir   {} [OFFICE_CONFIG_DIR accepted]", raw);
-            } else {
-                println!(
-                    "-- config-dir   {} [OFFICE_CONFIG_DIR rejected/unsafe; fallback {}]",
+            match paths::validate_config_dir(Path::new(&raw)) {
+                Ok(()) => println!("ok config-dir   {} [OFFICE_CONFIG_DIR accepted]", raw),
+                Err(msg) => println!(
+                    "-- config-dir   {} [{msg}; fallback {}]",
                     raw,
                     effective.display()
-                );
+                ),
             }
         }
         _ => println!("   config-dir   {} [default]", paths::config_dir().display()),
@@ -1260,22 +1317,25 @@ pub fn doctor_with(cfg: &Config) -> anyhow::Result<()> {
         Ok(s) => match serde_json::from_str::<Value>(&s) {
             Err(e) => println!("-- antigravity  {} invalid JSON: {e}", ag.display()),
             Ok(v) => {
-                if let Some(b) = antigravity_embedded_hook(&v) {
-                    embedded.push(("antigravity", b));
+                let rep = audit_antigravity_hooks(&v, active_hook.as_deref());
+                for b in &rep.bins {
+                    embedded.push(("antigravity", b.clone()));
                 }
-                let events = v.get(AG_PLUGIN).and_then(Value::as_object);
-                let present = events.map(|m| m.len()).unwrap_or(0);
-                let missing: Vec<&str> = AG_EVENTS
-                    .iter()
-                    .copied()
-                    .filter(|e| !events.is_some_and(|m| m.contains_key(*e)))
-                    .collect();
+                let mut bin_note = String::new();
+                if !rep.missing_bins.is_empty() {
+                    bin_note.push_str(&format!(", missing hook binary: {}", rep.missing_bins.join(", ")));
+                }
+                if !rep.other_bins.is_empty() {
+                    bin_note.push_str(&format!(", points to other install: {}", rep.other_bins.join(", ")));
+                }
                 println!(
-                    "{}antigravity  {} [{present}/{} events{}]",
-                    ok(missing.is_empty()),
+                    "{}antigravity  {} [{}/{} events{}{}]",
+                    ok(rep.missing.is_empty() && rep.missing_bins.is_empty() && rep.other_bins.is_empty()),
                     ag.display(),
+                    rep.present,
                     AG_EVENTS.len(),
-                    if missing.is_empty() { String::new() } else { format!(", missing: {}", missing.join(",")) }
+                    if rep.missing.is_empty() { String::new() } else { format!(", missing: {}", rep.missing.join(",")) },
+                    bin_note
                 );
             }
         },
@@ -1285,12 +1345,13 @@ pub fn doctor_with(cfg: &Config) -> anyhow::Result<()> {
         audit_embedded_hook(label, bin, active_hook.as_deref());
     }
 
-    let codex_dir = std::env::var_os("OFFICE_CODEX_SESSIONS")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".codex/sessions"));
+    let codex_dir = resolve_codex_dir(
+        cfg,
+        std::env::var_os("OFFICE_CODEX_SESSIONS").as_deref(),
+        dirs::home_dir().as_deref(),
+    );
     println!("   codex        sessions dir {} [{}]", codex_dir.display(), if codex_dir.is_dir() { "present" } else { "absent" });
-    let (oh, op) = parse_ollama_endpoint(std::env::var("OLLAMA_HOST").ok().as_deref());
+    let (oh, op) = resolve_ollama_endpoint(cfg, std::env::var("OLLAMA_HOST").ok().as_deref());
     println!("   ollama       {oh}:{op} [{}]", if ollama_reachable(&oh, op) { "reachable" } else { "not running" });
 
     let route = Path::new(&cfg.agy_route);
@@ -1352,15 +1413,37 @@ fn is_owned_office_binary(name: &str) -> bool {
     OWNED_LEGACY_BINS.contains(&name)
 }
 
-fn is_homebrew_cellar(path: &Path) -> bool {
-    let check = |p: &Path| {
+const HOMEBREW_CELLAR_PREFIXES: &[&str] = &[
+    "/opt/homebrew/Cellar/office_mode/",
+    "/usr/local/Cellar/office_mode/",
+    "/home/linuxbrew/.linuxbrew/Cellar/office_mode/",
+];
+
+fn is_homebrew_cellar_under(path: &Path, prefixes: &[&str]) -> bool {
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let matches_prefix = |p: &Path| {
         let s = p.to_string_lossy().replace('\\', "/");
-        s.contains("/Cellar/office_mode/")
+        prefixes.iter().any(|prefix| {
+            let norm = prefix.replace('\\', "/");
+            if s.starts_with(&norm) {
+                return true;
+            }
+            if let Ok(cp) = std::fs::canonicalize(prefix) {
+                let mut cp_s = cp.to_string_lossy().replace('\\', "/");
+                if !cp_s.ends_with('/') {
+                    cp_s.push('/');
+                }
+                return s.starts_with(&cp_s);
+            }
+            false
+        })
     };
-    if check(path) {
+    if matches_prefix(path) {
         return true;
     }
-    std::fs::canonicalize(path).is_ok_and(|c| check(&c))
+    std::fs::canonicalize(path).is_ok_and(|c| matches_prefix(&c))
 }
 
 fn allowlisted_legacy_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
@@ -1387,7 +1470,7 @@ fn collect_referenced_hook_bins() -> Vec<(&'static str, String)> {
     let ag = gemini_plugins_dir().join(AG_PLUGIN).join("hooks.json");
     if let Ok(s) = std::fs::read_to_string(&ag) {
         if let Ok(v) = serde_json::from_str::<Value>(&s) {
-            if let Some(b) = antigravity_embedded_hook(&v) {
+            for b in audit_antigravity_hooks(&v, None).bins {
                 refs.push(("antigravity", b));
             }
         }
@@ -1442,6 +1525,7 @@ fn evaluate_legacy_candidate(
     active_dir: Option<&Path>,
     referenced_hooks: &[(&'static str, String)],
     allowlisted_dir: bool,
+    cellar_prefixes: &[&str],
 ) -> Option<CleanupAction> {
     let meta = std::fs::symlink_metadata(cand).ok()?;
     let name = cand.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1450,9 +1534,6 @@ fn evaluate_legacy_candidate(
     }
     if meta.file_type().is_dir() {
         return Some(CleanupAction::DirectoryRefused);
-    }
-    if is_homebrew_cellar(cand) {
-        return Some(CleanupAction::HomebrewCellar);
     }
     if let Some(adir) = active_dir {
         if let Some(parent) = cand.parent() {
@@ -1466,9 +1547,12 @@ fn evaluate_legacy_candidate(
                     return Some(CleanupAction::SymlinkToActive);
                 }
             }
-            return Some(CleanupAction::SymlinkRefused);
         }
-    } else if meta.file_type().is_symlink() {
+    }
+    if is_homebrew_cellar_under(cand, cellar_prefixes) {
+        return Some(CleanupAction::HomebrewCellar);
+    }
+    if meta.file_type().is_symlink() {
         return Some(CleanupAction::SymlinkRefused);
     }
     for (tool, bin) in referenced_hooks {
@@ -1490,6 +1574,26 @@ fn cleanup_legacy_in(
     referenced_hooks: &[(&'static str, String)],
     advisory_bundles: &[PathBuf],
 ) -> anyhow::Result<Vec<CleanupEntry>> {
+    cleanup_legacy_in_with_prefixes(
+        apply,
+        active_exe,
+        legacy_dirs,
+        extra_scan_paths,
+        referenced_hooks,
+        advisory_bundles,
+        HOMEBREW_CELLAR_PREFIXES,
+    )
+}
+
+fn cleanup_legacy_in_with_prefixes(
+    apply: bool,
+    active_exe: Option<&Path>,
+    legacy_dirs: &[PathBuf],
+    extra_scan_paths: &[PathBuf],
+    referenced_hooks: &[(&'static str, String)],
+    advisory_bundles: &[PathBuf],
+    cellar_prefixes: &[&str],
+) -> anyhow::Result<Vec<CleanupEntry>> {
     let active_dir = active_exe
         .and_then(|e| std::fs::canonicalize(e).ok())
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1502,7 +1606,13 @@ fn cleanup_legacy_in(
             if seen.contains(&cand) {
                 continue;
             }
-            let Some(mut action) = evaluate_legacy_candidate(&cand, active_dir.as_deref(), referenced_hooks, true) else {
+            let Some(mut action) = evaluate_legacy_candidate(
+                &cand,
+                active_dir.as_deref(),
+                referenced_hooks,
+                true,
+                cellar_prefixes,
+            ) else {
                 continue;
             };
             seen.push(cand.clone());
@@ -1518,7 +1628,13 @@ fn cleanup_legacy_in(
         if seen.contains(cand) {
             continue;
         }
-        let Some(action) = evaluate_legacy_candidate(cand, active_dir.as_deref(), referenced_hooks, false) else {
+        let Some(action) = evaluate_legacy_candidate(
+            cand,
+            active_dir.as_deref(),
+            referenced_hooks,
+            false,
+            cellar_prefixes,
+        ) else {
             continue;
         };
         seen.push(cand.clone());
@@ -2258,15 +2374,164 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&cellar_office, brew_bin.join("office")).unwrap();
 
+        let prefix = format!("{}/", d.join("Cellar/office_mode").to_string_lossy().replace('\\', "/"));
+        assert!(is_homebrew_cellar_under(&cellar_office, &[prefix.as_str()]));
+        assert!(!is_homebrew_cellar_under(&cellar_office, HOMEBREW_CELLAR_PREFIXES));
+        assert!(!is_homebrew_cellar_under(
+            &d.join("Cellar/office_mode/2.1.0/../2.1.0/bin/office"),
+            &[prefix.as_str()],
+        ));
+
         let scan = if cfg!(unix) {
             vec![brew_bin.join("office"), cellar_office.clone()]
         } else {
             vec![cellar_office.clone()]
         };
 
-        let entries = cleanup_legacy_in(true, None, &[], &scan, &[], &[]).unwrap();
+        let entries = cleanup_legacy_in_with_prefixes(
+            true,
+            None,
+            &[],
+            &scan,
+            &[],
+            &[],
+            &[prefix.as_str()],
+        )
+        .unwrap();
         assert!(cellar_office.is_file());
         assert!(entries.iter().all(|e| e.action == CleanupAction::HomebrewCellar));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cleanup_legacy_active_cellar_and_symlink_edges() {
+        let d = tmpdir("cleanup-cellar-edges");
+        let active_bin = d.join("Cellar/office_mode/2.1.2/bin");
+        let old_bin = d.join("Cellar/office_mode/2.1.1/bin");
+        let brew_bin = d.join("homebrew/bin");
+        std::fs::create_dir_all(&active_bin).unwrap();
+        std::fs::create_dir_all(&old_bin).unwrap();
+        std::fs::create_dir_all(&brew_bin).unwrap();
+
+        let active_office = active_bin.join("office");
+        let old_office = old_bin.join("office");
+        std::fs::write(&active_office, b"active-office").unwrap();
+        std::fs::write(&old_office, b"old-office").unwrap();
+
+        #[cfg(unix)]
+        {
+            let prefix = format!("{}/", d.join("Cellar/office_mode").to_string_lossy().replace('\\', "/"));
+            let link_active = brew_bin.join("office");
+            std::os::unix::fs::symlink(&active_office, &link_active).unwrap();
+
+            let link_old_dir = d.join("link-old");
+            std::fs::create_dir_all(&link_old_dir).unwrap();
+            let link_old = link_old_dir.join("office");
+            std::os::unix::fs::symlink(&old_office, &link_old).unwrap();
+
+            let link_dangling_dir = d.join("link-dangling");
+            std::fs::create_dir_all(&link_dangling_dir).unwrap();
+            let link_dangling = link_dangling_dir.join("office");
+            std::os::unix::fs::symlink(d.join("nonexistent/office"), &link_dangling).unwrap();
+
+            let scan = vec![
+                active_office.clone(),
+                link_active.clone(),
+                link_old.clone(),
+                link_dangling.clone(),
+            ];
+            let entries = cleanup_legacy_in_with_prefixes(
+                false,
+                Some(&active_office),
+                &[],
+                &scan,
+                &[],
+                &[],
+                &[prefix.as_str()],
+            )
+            .unwrap();
+            assert!(entries.iter().any(|e| e.path == active_office && e.action == CleanupAction::ExemptActiveDir));
+            assert!(entries.iter().any(|e| e.path == link_active && e.action == CleanupAction::SymlinkToActive));
+            assert!(entries.iter().any(|e| e.path == link_old && e.action == CleanupAction::HomebrewCellar));
+            assert!(entries.iter().any(|e| e.path == link_dangling && e.action == CleanupAction::SymlinkRefused));
+
+            // Spoofed <tmp>/Cellar/office_mode/2.1.1/bin/office under default prefixes -> SymlinkRefused
+            let default_entries = cleanup_legacy_in(
+                false,
+                Some(&active_office),
+                &[],
+                std::slice::from_ref(&link_old),
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert!(default_entries
+                .iter()
+                .any(|e| e.path == link_old && e.action == CleanupAction::SymlinkRefused));
+        }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolve_codex_dir_and_ollama_endpoint_honor_empty_env_and_config_fallbacks() {
+        let mut cfg = Config::default();
+        cfg.codex.sessions_dir = Some("/cfg/codex".into());
+        cfg.ollama.url = "http://10.0.0.5:11435".into();
+        let home = Path::new("/home/tester");
+
+        assert_eq!(
+            resolve_codex_dir(&cfg, Some(std::ffi::OsStr::new("")), Some(home)),
+            PathBuf::from("/cfg/codex")
+        );
+        assert_eq!(
+            resolve_codex_dir(&cfg, Some(std::ffi::OsStr::new("/env/codex")), Some(home)),
+            PathBuf::from("/env/codex")
+        );
+        cfg.codex.sessions_dir = Some("".into());
+        assert_eq!(
+            resolve_codex_dir(&cfg, None, Some(home)),
+            PathBuf::from("/home/tester/.codex/sessions")
+        );
+
+        assert_eq!(
+            resolve_ollama_endpoint(&cfg, Some("   ")),
+            ("10.0.0.5".to_string(), 11435)
+        );
+        assert_eq!(
+            resolve_ollama_endpoint(&cfg, Some("http://127.0.0.2:12345")),
+            ("127.0.0.2".to_string(), 12345)
+        );
+    }
+
+    #[test]
+    fn audit_antigravity_hooks_handles_bogus_keys_empty_arrays_and_bins() {
+        let d = tmpdir("ag-audit");
+        let active_hook = d.join("active/office-hook");
+        let other_hook = d.join("other/office-hook");
+        let missing_hook = d.join("missing/office-hook");
+        std::fs::create_dir_all(active_hook.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(other_hook.parent().unwrap()).unwrap();
+        std::fs::write(&active_hook, b"active").unwrap();
+        std::fs::write(&other_hook, b"other").unwrap();
+
+        let hooks = json!({
+            AG_PLUGIN: {
+                "BogusEvent": [{ "type": "command", "command": format!("OFFICE_SOURCE=antigravity {}", active_hook.display()) }],
+                "SessionStart": [],
+                "PreInvocation": [{ "type": "command", "command": format!("OFFICE_SOURCE=antigravity {}", active_hook.display()) }],
+                "PostInvocation": [{ "type": "command", "command": format!("OFFICE_SOURCE=antigravity {}", other_hook.display()) }],
+                "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": format!("OFFICE_SOURCE=antigravity {}", missing_hook.display()) }] }],
+                "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "echo not-ours" }] }],
+            }
+        });
+
+        let rep = audit_antigravity_hooks(&hooks, Some(&active_hook));
+        assert_eq!(rep.present, 3);
+        assert_eq!(rep.missing, vec!["SessionStart", "PostToolUse", "Stop"]);
+        assert_eq!(rep.missing_bins, vec![missing_hook.to_string_lossy().into_owned()]);
+        assert_eq!(rep.other_bins, vec![other_hook.to_string_lossy().into_owned()]);
 
         let _ = std::fs::remove_dir_all(&d);
     }

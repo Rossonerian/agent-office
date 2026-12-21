@@ -7,7 +7,8 @@ office (office_mode): pixel-art terminal office for your AI coding agents
 USAGE:
     office                      run the office (live sources)
     office demo                 run with synthetic agents (no hooks needed)
-    office desktop [--demo]     launch the native desktop app
+    office desktop [--demo] [--reduced-motion]
+                                launch the native desktop app
     office setup [--yes] [--permission]
                                 interactive onboarding: install hooks and check integrations
     office cleanup-legacy [--apply]
@@ -97,7 +98,10 @@ fn main() -> anyhow::Result<()> {
         }
     };
     match args.first().map(String::as_str) {
-        Some("desktop") => cli::launch_desktop(args[1..].iter().any(|a| a == "--demo")),
+        Some("desktop") => cli::launch_desktop(
+            args[1..].iter().any(|a| a == "--demo"),
+            cfg.terminal.reduced_motion,
+        ),
         Some("import") => cli::import_asset(&args[1..]),
         Some("setup") => cli::setup(
             args[1..].iter().any(|a| a == "--yes" || a == "-y"),

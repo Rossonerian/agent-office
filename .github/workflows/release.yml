@@ -158,7 +158,8 @@ jobs:
       - name: Build SHA256SUMS.txt
         run: |
           cd artifacts
-          awk 'NF' *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          awk 1 *.sha256 | tr -d '\r' | awk 'NF' | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 5
           cat SHA256SUMS.txt
 
       - name: Build Scoop manifest

@@ -35,6 +35,8 @@ office-desktop: native pixel-art desktop office for your AI coding agents
 USAGE:
     office-desktop              run the desktop office (live sources)
     office-desktop --demo       run with synthetic agents (no hooks needed)
+    office-desktop --reduced-motion
+                                freeze animations and slow UI repaint cadence
     office-desktop -h | --help  show this help
     office-desktop -V | --version
                                 show the version";
@@ -86,7 +88,7 @@ struct DesktopApp {
 }
 
 impl DesktopApp {
-    fn new(cc: &eframe::CreationContext<'_>, cfg: Config, demo: bool, quit_flag: Arc<AtomicBool>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: Config, demo: bool, rm_session_only: bool, quit_flag: Arc<AtomicBool>) -> Self {
         configure_visuals(&cc.egui_ctx);
 
         let now_ms = paths::now_ms();
@@ -112,6 +114,7 @@ impl DesktopApp {
             Some(wb_path),
             Some(paths::config_file()),
         );
+        state.reduced_motion_session_only = rm_session_only;
         theme::apply_ui_theme(&cc.egui_ctx, state.ui_theme);
 
         if let Some(warn) = wb_warn {
@@ -492,6 +495,7 @@ impl DesktopApp {
             }
             UiAction::ToggleReducedMotion(on) => {
                 self.state.reduced_motion = on;
+                self.state.reduced_motion_session_only = false;
                 self.renderer.set_reduced_motion(on);
                 self.state.persist_now(now_ms);
                 let msg = if on {
@@ -687,8 +691,9 @@ fn compute_repaint_interval_ms(
     office_core::anim::frame_interval_ms(scene, false).min(150)
 }
 
-fn parse_args(args: &[String]) -> Result<Option<bool>, String> {
+fn parse_args(args: &[String]) -> Result<Option<(bool, bool)>, String> {
     let mut demo = false;
+    let mut reduced_motion = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" | "help" => {
@@ -702,18 +707,21 @@ fn parse_args(args: &[String]) -> Result<Option<bool>, String> {
             "--demo" => {
                 demo = true;
             }
+            "--reduced-motion" => {
+                reduced_motion = true;
+            }
             other => {
                 return Err(format!("office-desktop: unknown argument {other:?}\n\n{USAGE}"));
             }
         }
     }
-    Ok(Some(demo))
+    Ok(Some((demo, reduced_motion)))
 }
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let demo = match parse_args(&args) {
-        Ok(Some(d)) => d,
+    let (demo, reduced_motion) = match parse_args(&args) {
+        Ok(Some(v)) => v,
         Ok(None) => return Ok(()),
         Err(msg) => {
             eprintln!("{msg}");
@@ -730,7 +738,11 @@ fn main() -> anyhow::Result<()> {
         let _ = signal_hook::flag::register(libc::SIGHUP, Arc::clone(&quit_flag));
     }
 
-    let cfg = Config::load();
+    let mut cfg = Config::load();
+    let rm_session_only = reduced_motion && !cfg.terminal.reduced_motion;
+    if reduced_motion {
+        cfg.terminal.reduced_motion = true;
+    }
     let title = if demo {
         "Agent Office (Demo)"
     } else {
@@ -748,7 +760,7 @@ fn main() -> anyhow::Result<()> {
     let res = eframe::run_native(
         title,
         options,
-        Box::new(move |cc| Ok(Box::new(DesktopApp::new(cc, cfg, demo, quit_flag)))),
+        Box::new(move |cc| Ok(Box::new(DesktopApp::new(cc, cfg, demo, rm_session_only, quit_flag)))),
     );
 
     // Always clean up socket/pid even if eframe exited abnormally.
@@ -763,8 +775,10 @@ mod tests {
 
     #[test]
     fn parse_args_handles_demo_help_version_and_unknown() {
-        assert_eq!(parse_args(&[]).unwrap(), Some(false));
-        assert_eq!(parse_args(&["--demo".into()]).unwrap(), Some(true));
+        assert_eq!(parse_args(&[]).unwrap(), Some((false, false)));
+        assert_eq!(parse_args(&["--demo".into()]).unwrap(), Some((true, false)));
+        assert_eq!(parse_args(&["--reduced-motion".into()]).unwrap(), Some((false, true)));
+        assert_eq!(parse_args(&["--demo".into(), "--reduced-motion".into()]).unwrap(), Some((true, true)));
         assert_eq!(parse_args(&["-h".into()]).unwrap(), None);
         assert_eq!(parse_args(&["--help".into()]).unwrap(), None);
         assert_eq!(parse_args(&["-V".into()]).unwrap(), None);

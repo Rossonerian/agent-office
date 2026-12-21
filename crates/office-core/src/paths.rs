@@ -142,7 +142,11 @@ fn default_config_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".config/agent-office")
 }
 
-fn validate_config_dir(dir: &Path) -> Result<(), String> {
+/// Validate `$OFFICE_CONFIG_DIR` as an advisory preflight check.
+/// On Unix, verifies the directory (and any existing `config.toml`) is a non-symlink owned by
+/// the current effective user and not group/world-writable; non-Unix platforms only check that the
+/// path is absolute. Advisory only (non-TOCTOU).
+pub fn validate_config_dir(dir: &Path) -> Result<(), String> {
     if !dir.is_absolute() {
         return Err(format!("OFFICE_CONFIG_DIR must be absolute: {}", dir.display()));
     }
@@ -170,6 +174,18 @@ fn validate_config_dir(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn config_dir_quiet() -> PathBuf {
+    if let Ok(raw) = std::env::var("OFFICE_CONFIG_DIR") {
+        if !raw.is_empty() {
+            let candidate = PathBuf::from(&raw);
+            if validate_config_dir(&candidate).is_ok() {
+                return candidate;
+            }
+        }
+    }
+    default_config_dir()
 }
 
 /// Config dir: `$OFFICE_CONFIG_DIR` (when safe) or `~/.config/agent-office`.
@@ -324,12 +340,12 @@ fn push_unique(out: &mut Vec<PathBuf>, p: PathBuf) {
 }
 
 /// Theme search path:
-/// 1. `~/.config/agent-office/themes`
+/// 1. `$OFFICE_CONFIG_DIR/themes` (or `~/.config/agent-office/themes`)
 /// 2. `$OFFICE_ASSETS/themes`
-/// 3. Bundled themes next to the executable or in `../share/office_mode/assets/themes`
+/// 3. Bundled themes next to the executable, in `.app/Contents/Resources/assets/themes`, or in `../share/office_mode/assets/themes`
 /// 4. Standard system share paths on Unix
 pub fn theme_dirs() -> Vec<PathBuf> {
-    let home = dirs::home_dir();
+    let user_themes = config_dir_quiet().join("themes");
     let office_assets = std::env::var("OFFICE_ASSETS").ok();
     let mut exes = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -340,13 +356,13 @@ pub fn theme_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    theme_dirs_from(home.as_deref(), office_assets.as_deref(), &exes)
+    theme_dirs_from(Some(&user_themes), office_assets.as_deref(), &exes)
 }
 
-fn theme_dirs_from(home: Option<&Path>, office_assets: Option<&str>, exes: &[PathBuf]) -> Vec<PathBuf> {
+fn theme_dirs_from(user_themes: Option<&Path>, office_assets: Option<&str>, exes: &[PathBuf]) -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Some(h) = home {
-        push_unique(&mut v, h.join(".config/agent-office/themes"));
+    if let Some(ut) = user_themes {
+        push_unique(&mut v, ut.to_path_buf());
     }
     if let Some(p) = office_assets.filter(|s| !s.is_empty()) {
         push_unique(&mut v, PathBuf::from(p).join("themes"));
@@ -355,6 +371,11 @@ fn theme_dirs_from(home: Option<&Path>, office_assets: Option<&str>, exes: &[Pat
         if let Some(bin_dir) = exe.parent() {
             push_unique(&mut v, bin_dir.join("assets/themes"));
             if let Some(prefix) = bin_dir.parent() {
+                if bin_dir.file_name() == Some(std::ffi::OsStr::new("MacOS"))
+                    && prefix.file_name() == Some(std::ffi::OsStr::new("Contents"))
+                {
+                    push_unique(&mut v, prefix.join("Resources/assets/themes"));
+                }
                 push_unique(&mut v, prefix.join("share/office_mode/assets/themes"));
                 push_unique(&mut v, prefix.join("share/agent-office/assets/themes"));
             }
@@ -390,14 +411,20 @@ mod tests {
 
     #[test]
     fn theme_dirs_prioritize_user_env_and_exe_locations() {
-        let home = PathBuf::from("/home/u");
-        let exes = vec![PathBuf::from("/usr/local/bin/office"), PathBuf::from("/opt/pkg/bin/office")];
-        let dirs = theme_dirs_from(Some(&home), Some("/custom/assets"), &exes);
+        let user_themes = PathBuf::from("/home/u/.config/agent-office/themes");
+        let exes = vec![
+            PathBuf::from("/usr/local/bin/office"),
+            PathBuf::from("/opt/pkg/bin/office"),
+            PathBuf::from("/Applications/Agent Office.app/Contents/MacOS/office-desktop"),
+        ];
+        let dirs = theme_dirs_from(Some(&user_themes), Some("/custom/assets"), &exes);
         assert_eq!(dirs[0], PathBuf::from("/home/u/.config/agent-office/themes"));
         assert_eq!(dirs[1], PathBuf::from("/custom/assets/themes"));
         assert!(dirs.contains(&PathBuf::from("/usr/local/bin/assets/themes")));
         assert!(dirs.contains(&PathBuf::from("/usr/local/share/office_mode/assets/themes")));
         assert!(dirs.contains(&PathBuf::from("/opt/pkg/share/office_mode/assets/themes")));
+        assert!(dirs.contains(&PathBuf::from("/Applications/Agent Office.app/Contents/Resources/assets/themes")));
+        assert!(!dirs.contains(&PathBuf::from("/usr/local/Resources/assets/themes")));
         // Deduplicated
         let unique: std::collections::HashSet<&PathBuf> = dirs.iter().collect();
         assert_eq!(unique.len(), dirs.len());

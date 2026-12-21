@@ -88,7 +88,7 @@ export const AgentOffice = Plugin.define({
       child.once("close", () => { clearTimeout(timer); children.delete(child) })
       child.once("error", () => { clearTimeout(timer); children.delete(child) })
       child.stdin.once("error", () => child.kill())
-      try { child.stdin.end(JSON.stringify({ source: "opencode", payload }) + "\n") }
+      try { child.stdin.end(JSON.stringify(payload) + "\n") }
       catch { child.kill() }
     }
 

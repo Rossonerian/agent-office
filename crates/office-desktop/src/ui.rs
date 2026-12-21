@@ -434,6 +434,8 @@ pub struct DesktopState {
     pub section_collapsed: BTreeMap<String, bool>,
     pub status_bar_open: bool,
     pub reduced_motion: bool,
+    /// `reduced_motion` came from the CLI flag, so it must not be saved to the config.
+    pub reduced_motion_session_only: bool,
 
     // Command Palette, Floorplan HUD & Demo Stress Switcher
     pub palette_open: bool,
@@ -540,6 +542,7 @@ impl DesktopState {
             section_collapsed: cfg.desktop_layout.collapsed.clone(),
             status_bar_open: !cfg.desktop_layout.collapsed.get("status_strip").copied().unwrap_or(false),
             reduced_motion: cfg.terminal.reduced_motion,
+            reduced_motion_session_only: false,
             palette_open: false,
             palette_query: String::new(),
             palette_sel: 0,
@@ -962,7 +965,7 @@ impl DesktopState {
                     sidebar_open: self.sidebar_open,
                     collapsed,
                 },
-                self.reduced_motion,
+                self.reduced_motion && !self.reduced_motion_session_only,
             );
         }
     }
@@ -1689,6 +1692,11 @@ mod tests {
         assert!(!st2.sidebar_open);
         assert!(!st2.status_bar_open);
         assert!(st2.reduced_motion);
+
+        // `--reduced-motion` applies to the session only: saving other settings must not persist it.
+        st.reduced_motion_session_only = true;
+        st.persist_now(6_000);
+        assert!(!Config::load_from(&dir.join("config.toml")).terminal.reduced_motion);
         assert!(st2.is_section_collapsed(SidebarSection::AgentsQueue));
         assert!(!st2.is_section_collapsed(SidebarSection::UsageBudget));
 

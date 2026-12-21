@@ -192,7 +192,7 @@ agy_route = "~/.claude/bin/agy-route"
 theme = { floor = "cozy", walls = "modern", furniture = "modern", decor = "cozy", characters = "procedural" }
 
 [terminal]
-# protocol = "auto"           # auto | kitty | sixel | iterm2 | halfblocks | text
+# protocol = "auto"           # auto | halfblocks | text
 # color = "auto"              # auto | truecolor | 256 | 16 | mono
 # glyphs = "unicode"          # unicode | ascii
 reduced_motion = false
@@ -259,7 +259,7 @@ Remove agent hooks first, then uninstall via the method you used to install:
 
 | Method | Command |
 |---|---|
-| **Hooks (Run First)** | `office install-hooks --uninstall` *(add `--opencode` if installed)* |
+| **Hooks (Run First)** | `office install-hooks --uninstall`, then `office install-hooks --uninstall --opencode` if you installed the OpenCode plugin |
 | **Homebrew** | `brew uninstall office_mode` |
 | **Scoop** | `scoop uninstall office_mode` |
 | **Shell (macOS/Linux)** | `curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh \| sh -s -- --uninstall` *(add `sudo` if system-wide)* |

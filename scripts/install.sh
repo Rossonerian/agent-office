@@ -117,7 +117,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
     if [ -z "$PREFIX" ]; then
         rm -rf "${MAC_APPS_DIR}/Agent Office.app"
     fi
-    echo "Done. (If you installed agent hooks, run 'office cleanup-legacy' or clean ~/.claude/settings.json and ~/.gemini/config/plugins/agent-office.)"
+    echo "Done. (Agent hooks are removed with 'office install-hooks --uninstall', and 'office install-hooks --uninstall --opencode' for OpenCode, before uninstalling. If you did not do that, remove the office-hook entries from ~/.claude/settings.json and delete ~/.gemini/config/plugins/agent-office, ~/.config/opencode/plugins/agent-office.ts and ~/.config/opencode/plugins/agent-office-protocol.mjs.)"
     exit 0
 fi
 
@@ -288,7 +288,7 @@ if [ -n "$INSTALLED_DESKTOP" ]; then
 fi
 echo ""
 echo "Next steps:"
-echo "  office setup           # wire Claude Code + Antigravity hooks"
+echo "  office setup           # wire Claude Code, Antigravity & optional OpenCode hooks"
 echo "  office cleanup-legacy  # remove legacy/duplicate binaries (dry-run by default)"
 echo "  office doctor          # check setup & bundled themes"
 echo "  office desktop --demo  # preview native desktop app (or 'office-desktop')"

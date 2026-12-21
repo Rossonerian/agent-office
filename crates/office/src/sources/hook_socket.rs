@@ -477,6 +477,18 @@ fn decode_generic(source: &str, p: &Value, at: u64) -> Vec<Event> {
 /// Decode the allowlisted metadata emitted by the OpenCode server plugin. The plugin never
 /// forwards message text, tool inputs/results, or error bodies.
 fn decode_opencode(p: &Value, at: u64) -> Vec<Event> {
+    let p = if p.get("event").is_none() {
+        if p.get("source").and_then(Value::as_str) == Some("opencode") {
+            let Some(inner) = p.get("payload").filter(|v| v.is_object()) else {
+                return vec![];
+            };
+            inner
+        } else {
+            return vec![];
+        }
+    } else {
+        p
+    };
     if s(p, &["event"]) == Some("opencode.usage.limits") {
         let window = |name: &str| -> Option<UsageMeter> {
             let meter = p.get(name)?;
@@ -504,16 +516,23 @@ fn decode_opencode(p: &Value, at: u64) -> Vec<Event> {
             }),
         )];
     }
-    let Some(session) = s(p, &["session_id"]).filter(|s| !s.is_empty()) else { return vec![] };
-    let parent = s(p, &["parent_session_id"]).filter(|s| !s.is_empty()).map(|p| format!("op:{p}"));
-    let id = if parent.is_some() { format!("op-sub:{session}") } else { format!("op:{session}") };
-    let agent = s(p, &["agent"]).map(str::to_string);
-    let model = s(p, &["model"]).map(str::to_string);
-    let cwd = s(p, &["cwd"]).map(str::to_string);
+    let Some(session_raw) = s(p, &["session_id"]) else { return vec![] };
+    let sess = paths::sanitize_id(session_raw);
+    if sess.is_empty() {
+        return vec![];
+    }
+    let parent = s(p, &["parent_session_id"])
+        .map(paths::sanitize_id)
+        .filter(|ps| !ps.is_empty())
+        .map(|ps| format!("op:{ps}"));
+    let id = if parent.is_some() { format!("op-sub:{sess}") } else { format!("op:{sess}") };
+    let agent = s(p, &["agent"]).map(|r| short(r, 40));
+    let model = s(p, &["model"]).map(|m| short(m, 80));
+    let cwd = s(p, &["cwd"]).map(|c| short(c, 300));
     let child = parent.is_some();
     let kind = if child { AgentKind::OpenCodeSub } else { AgentKind::OpenCode };
     let label = Some(match cwd.as_deref().map(basename) {
-        Some(project) => format!("oc·{project}"),
+        Some(project) => format!("oc·{}", short(&project, 24)),
         None => "oc·session".into(),
     });
     let mut out = vec![ev(
@@ -572,10 +591,12 @@ fn decode_opencode(p: &Value, at: u64) -> Vec<Event> {
         },
         "session.tool.input.started" => {
             if let Some(tool) = s(p, &["tool_name"]).filter(|s| !s.is_empty()) {
+                let tool = short(tool, 60);
+                let summary = short(&tool, 40);
                 out.push(ev(
                     at,
                     SourceKind::OpenCodeHook,
-                    EventKind::ToolStart { id, tool: tool.into(), summary: short(tool, 40) },
+                    EventKind::ToolStart { id, tool, summary },
                 ));
             }
         }
@@ -583,7 +604,7 @@ fn decode_opencode(p: &Value, at: u64) -> Vec<Event> {
             if let Some(tool) = s(p, &["tool_name"]).filter(|s| !s.is_empty()) {
                 out.push(ev(at, SourceKind::OpenCodeHook, EventKind::ToolEnd {
                     id,
-                    tool: tool.into(),
+                    tool: short(tool, 60),
                     ok: event == "session.tool.success",
                 }));
             }
@@ -1454,5 +1475,159 @@ mod tests {
         assert!(!is_office_tasklist_csv("\"office-hook.exe\",\"1234\",\"Console\",\"1\",\"12,000 K\"\r\n"));
         assert!(!is_office_tasklist_csv("INFO: No tasks are running which match the specified criteria.\r\n"));
         assert!(!is_office_tasklist_csv(""));
+    }
+
+    #[test]
+    fn decode_opencode_legacy_and_bounds() {
+        // Unwrapped OpenCode payload
+        let unwrapped = serde_json::json!({
+            "source": "opencode",
+            "payload": {
+                "event": "session.created",
+                "session_id": "oc-1",
+                "cwd": "/work/myproj"
+            }
+        })
+        .to_string();
+        let evs = decode_line(&unwrapped, 10);
+        assert_eq!(kinds(&evs), vec!["AgentSeen", "State"]);
+        assert!(matches!(&evs[0].kind, EventKind::AgentSeen { id, label: Some(lbl), .. } if id == "op:oc-1" && lbl == "oc·myproj"));
+
+        // Single-wrapped legacy OpenCode payload
+        let wrapped = serde_json::json!({
+            "source": "opencode",
+            "payload": {
+                "source": "opencode",
+                "payload": {
+                    "event": "session.created",
+                    "session_id": "oc-legacy",
+                    "cwd": "/work/legacy"
+                }
+            }
+        })
+        .to_string();
+        let evs = decode_line(&wrapped, 11);
+        assert_eq!(kinds(&evs), vec!["AgentSeen", "State"]);
+        assert!(matches!(&evs[0].kind, EventKind::AgentSeen { id, label: Some(lbl), .. } if id == "op:oc-legacy" && lbl == "oc·legacy"));
+
+        // Reject mismatched nested source
+        let mismatched = serde_json::json!({
+            "source": "opencode",
+            "payload": {
+                "source": "claude",
+                "payload": {
+                    "event": "session.created",
+                    "session_id": "oc-bad"
+                }
+            }
+        })
+        .to_string();
+        assert!(decode_line(&mismatched, 12).is_empty());
+
+        // Reject depth > 2 (payload.payload inside payload)
+        let overdeep = serde_json::json!({
+            "source": "opencode",
+            "payload": {
+                "source": "opencode",
+                "payload": {
+                    "source": "opencode",
+                    "payload": {
+                        "event": "session.created",
+                        "session_id": "oc-deep"
+                    }
+                }
+            }
+        })
+        .to_string();
+        assert!(decode_line(&overdeep, 13).is_empty());
+
+        // Sanitize ids and clamp fields
+        let long_agent = "a".repeat(80);
+        let long_model = "m".repeat(120);
+        let long_base = "b".repeat(50);
+        let long_cwd = format!("/{}/{}", "dir/".repeat(90), long_base);
+        let long_tool = "t".repeat(100);
+        let bounded = serde_json::json!({
+            "source": "opencode",
+            "payload": {
+                "event": "session.tool.input.started",
+                "session_id": "../s/1",
+                "parent_session_id": "p/2",
+                "agent": long_agent,
+                "model": long_model,
+                "cwd": long_cwd,
+                "tool_name": long_tool
+            }
+        })
+        .to_string();
+        let evs = decode_line(&bounded, 14);
+        assert_eq!(kinds(&evs), vec!["AgentSeen", "ToolStart"]);
+        match &evs[0].kind {
+            EventKind::AgentSeen { id, parent, role, model, cwd, label, .. } => {
+                assert_eq!(id, "op-sub:___s_1");
+                assert_eq!(parent.as_deref(), Some("op:p_2"));
+                assert_eq!(role.as_ref().unwrap().chars().count(), 41);
+                assert!(role.as_ref().unwrap().ends_with('…'));
+                assert_eq!(model.as_ref().unwrap().chars().count(), 81);
+                assert!(model.as_ref().unwrap().ends_with('…'));
+                assert_eq!(cwd.as_ref().unwrap().chars().count(), 301);
+                assert!(cwd.as_ref().unwrap().ends_with('…'));
+                let lbl = label.as_ref().unwrap();
+                assert!(lbl.starts_with("oc·"));
+                assert!(lbl.chars().count() <= 3 + 25);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &evs[1].kind {
+            EventKind::ToolStart { id, tool, summary } => {
+                assert_eq!(id, "op-sub:___s_1");
+                assert_eq!(tool.chars().count(), 61);
+                assert!(tool.ends_with('…'));
+                assert_eq!(summary.chars().count(), 41);
+                assert!(summary.ends_with('…'));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // End-to-end via office-hook binary
+        let bin = office_hook_bin();
+        let dir = std::env::temp_dir().join(format!("office-opencode-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock = dir.join("oc.sock");
+        let listener = bind(&sock).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || serve(listener, tx));
+
+        let mut child = Command::new(bin)
+            .env("OFFICE_SOCKET", &sock)
+            .args(["--source", "opencode", "--hook-event", "session.created"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let sample = r#"{"event":"session.created","session_id":"oc-e2e","cwd":"/tmp/ocproj"}"#;
+        child.stdin.take().unwrap().write_all(sample.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+
+        let mut got = Vec::new();
+        while let Ok(e) = rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(e.kind, EventKind::State { .. });
+            got.push(e);
+            if done {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            got.iter().any(|e| matches!(&e.kind, EventKind::AgentSeen { id, .. } if id == "op:oc-e2e")),
+            "no OpenCode AgentSeen received: {got:?}"
+        );
     }
 }

@@ -2,6 +2,16 @@
 
 Pixel-art native desktop studio (`office-desktop`) and terminal office (`office` / `office_mode`) for your AI coding agents (**Claude Code**, **Antigravity**, and **OpenCode**).
 
+## v2.1.2
+
+- **OpenCode live events work again:** The plugin wrapped each event twice, so the office ignored live OpenCode activity. Events now arrive correctly, including from plugins installed by 2.1.0 and 2.1.1. After upgrading, `office doctor` reports the installed plugin as outdated; run `office install-hooks --opencode` and restart OpenCode to update it.
+- **Themes:** Custom themes in `$OFFICE_CONFIG_DIR/themes` now load, and the macOS app finds its bundled themes.
+- **`office doctor`:** It now explains why an `OFFICE_CONFIG_DIR` was rejected, uses the Codex and Ollama settings from `config.toml`, and reports Antigravity hooks that are empty, missing their binary or pointing to another install.
+- **`office cleanup-legacy`:** It no longer advises uninstalling the Homebrew copy you are running.
+- **Desktop:** `office --reduced-motion desktop` and `office-desktop --reduced-motion` now work.
+- **Uninstall help:** The README and installers now say to run `office install-hooks --uninstall` and, for OpenCode, `office install-hooks --uninstall --opencode`. These are separate commands.
+- **Checksums:** `SHA256SUMS.txt` no longer contains a Windows line ending.
+
 ## v2.1.1
 
 - **Homebrew hook paths survive upgrades:** In 2.1.0, `office setup` and `office install-hooks` saved a versioned Homebrew path (`Cellar/office_mode/2.1.0/bin/office-hook`). Homebrew removes that folder on the next upgrade, which stops agent hooks from working. They now save the permanent `bin/office-hook` link.
