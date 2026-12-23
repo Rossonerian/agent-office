@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, UNIX_EPOCH};
@@ -24,26 +25,38 @@ fn short_conv(conv_id: &str) -> String {
     conv_id.chars().take(8).collect()
 }
 
-fn mtime_ms(path: &Path) -> Option<u64> {
-    let m = fs::metadata(path).ok()?.modified().ok()?;
-    m.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+fn file_meta(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mt = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    Some((mt, meta.len()))
 }
 
-#[derive(Debug, Deserialize, Default)]
+fn mtime_ms(path: &Path) -> Option<u64> {
+    file_meta(path).map(|(mt, _)| mt)
+}
+
+fn read_json_bounded<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let f = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(1 << 20).read_to_end(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct SwarmMeta {
     backend: String,
     swarm_id: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct MembersFile {
     title: String,
     members: BTreeMap<String, RawMember>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct RawMember {
     conversation_id: String,
@@ -57,7 +70,7 @@ struct RawMember {
     killed: bool,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct PlanFile {
     goal: Option<PlanGoal>,
@@ -65,14 +78,14 @@ struct PlanFile {
     threads: Vec<Value>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct PlanGoal {
     title: String,
     line: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct BoardEntry {
     seq: u64,
@@ -82,7 +95,25 @@ struct BoardEntry {
 }
 
 fn read_board_tail(path: &Path) -> Vec<BoardEntry> {
-    let Ok(raw) = fs::read_to_string(path) else { return Vec::new() };
+    let Ok(mut f) = fs::File::open(path) else { return Vec::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let seek_start = len.saturating_sub(256 * 1024);
+    if seek_start > 0 && f.seek(SeekFrom::Start(seek_start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let slice = if seek_start > 0 {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &buf[..]
+    };
+    let raw = String::from_utf8_lossy(slice);
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = lines.len().saturating_sub(BOARD_TAIL_LINES);
     lines[start..]
@@ -133,12 +164,15 @@ fn format_board_msg(entry: &BoardEntry) -> String {
 }
 
 fn bounded_read(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    let f = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take((MAX_REPORT_BYTES + 4) as u64).read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
     if raw.trim().is_empty() {
         return None;
     }
     if raw.len() <= MAX_REPORT_BYTES {
-        Some(raw)
+        Some(raw.into_owned())
     } else {
         let mut end = MAX_REPORT_BYTES;
         while !raw.is_char_boundary(end) && end > 0 {
@@ -148,21 +182,71 @@ fn bounded_read(path: &Path) -> Option<String> {
     }
 }
 
+#[derive(Clone)]
+struct ConvSnapshot {
+    sig: (u64, u64),
+    swarm_meta: SwarmMeta,
+    members_file: MembersFile,
+    plan_file: PlanFile,
+    board_entries: Vec<BoardEntry>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AgentSnapshot {
+    label: Option<String>,
+    parent: Option<String>,
+    role: Option<String>,
+    model: Option<String>,
+    state: AgentState,
+    activity: Option<String>,
+}
+
 #[derive(Default)]
 pub struct SwarmScanner {
     last_teams: Vec<SwarmTeam>,
     active_agents: HashSet<String>,
     last_seq: HashMap<String, u64>,
     artifact_mtime: HashMap<PathBuf, u64>,
+    conv_cache: HashMap<String, ConvSnapshot>,
+    agent_snapshots: HashMap<String, AgentSnapshot>,
     initialized: bool,
 }
 
 impl SwarmScanner {
+    fn emit_agent_delta(&mut self, id: &str, snap: AgentSnapshot, out: &mut Vec<EventKind>) {
+        let prev = self.agent_snapshots.get(id);
+        if prev.is_none_or(|p| {
+            p.label != snap.label || p.parent != snap.parent || p.role != snap.role || p.model != snap.model
+        }) {
+            out.push(EventKind::AgentSeen {
+                id: id.to_string(),
+                kind: AgentKind::Agy,
+                label: snap.label.clone(),
+                parent: snap.parent.clone(),
+                cwd: None,
+                role: snap.role.clone(),
+                model: snap.model.clone(),
+                slot: None,
+                pid: None,
+                resume_id: None,
+            });
+        }
+        if prev.is_none_or(|p| p.state != snap.state || p.activity != snap.activity) {
+            out.push(EventKind::State {
+                id: id.to_string(),
+                state: snap.state,
+                activity: snap.activity.clone(),
+            });
+        }
+        self.agent_snapshots.insert(id.to_string(), snap);
+    }
+
     /// Scan `brain_root` once and return all delta events.
     pub fn poll(&mut self, brain_root: &Path, now_ms: u64) -> Vec<EventKind> {
         let mut out = Vec::new();
         let mut teams: Vec<SwarmTeam> = Vec::new();
         let mut now_active: HashSet<String> = HashSet::new();
+        let mut seen_convs: HashSet<String> = HashSet::new();
 
         let Ok(entries) = fs::read_dir(brain_root) else {
             return out;
@@ -185,36 +269,64 @@ impl SwarmScanner {
             let swarm_dir = conv_dir.join(".system_generated").join("swarm");
             let members_path = swarm_dir.join("members.json");
             let swarm_path = swarm_dir.join("swarm.json");
-            if !members_path.exists() && !swarm_path.exists() {
+            let m_meta = file_meta(&members_path);
+            let s_meta = file_meta(&swarm_path);
+            if m_meta.is_none() && s_meta.is_none() {
                 continue;
             }
+            seen_convs.insert(conv_id.clone());
 
-            let swarm_meta: SwarmMeta = fs::read_to_string(&swarm_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            let members_file: MembersFile = fs::read_to_string(&members_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
             let plan_path = swarm_dir.join("plan.json");
-            let plan_file: PlanFile = fs::read_to_string(&plan_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
             let board_path = swarm_dir.join("board.jsonl");
-            let board_entries = read_board_tail(&board_path);
+            let p_meta = file_meta(&plan_path);
+            let b_meta = file_meta(&board_path);
 
-            let updated_ms = [
-                mtime_ms(&members_path),
-                mtime_ms(&swarm_path),
-                mtime_ms(&plan_path),
-                mtime_ms(&board_path),
-            ]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(0);
+            let metas = [m_meta, s_meta, p_meta, b_meta];
+            let updated_ms = metas.iter().flatten().map(|(mt, _)| *mt).max().unwrap_or(0);
+            let total_len = metas.iter().flatten().map(|(_, len)| *len).sum::<u64>();
+            let sig = (updated_ms, total_len);
+
+            let (swarm_meta, members_file, plan_file, board_entries) =
+                if let Some(cached) = self.conv_cache.get(&conv_id).filter(|c| c.sig == sig) {
+                    (
+                        cached.swarm_meta.clone(),
+                        cached.members_file.clone(),
+                        cached.plan_file.clone(),
+                        cached.board_entries.clone(),
+                    )
+                } else {
+                    let prev = self.conv_cache.get(&conv_id);
+                    let swarm_meta = if s_meta.is_some() {
+                        read_json_bounded(&swarm_path)
+                            .unwrap_or_else(|| prev.map(|c| c.swarm_meta.clone()).unwrap_or_default())
+                    } else {
+                        SwarmMeta::default()
+                    };
+                    let members_file = if m_meta.is_some() {
+                        read_json_bounded(&members_path)
+                            .unwrap_or_else(|| prev.map(|c| c.members_file.clone()).unwrap_or_default())
+                    } else {
+                        MembersFile::default()
+                    };
+                    let plan_file = if p_meta.is_some() {
+                        read_json_bounded(&plan_path)
+                            .unwrap_or_else(|| prev.map(|c| c.plan_file.clone()).unwrap_or_default())
+                    } else {
+                        PlanFile::default()
+                    };
+                    let board_entries = read_board_tail(&board_path);
+                    self.conv_cache.insert(
+                        conv_id.clone(),
+                        ConvSnapshot {
+                            sig,
+                            swarm_meta: swarm_meta.clone(),
+                            members_file: members_file.clone(),
+                            plan_file: plan_file.clone(),
+                            board_entries: board_entries.clone(),
+                        },
+                    );
+                    (swarm_meta, members_file, plan_file, board_entries)
+                };
 
             let mut last_posts: HashMap<String, String> = HashMap::new();
             let mut done_agents: HashSet<String> = HashSet::new();
@@ -335,23 +447,18 @@ impl SwarmScanner {
                     .or_else(|| goal_title.clone())
                     .unwrap_or_else(|| "coordinating".to_string());
 
-                out.push(EventKind::AgentSeen {
-                    id: coord_id.clone(),
-                    kind: AgentKind::Agy,
-                    label: Some(short(&title, 18)),
-                    parent: None,
-                    cwd: None,
-                    role: Some("coordinator".into()),
-                    model: coord_member.map(pick_model).filter(|s| !s.is_empty()),
-                    slot: None,
-                    pid: None,
-                    resume_id: None,
-                });
-                out.push(EventKind::State {
-                    id: coord_id.clone(),
-                    state: coord_state,
-                    activity: Some(coord_activity),
-                });
+                self.emit_agent_delta(
+                    &coord_id,
+                    AgentSnapshot {
+                        label: Some(short(&title, 18)),
+                        parent: None,
+                        role: Some("coordinator".into()),
+                        model: coord_member.map(pick_model).filter(|s| !s.is_empty()),
+                        state: coord_state,
+                        activity: Some(coord_activity),
+                    },
+                    &mut out,
+                );
                 now_active.insert(coord_id.clone());
 
                 // Emit non-killed workers.
@@ -373,23 +480,18 @@ impl SwarmScanner {
                         .unwrap_or_else(|| raw.role.clone());
                     let model = pick_model(raw);
 
-                    out.push(EventKind::AgentSeen {
-                        id: wid.clone(),
-                        kind: AgentKind::Agy,
-                        label: Some(short(name, 18)),
-                        parent: Some(coord_id.clone()),
-                        cwd: None,
-                        role: Some(raw.role.clone()),
-                        model: (!model.is_empty()).then_some(model),
-                        slot: None,
-                        pid: None,
-                        resume_id: None,
-                    });
-                    out.push(EventKind::State {
-                        id: wid.clone(),
-                        state: wstate,
-                        activity: Some(wactivity),
-                    });
+                    self.emit_agent_delta(
+                        &wid,
+                        AgentSnapshot {
+                            label: Some(short(name, 18)),
+                            parent: Some(coord_id.clone()),
+                            role: Some(raw.role.clone()),
+                            model: (!model.is_empty()).then_some(model),
+                            state: wstate,
+                            activity: Some(wactivity),
+                        },
+                        &mut out,
+                    );
                     now_active.insert(wid);
                 }
             }
@@ -454,9 +556,11 @@ impl SwarmScanner {
         let mut gone: Vec<String> = self.active_agents.difference(&now_active).cloned().collect();
         gone.sort();
         for id in gone {
+            self.agent_snapshots.remove(&id);
             out.push(EventKind::Gone { id });
         }
         self.active_agents = now_active;
+        self.conv_cache.retain(|cid, _| seen_convs.contains(cid));
 
         teams.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));
         if teams != self.last_teams {
@@ -696,6 +800,94 @@ mod tests {
         assert!(teams[0].members.iter().filter(|m| m.name != "coordinator").all(|m| m.killed && m.state == "killed"));
         assert_eq!(teams[0].recent_messages.len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_board_tail_seeks_handles_partial_first_line_and_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!("office-agy-swarm-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let board = dir.join("board.jsonl");
+        let mut data = Vec::new();
+        // > 256 KiB prefix with invalid UTF-8 bytes so seek_start > 0 lands mid-file.
+        data.extend(vec![b'x'; 270 * 1024]);
+        data.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        for seq in 1..=3 {
+            let line = format!(
+                "{{\"seq\":{seq},\"agent\":\"worker-a\",\"text\":\"msg {seq}\",\"time\":\"2026-12-01 10:00:0{seq}\"}}\n"
+            );
+            data.extend_from_slice(line.as_bytes());
+        }
+        fs::write(&board, data).unwrap();
+
+        let entries = read_board_tail(&board);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].seq, 1);
+        assert_eq!(entries[2].seq, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_json_retains_prior_snapshot_without_spurious_gone() {
+        let dir = std::env::temp_dir().join(format!("office-agy-swarm-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv = write_fixture(&dir, "abc12345-0000-0000-0000-000000000000");
+
+        let mut scanner = SwarmScanner::default();
+        let now = paths::now_ms();
+        let ev1 = scanner.poll(&dir, now);
+        assert!(ev1.iter().any(|e| matches!(e, EventKind::TeamSync(_))));
+
+        // Truncate members.json (invalid JSON, different length) -> retain prior snapshot, no Gone.
+        fs::write(conv.join(".system_generated/swarm/members.json"), "{broken").unwrap();
+        let ev2 = scanner.poll(&dir, now + 2_000);
+        assert!(!ev2.iter().any(|e| matches!(e, EventKind::Gone { .. })), "{ev2:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_active_poll_is_silent() {
+        let dir = std::env::temp_dir().join(format!("office-agy-swarm-idle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _conv = write_fixture(&dir, "abc12345-0000-0000-0000-000000000000");
+
+        let mut scanner = SwarmScanner::default();
+        let now = paths::now_ms();
+        assert!(!scanner.poll(&dir, now).is_empty());
+        assert!(scanner.poll(&dir, now + 2_000).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_emits_agent_seen_and_state_after_gone() {
+        let dir = std::env::temp_dir().join(format!("office-agy-swarm-revive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv = write_fixture(&dir, "abc12345-0000-0000-0000-000000000000");
+
+        let mut scanner = SwarmScanner::default();
+        let now = paths::now_ms();
+        assert!(!scanner.poll(&dir, now).is_empty());
+
+        // Kill all members and age past RECENT_MS -> Gone emitted.
+        let members_path = conv.join(".system_generated/swarm/members.json");
+        fs::write(
+            &members_path,
+            r#"{"title":"Upgrade Office Swarm","members":{"coordinator":{"role":"coordinator","killed":true},"worker-a":{"role":"worker","killed":true}}}"#,
+        )
+        .unwrap();
+        let ev_gone = scanner.poll(&dir, now + RECENT_MS + 60_000);
+        assert!(ev_gone.iter().any(|e| matches!(e, EventKind::Gone { id } if id == "team:abc12345:worker-a")));
+
+        // Revive worker-a -> AgentSeen and State re-emitted.
+        fs::write(
+            &members_path,
+            r#"{"title":"Upgrade Office Swarm","members":{"coordinator":{"role":"coordinator","killed":false},"worker-a":{"role":"worker","phase":"RUNNING","wake_mode":"working","killed":false}}}"#,
+        )
+        .unwrap();
+        let ev_revive = scanner.poll(&dir, now + RECENT_MS + 62_000);
+        assert!(ev_revive.iter().any(|e| matches!(e, EventKind::AgentSeen { id, .. } if id == "team:abc12345:worker-a")));
+        assert!(ev_revive.iter().any(|e| matches!(e, EventKind::State { id, .. } if id == "team:abc12345:worker-a")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

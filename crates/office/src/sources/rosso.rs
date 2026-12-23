@@ -3,7 +3,7 @@
 use office_core::model::{Alert, AlertLevel, AutoJob, ReportKind, WaveCall, WaveState};
 use office_core::{config::Config, paths, Event, EventKind, SourceKind};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -13,6 +13,7 @@ const POLL_EVERY: Duration = Duration::from_secs(2);
 const TRAY_EVERY: Duration = Duration::from_secs(5);
 const MAX_JOB_AGE: Duration = Duration::from_secs(2 * 3600);
 const MAX_BODY_CHARS: usize = 16_000;
+const MAX_LINE_CHUNK: usize = 4 << 20;
 
 /// `$OFFICE_ROSSO_DIR`, else `~/.claude/run/rosso`.
 pub fn rosso_dir() -> PathBuf {
@@ -31,18 +32,20 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
         let mut last_waves: BTreeMap<String, WaveState> = BTreeMap::new();
         let mut last_auto_jobs: Vec<AutoJob> = Vec::new();
         let mut seen_auto_docs: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+        let mut wave_cache = WaveCache::default();
+        let mut auto_cache: HashMap<PathBuf, (FileSig, AutoJob)> = HashMap::new();
         let mut auto_initial = true;
         loop {
             let mut evs = poll(&dir, &mut tails, initial);
             if last_trays.is_none_or(|t| t.elapsed() >= TRAY_EVERY) {
                 last_trays = Some(std::time::Instant::now());
                 evs.extend(scan_in_trays(&dir).into_iter().map(|(slug, count)| EventKind::InTray { slug, count }));
-                let waves = scan_waves(&dir, paths::now_ms());
+                let waves = scan_waves_cached(&dir, paths::now_ms(), &mut wave_cache);
                 if waves != last_waves {
                     last_waves = waves.clone();
                     evs.push(EventKind::Waves(waves));
                 }
-                let auto_jobs = scan_auto_jobs(&dir);
+                let auto_jobs = scan_auto_jobs_cached(&dir, &mut auto_cache);
                 evs.extend(auto_doc_events(&dir, &auto_jobs, &mut seen_auto_docs, auto_initial));
                 auto_initial = false;
                 if auto_jobs != last_auto_jobs {
@@ -65,6 +68,8 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
 #[derive(Default)]
 pub struct Tails {
     offsets: HashMap<PathBuf, u64>,
+    skip_until_nl: HashSet<PathBuf>,
+    missed_polls: HashMap<PathBuf, u8>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,35 +82,55 @@ enum FileKind {
 /// the `initial` scan start at their end (no history replay); files that appear later start at 0.
 pub fn poll(dir: &Path, tails: &mut Tails, initial: bool) -> Vec<EventKind> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return out };
-    for e in rd.flatten() {
-        let jd = e.path();
-        if !jd.is_dir() {
-            continue;
-        }
-        let fresh = std::fs::metadata(jd.join("job.json"))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .map(|age| age <= MAX_JOB_AGE)
-            .unwrap_or(false);
-        if !fresh {
-            continue;
-        }
-        let job = e.file_name().to_string_lossy().into_owned();
-        if !valid_job_name(&job) {
-            continue;
-        }
-        for (name, fk) in [("logbook.jsonl", FileKind::Logbook), ("mailroom.jsonl", FileKind::Mailroom)] {
-            let path = jd.join(name);
-            for line in new_lines(&path, tails, initial) {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                if let Some(k) = line_event(dir, &job, fk, &v) {
-                    out.push(k);
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let jd = e.path();
+            if !jd.is_dir() {
+                continue;
+            }
+            let fresh = std::fs::metadata(jd.join("job.json"))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .map(|age| age <= MAX_JOB_AGE)
+                .unwrap_or(false);
+            if !fresh {
+                continue;
+            }
+            let job = e.file_name().to_string_lossy().into_owned();
+            if !valid_job_name(&job) {
+                continue;
+            }
+            for (name, fk) in [("logbook.jsonl", FileKind::Logbook), ("mailroom.jsonl", FileKind::Mailroom)] {
+                let path = jd.join(name);
+                seen_paths.insert(path.clone());
+                tails.missed_polls.remove(&path);
+                for line in new_lines(&path, tails, initial, &mut out) {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    if let Some(k) = line_event(dir, &job, fk, &v) {
+                        out.push(k);
+                    }
                 }
             }
         }
     }
+    let tracked: Vec<PathBuf> = tails.offsets.keys().cloned().collect();
+    for p in tracked {
+        if seen_paths.contains(&p) {
+            tails.missed_polls.remove(&p);
+            continue;
+        }
+        let dir_gone = !p.parent().is_some_and(|d| d.exists());
+        let missed = tails.missed_polls.entry(p.clone()).and_modify(|c| *c = c.saturating_add(1)).or_insert(1);
+        if dir_gone || *missed >= 5 {
+            tails.offsets.remove(&p);
+            tails.skip_until_nl.remove(&p);
+            tails.missed_polls.remove(&p);
+        }
+    }
+    tails.skip_until_nl.retain(|p| tails.offsets.contains_key(p));
+    tails.missed_polls.retain(|p, _| tails.offsets.contains_key(p));
     out
 }
 
@@ -238,32 +263,94 @@ fn clean_verdict(v: Option<&str>) -> Option<String> {
     }
 }
 
+type FileSig = (u64, u64);
+
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let meta = std::fs::metadata(path).ok()?;
+    let m = meta.modified().ok()?;
+    Some((mtime_ms(m), meta.len()))
+}
+
+#[derive(Default)]
+struct WaveCacheEntry {
+    state_sigs: Vec<(PathBuf, FileSig)>,
+    job_sig: Option<FileSig>,
+    sibling_sig: Option<FileSig>,
+    has_relays: bool,
+    wave: WaveState,
+}
+
+#[derive(Default)]
+struct WaveCache {
+    jobs: HashMap<PathBuf, WaveCacheEntry>,
+}
+
 /// Scan active ROSSO job directories under `dir` and return the freshest wave snapshot per job.
 pub fn scan_waves(dir: &Path, now_ms: u64) -> BTreeMap<String, WaveState> {
+    scan_waves_cached(dir, now_ms, &mut WaveCache::default())
+}
+
+fn scan_waves_cached(dir: &Path, now_ms: u64, cache: &mut WaveCache) -> BTreeMap<String, WaveState> {
     let mut out = BTreeMap::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    let mut seen_jobs: HashSet<PathBuf> = HashSet::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        cache.jobs.clear();
+        return out;
+    };
     for e in rd.flatten().take(256) {
         let jd = e.path();
         if !jd.is_dir() {
             continue;
         }
         let job_json_path = jd.join("job.json");
-        let job_fresh = std::fs::metadata(&job_json_path).and_then(|m| m.modified()).ok().is_some_and(is_fresh_time);
+        let job_meta = std::fs::metadata(&job_json_path).ok();
+        let job_mtime = job_meta.as_ref().and_then(|m| m.modified().ok());
+        let job_fresh = job_mtime.is_some_and(is_fresh_time);
+        let job_sig = job_meta.and_then(|m| job_mtime.map(|mt| (mtime_ms(mt), m.len())));
         let runs_dir = jd.join("runs");
         let Ok(runs_rd) = std::fs::read_dir(&runs_dir) else { continue };
 
         let mut any_state_fresh = false;
-        let mut best: Option<(u64, u64, String, Value)> = None;
+        let mut state_files: Vec<(PathBuf, String, SystemTime, u64)> = Vec::new();
         for re in runs_rd.flatten().take(256) {
             let fname = re.file_name().to_string_lossy().into_owned();
             let Some(plan) = fname.strip_suffix(".state.json").filter(|p| !p.is_empty()) else {
                 continue;
             };
-            let Ok(mtime) = std::fs::metadata(re.path()).and_then(|m| m.modified()) else { continue };
+            let Ok(meta) = std::fs::metadata(re.path()) else { continue };
+            let Ok(mtime) = meta.modified() else { continue };
             if is_fresh_time(mtime) {
                 any_state_fresh = true;
             }
-            let Some(state_val) = read_json_bounded(&re.path()) else { continue };
+            state_files.push((re.path(), plan.to_string(), mtime, meta.len()));
+        }
+
+        if !(job_fresh || any_state_fresh) {
+            continue;
+        }
+        seen_jobs.insert(jd.clone());
+        let job = e.file_name().to_string_lossy().into_owned();
+        let mut state_sigs: Vec<(PathBuf, FileSig)> = state_files
+            .iter()
+            .map(|(p, _, mt, len)| (p.clone(), (mtime_ms(*mt), *len)))
+            .collect();
+        state_sigs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if let Some(cached) = cache.jobs.get(&jd) {
+            let sibling_sig = file_sig(&runs_dir.join(format!("{}.json", cached.wave.plan)));
+            if !cached.has_relays
+                && cached.job_sig == job_sig
+                && cached.sibling_sig == sibling_sig
+                && cached.state_sigs == state_sigs
+            {
+                out.insert(job, cached.wave.clone());
+                continue;
+            }
+        }
+
+        let mut best: Option<(u64, u64, String, Value)> = None;
+        for (path, plan, mtime, _) in state_files {
+            let Some(state_val) = read_json_bounded(&path) else { continue };
             let fm_ms = mtime_ms(mtime);
             let updated_ms = state_val
                 .get("updated")
@@ -271,14 +358,16 @@ pub fn scan_waves(dir: &Path, now_ms: u64) -> BTreeMap<String, WaveState> {
                 .unwrap_or(fm_ms);
             let replace = best.as_ref().is_none_or(|(bu, bf, _, _)| (updated_ms, fm_ms) > (*bu, *bf));
             if replace {
-                best = Some((updated_ms, fm_ms, plan.to_string(), state_val));
+                best = Some((updated_ms, fm_ms, plan, state_val));
             }
         }
 
-        if !(job_fresh || any_state_fresh) {
-            continue;
-        }
         let Some((updated_ms, _, plan, state_val)) = best else { continue };
+        let has_relays = state_val
+            .get("relay")
+            .and_then(Value::as_object)
+            .is_some_and(|r| !r.is_empty());
+        let sibling_sig = file_sig(&runs_dir.join(format!("{plan}.json")));
 
         let mut calls = Vec::new();
         let done_obj = state_val.get("done").and_then(Value::as_object);
@@ -336,20 +425,28 @@ pub fn scan_waves(dir: &Path, now_ms: u64) -> BTreeMap<String, WaveState> {
         calls.sort_by(|a, b| b.relay.cmp(&a.relay).then_with(|| a.title.cmp(&b.title)));
         calls.truncate(16);
 
-        let job = e.file_name().to_string_lossy().into_owned();
-        out.insert(
-            job.clone(),
-            WaveState {
-                job,
-                plan,
-                updated_ms,
-                done,
-                relay_inflight,
-                pending,
-                calls,
+        let wave = WaveState {
+            job: job.clone(),
+            plan,
+            updated_ms,
+            done,
+            relay_inflight,
+            pending,
+            calls,
+        };
+        cache.jobs.insert(
+            jd,
+            WaveCacheEntry {
+                state_sigs,
+                job_sig,
+                sibling_sig,
+                has_relays,
+                wave: wave.clone(),
             },
         );
+        out.insert(job, wave);
     }
+    cache.jobs.retain(|jd, _| seen_jobs.contains(jd));
     out
 }
 
@@ -366,14 +463,31 @@ fn read_doc_bounded(path: &Path) -> Option<String> {
 
 /// Scan `<rosso_dir>/<job>/auto.json` for `rosso-auto` autonomous pipeline snapshots.
 pub fn scan_auto_jobs(rosso_dir: &Path) -> Vec<AutoJob> {
+    scan_auto_jobs_cached(rosso_dir, &mut HashMap::new())
+}
+
+fn scan_auto_jobs_cached(rosso_dir: &Path, cache: &mut HashMap<PathBuf, (FileSig, AutoJob)>) -> Vec<AutoJob> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(rosso_dir) else { return out };
+    let mut seen_jobs: HashSet<PathBuf> = HashSet::new();
+    let Ok(rd) = std::fs::read_dir(rosso_dir) else {
+        cache.clear();
+        return out;
+    };
     for e in rd.flatten().take(256) {
         let jd = e.path();
         if !jd.is_dir() {
             continue;
         }
-        let Some(v) = read_json_bounded(&jd.join("auto.json")) else { continue };
+        let auto_path = jd.join("auto.json");
+        let Some(sig) = file_sig(&auto_path) else { continue };
+        seen_jobs.insert(jd.clone());
+        if let Some((cached_sig, cached_job)) = cache.get(&jd) {
+            if *cached_sig == sig {
+                out.push(cached_job.clone());
+                continue;
+            }
+        }
+        let Some(v) = read_json_bounded(&auto_path) else { continue };
         let dir_name = e.file_name().to_string_lossy().into_owned();
         let job = s(&v, "job").unwrap_or(&dir_name).to_string();
         if !valid_job_name(&job) {
@@ -383,7 +497,7 @@ pub fn scan_auto_jobs(rosso_dir: &Path) -> Vec<AutoJob> {
             .get("startedAt")
             .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(parse_iso_ms)))
             .unwrap_or(0);
-        out.push(AutoJob {
+        let auto_job = AutoJob {
             job,
             task: s(&v, "task").unwrap_or("").to_string(),
             flow: s(&v, "flow").unwrap_or("").to_string(),
@@ -403,8 +517,11 @@ pub fn scan_auto_jobs(rosso_dir: &Path) -> Vec<AutoJob> {
             report_path: s(&v, "reportPath").map(str::to_string),
             needs_path: s(&v, "needsPath").map(str::to_string),
             last_error: s(&v, "lastError").map(str::to_string),
-        });
+        };
+        cache.insert(jd, (sig, auto_job.clone()));
+        out.push(auto_job);
     }
+    cache.retain(|jd, _| seen_jobs.contains(jd));
     out.sort_by(|a, b| {
         (b.status == "running")
             .cmp(&(a.status == "running"))
@@ -543,7 +660,7 @@ pub fn auto_doc_events(
     out
 }
 
-fn new_lines(path: &Path, tails: &mut Tails, initial: bool) -> Vec<String> {
+fn new_lines(path: &Path, tails: &mut Tails, initial: bool, alerts: &mut Vec<EventKind>) -> Vec<String> {
     let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = match tails.offsets.get(path) {
@@ -552,16 +669,52 @@ fn new_lines(path: &Path, tails: &mut Tails, initial: bool) -> Vec<String> {
             return Vec::new();
         }
         None => 0,
-        Some(&o) if o > len => 0,
+        Some(&o) if o > len => {
+            tails.skip_until_nl.remove(path);
+            0
+        }
         Some(&o) => o,
     };
-    if f.seek(SeekFrom::Start(start)).is_err() {
+    if start >= len || f.seek(SeekFrom::Start(start)).is_err() {
         return Vec::new();
     }
     let mut buf = Vec::new();
-    let _ = f.take(4 << 20).read_to_end(&mut buf);
+    let _ = f.take(MAX_LINE_CHUNK as u64).read_to_end(&mut buf);
+    if buf.is_empty() {
+        return Vec::new();
+    }
+    if tails.skip_until_nl.contains(path) {
+        let Some(first_nl) = buf.iter().position(|b| *b == b'\n') else {
+            tails.offsets.insert(path.to_path_buf(), start + buf.len() as u64);
+            return Vec::new();
+        };
+        tails.skip_until_nl.remove(path);
+        let rest = &buf[first_nl + 1..];
+        let used_rest = rest.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+        tails.offsets.insert(path.to_path_buf(), start + (first_nl + 1 + used_rest) as u64);
+        return String::from_utf8_lossy(&rest[..used_rest])
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+    }
     // only complete lines; leave a partial tail for the next scan
     let used = buf.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    if used == 0 && buf.len() >= MAX_LINE_CHUNK {
+        tails.skip_until_nl.insert(path.to_path_buf());
+        tails.offsets.insert(path.to_path_buf(), start + buf.len() as u64);
+        alerts.push(EventKind::Alert(Alert {
+            at_ms: paths::now_ms(),
+            level: AlertLevel::Warn,
+            agent: None,
+            code: "rosso_oversized_line".into(),
+            message: format!(
+                "rosso skipped oversized line (>= 4 MiB) in {}",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("jsonl")
+            ),
+        }));
+        return Vec::new();
+    }
     tails.offsets.insert(path.to_path_buf(), start + used as u64);
     String::from_utf8_lossy(&buf[..used]).lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
 }
@@ -1019,6 +1172,116 @@ mod tests {
         let mut seen = HashMap::new();
         let evs = auto_doc_events(&d, &jobs, &mut seen, false);
         assert!(evs.iter().any(|e| matches!(e, EventKind::QueueTickets(m) if m.contains_key("rosso-auto:q-job"))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn oversized_line_emits_warn_and_skips_until_newline() {
+        let d = tmp("rosso_bigline");
+        let job = d.join("j1");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("job.json"), "{}").unwrap();
+        let lb = job.join("logbook.jsonl");
+        {
+            let mut f = std::fs::File::create(&lb).unwrap();
+            let big = vec![b'x'; MAX_LINE_CHUNK + 128];
+            f.write_all(&big).unwrap();
+            f.write_all(b"\n{\"from\":\"Inspector\",\"to\":[\"CEO\"],\"type\":\"Report\"}\n").unwrap();
+        }
+
+        let mut t = Tails::default();
+        let evs1 = poll(&d, &mut t, false);
+        assert!(evs1.iter().any(|e| matches!(e, EventKind::Alert(Alert { level: AlertLevel::Warn, code, .. }) if code == "rosso_oversized_line")));
+        assert!(t.skip_until_nl.contains(&lb));
+
+        let evs2 = poll(&d, &mut t, false);
+        assert!(!t.skip_until_nl.contains(&lb));
+        assert!(evs2.iter().any(|e| matches!(e, EventKind::RossoMail { from_title, .. } if from_title == "Inspector")));
+        assert!(poll(&d, &mut t, false).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn transient_job_json_absence_preserves_offset_and_prunes_after_five_misses() {
+        let d = tmp("rosso_transient");
+        let job = d.join("j1");
+        std::fs::create_dir_all(&job).unwrap();
+        let jj = job.join("job.json");
+        std::fs::write(&jj, "{}").unwrap();
+        let lb = job.join("logbook.jsonl");
+        std::fs::write(&lb, "{\"from\":\"Old\",\"to\":[\"CEO\"],\"type\":\"Memo\"}\n").unwrap();
+
+        let mut t = Tails::default();
+        assert!(poll(&d, &mut t, true).is_empty());
+        assert!(t.offsets.contains_key(&lb));
+
+        // Transiently remove job.json for 4 polls: offset must be retained.
+        std::fs::remove_file(&jj).unwrap();
+        for expected_miss in 1..=4 {
+            assert!(poll(&d, &mut t, false).is_empty());
+            assert_eq!(t.missed_polls.get(&lb).copied(), Some(expected_miss));
+            assert!(t.offsets.contains_key(&lb));
+        }
+
+        // Restore job.json and append a new line: resumes without replaying "Old".
+        std::fs::write(&jj, "{}").unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&lb).unwrap();
+        writeln!(f, "{{\"from\":\"New\",\"to\":[\"CEO\"],\"type\":\"Memo\"}}").unwrap();
+        let evs = poll(&d, &mut t, false);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], EventKind::RossoMail { from_title, .. } if from_title == "New"));
+        assert!(!t.missed_polls.contains_key(&lb));
+
+        // Remove job.json for 5 missed polls: offsets, skip_until_nl, missed_polls are pruned together.
+        t.skip_until_nl.insert(lb.clone());
+        std::fs::remove_file(&jj).unwrap();
+        for _ in 0..5 {
+            let _ = poll(&d, &mut t, false);
+        }
+        assert!(!t.offsets.contains_key(&lb));
+        assert!(!t.skip_until_nl.contains(&lb));
+        assert!(!t.missed_polls.contains_key(&lb));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn wave_and_auto_scan_cache_hit() {
+        let d = tmp("rosso_cache");
+        let j = d.join("job-cache");
+        std::fs::create_dir_all(j.join("runs")).unwrap();
+        std::fs::write(j.join("job.json"), "{}").unwrap();
+        let state_p = j.join("runs/p1.state.json");
+        let valid_state = r#"{"updated":"2026-11-25T15:10:00Z","done":{"Tech":{"status":"OK"}}}"#;
+        std::fs::write(&state_p, valid_state).unwrap();
+        let state_mtime = std::fs::metadata(&state_p).unwrap().modified().unwrap();
+
+        let auto_p = j.join("auto.json");
+        let valid_auto = r#"{"job":"job-cache","task":"Cache test","status":"running"}"#;
+        std::fs::write(&auto_p, valid_auto).unwrap();
+        let auto_mtime = std::fs::metadata(&auto_p).unwrap().modified().unwrap();
+
+        let now_ms = parse_iso_ms("2026-11-25T15:11:00Z").unwrap();
+        let mut wave_cache = WaveCache::default();
+        let mut auto_cache = HashMap::new();
+        let w1 = scan_waves_cached(&d, now_ms, &mut wave_cache);
+        let a1 = scan_auto_jobs_cached(&d, &mut auto_cache);
+        assert_eq!(w1.len(), 1);
+        assert_eq!(a1.len(), 1);
+
+        // Overwrite with invalid JSON of the exact same byte length & restore mtime:
+        // cached scans must hit and return the cached snapshots without re-parsing.
+        let bad_state = "!".repeat(valid_state.len());
+        std::fs::write(&state_p, bad_state).unwrap();
+        std::fs::File::options().write(true).open(&state_p).unwrap().set_modified(state_mtime).unwrap();
+
+        let bad_auto = "!".repeat(valid_auto.len());
+        std::fs::write(&auto_p, bad_auto).unwrap();
+        std::fs::File::options().write(true).open(&auto_p).unwrap().set_modified(auto_mtime).unwrap();
+
+        let w2 = scan_waves_cached(&d, now_ms, &mut wave_cache);
+        let a2 = scan_auto_jobs_cached(&d, &mut auto_cache);
+        assert_eq!(w2, w1);
+        assert_eq!(a2, a1);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
