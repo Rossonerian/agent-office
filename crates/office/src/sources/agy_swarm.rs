@@ -14,6 +14,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
 const RECENT_MS: u64 = 15 * 60 * 1000;
+const HEARTBEAT_MS: u64 = 30_000;
 const BOARD_TAIL_LINES: usize = 20;
 const MAX_REPORT_BYTES: usize = 16 * 1024;
 
@@ -184,7 +185,7 @@ fn bounded_read(path: &Path) -> Option<String> {
 
 #[derive(Clone)]
 struct ConvSnapshot {
-    sig: (u64, u64),
+    sig: [Option<(u64, u64)>; 4],
     swarm_meta: SwarmMeta,
     members_file: MembersFile,
     plan_file: PlanFile,
@@ -209,15 +210,23 @@ pub struct SwarmScanner {
     artifact_mtime: HashMap<PathBuf, u64>,
     conv_cache: HashMap<String, ConvSnapshot>,
     agent_snapshots: HashMap<String, AgentSnapshot>,
+    agent_last_emit: HashMap<String, u64>,
     initialized: bool,
 }
 
 impl SwarmScanner {
-    fn emit_agent_delta(&mut self, id: &str, snap: AgentSnapshot, out: &mut Vec<EventKind>) {
+    fn emit_agent_delta(&mut self, id: &str, snap: AgentSnapshot, now_ms: u64, out: &mut Vec<EventKind>) {
+        let heartbeat_due = self
+            .agent_last_emit
+            .get(id)
+            .is_none_or(|&last| now_ms.saturating_sub(last) >= HEARTBEAT_MS);
         let prev = self.agent_snapshots.get(id);
-        if prev.is_none_or(|p| {
+        let seen_changed = prev.is_none_or(|p| {
             p.label != snap.label || p.parent != snap.parent || p.role != snap.role || p.model != snap.model
-        }) {
+        });
+        let state_changed = prev.is_none_or(|p| p.state != snap.state || p.activity != snap.activity);
+
+        if seen_changed || heartbeat_due {
             out.push(EventKind::AgentSeen {
                 id: id.to_string(),
                 kind: AgentKind::Agy,
@@ -231,12 +240,15 @@ impl SwarmScanner {
                 resume_id: None,
             });
         }
-        if prev.is_none_or(|p| p.state != snap.state || p.activity != snap.activity) {
+        if state_changed || heartbeat_due {
             out.push(EventKind::State {
                 id: id.to_string(),
                 state: snap.state,
                 activity: snap.activity.clone(),
             });
+        }
+        if seen_changed || state_changed || heartbeat_due {
+            self.agent_last_emit.insert(id.to_string(), now_ms);
         }
         self.agent_snapshots.insert(id.to_string(), snap);
     }
@@ -283,8 +295,7 @@ impl SwarmScanner {
 
             let metas = [m_meta, s_meta, p_meta, b_meta];
             let updated_ms = metas.iter().flatten().map(|(mt, _)| *mt).max().unwrap_or(0);
-            let total_len = metas.iter().flatten().map(|(_, len)| *len).sum::<u64>();
-            let sig = (updated_ms, total_len);
+            let sig = metas;
 
             let (swarm_meta, members_file, plan_file, board_entries) =
                 if let Some(cached) = self.conv_cache.get(&conv_id).filter(|c| c.sig == sig) {
@@ -457,6 +468,7 @@ impl SwarmScanner {
                         state: coord_state,
                         activity: Some(coord_activity),
                     },
+                    now_ms,
                     &mut out,
                 );
                 now_active.insert(coord_id.clone());
@@ -490,6 +502,7 @@ impl SwarmScanner {
                             state: wstate,
                             activity: Some(wactivity),
                         },
+                        now_ms,
                         &mut out,
                     );
                     now_active.insert(wid);
@@ -557,6 +570,7 @@ impl SwarmScanner {
         gone.sort();
         for id in gone {
             self.agent_snapshots.remove(&id);
+            self.agent_last_emit.remove(&id);
             out.push(EventKind::Gone { id });
         }
         self.active_agents = now_active;
@@ -888,6 +902,93 @@ mod tests {
         let ev_revive = scanner.poll(&dir, now + RECENT_MS + 62_000);
         assert!(ev_revive.iter().any(|e| matches!(e, EventKind::AgentSeen { id, .. } if id == "team:abc12345:worker-a")));
         assert!(ev_revive.iter().any(|e| matches!(e, EventKind::State { id, .. } if id == "team:abc12345:worker-a")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_agent_reemits_heartbeat_after_30s_and_not_before() {
+        let dir = std::env::temp_dir().join(format!("office-agy-swarm-hb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _conv = write_fixture(&dir, "abc12345-0000-0000-0000-000000000000");
+
+        let mut scanner = SwarmScanner::default();
+        let now = paths::now_ms();
+        assert!(!scanner.poll(&dir, now).is_empty());
+
+        // Before HEARTBEAT_MS (30 s), unchanged agents must not be re-emitted.
+        assert!(scanner.poll(&dir, now + 2_000).is_empty());
+        assert!(scanner.poll(&dir, now + HEARTBEAT_MS - 1).is_empty());
+
+        // At HEARTBEAT_MS, AgentSeen and State are re-emitted for each live agent.
+        let hb = scanner.poll(&dir, now + HEARTBEAT_MS);
+        for id in ["team:abc12345", "team:abc12345:worker-a"] {
+            assert!(
+                hb.iter().any(|e| matches!(e, EventKind::AgentSeen { id: eid, .. } if eid == id)),
+                "expected AgentSeen heartbeat for {id}: {hb:?}"
+            );
+            assert!(
+                hb.iter().any(|e| matches!(e, EventKind::State { id: eid, .. } if eid == id)),
+                "expected State heartbeat for {id}: {hb:?}"
+            );
+        }
+
+        // Next poll shortly after heartbeat is silent again.
+        assert!(scanner.poll(&dir, now + HEARTBEAT_MS + 2_000).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conv_snapshot_sig_detects_equal_sum_swap() {
+        let dir = std::env::temp_dir().join(format!("office-agy-swarm-sig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let conv = dir.join("abc12345-0000-0000-0000-000000000000");
+        let swarm = conv.join(".system_generated").join("swarm");
+        fs::create_dir_all(&swarm).unwrap();
+
+        let members_path = swarm.join("members.json");
+        let plan_path = swarm.join("plan.json");
+        let swarm_path = swarm.join("swarm.json");
+
+        fs::write(&swarm_path, r#"{"backend":"local"}"#).unwrap();
+        let m1 = r#"{"title":"T","members":{"coordinator":{"role":"coordinator","wake_mode":"mentions","killed":false}}}"#;
+        let p1 = r#"{"goal":{"title":"A","line":"L"}}"#;
+        fs::write(&members_path, m1).unwrap();
+        fs::write(&plan_path, p1).unwrap();
+
+        // Keep max mtime identical across polls by anchoring swarm.json mtime in the future
+        // and restoring members.json/plan.json mtimes after the equal-sum edit.
+        let t_base = std::time::SystemTime::now() - Duration::from_secs(10);
+        let t_max = t_base + Duration::from_secs(5);
+        for (p, t) in [(&members_path, t_base), (&plan_path, t_base), (&swarm_path, t_max)] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        }
+
+        let mut scanner = SwarmScanner::default();
+        let now = paths::now_ms();
+        let ev1 = scanner.poll(&dir, now);
+        assert!(ev1.iter().any(|e| matches!(e, EventKind::TeamSync(_))));
+
+        // Swap 1 byte from members.json ("mentions" -> "working", -1) to plan.json ("A" -> "AB", +1)
+        // so sum(len) and max(mtime) are unchanged.
+        let m2 = r#"{"title":"T","members":{"coordinator":{"role":"coordinator","wake_mode":"working","killed":false}}}"#;
+        let p2 = r#"{"goal":{"title":"AB","line":"L"}}"#;
+        assert_eq!(m1.len() + p1.len(), m2.len() + p2.len());
+        fs::write(&members_path, m2).unwrap();
+        fs::write(&plan_path, p2).unwrap();
+        for p in [&members_path, &plan_path] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(t_base).unwrap();
+        }
+
+        let ev2 = scanner.poll(&dir, now + 2_000);
+        let teams = ev2
+            .iter()
+            .find_map(|e| match e {
+                EventKind::TeamSync(t) => Some(t),
+                _ => None,
+            })
+            .expect("equal-sum swap must invalidate ConvSnapshot cache");
+        assert_eq!(teams[0].goal_title.as_deref(), Some("AB"));
+        assert!(ev2.iter().any(|e| matches!(e, EventKind::State { id, state: AgentState::Thinking, .. } if id == "team:abc12345")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 const POLL_EVERY: Duration = Duration::from_secs(3);
 const MAX_FILES: usize = 256;
+const HEARTBEAT_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMeta {
@@ -247,24 +248,33 @@ struct PollCache {
     last_meta: HashMap<String, (u32, Option<String>, String)>,
     last_rss: HashMap<String, u32>,
     last_nonlive_ep: HashMap<String, String>,
+    last_emit_ms: HashMap<String, u64>,
 }
 
 fn poll_step(
     metas: Vec<SessionMeta>,
     ps_text: &str,
+    now_ms: u64,
     cache: &mut PollCache,
     tx: &Sender<Event>,
 ) -> bool {
     let rss = rss_by_pid(ps_text);
     let cmds = parse_ps_commands(ps_text);
     let pids = assign_pids(&metas, &cmds, &rss);
+    let mut current_ids = HashSet::with_capacity(metas.len());
     for (meta, pid) in metas.into_iter().zip(pids) {
         let id = format!("cc:{}", meta.id);
+        current_ids.insert(id.clone());
         if pid > 1 && rss.contains_key(&pid) {
             let rss_mb = rss[&pid];
             cache.last_nonlive_ep.remove(&id);
             let meta_key = (pid, meta.cwd.clone(), meta.entrypoint.clone());
-            if cache.last_meta.get(&id) != Some(&meta_key) {
+            let heartbeat_due = cache
+                .last_emit_ms
+                .get(&id)
+                .is_none_or(|&last| now_ms.saturating_sub(last) >= HEARTBEAT_MS);
+            let meta_changed = cache.last_meta.get(&id) != Some(&meta_key);
+            if meta_changed || heartbeat_due {
                 if tx
                     .send(Event::now(
                         SourceKind::ClaudeHook,
@@ -285,7 +295,8 @@ fn poll_step(
                 {
                     return false;
                 }
-                if !meta.entrypoint.is_empty()
+                if meta_changed
+                    && !meta.entrypoint.is_empty()
                     && tx
                         .send(Event::now(
                             SourceKind::ClaudeHook,
@@ -300,7 +311,8 @@ fn poll_step(
                 }
                 cache.last_meta.insert(id.clone(), meta_key);
             }
-            if cache.last_rss.get(&id).copied() != Some(rss_mb) {
+            let rss_changed = cache.last_rss.get(&id).copied() != Some(rss_mb);
+            if rss_changed {
                 if tx
                     .send(Event::now(
                         SourceKind::ClaudeHook,
@@ -311,6 +323,9 @@ fn poll_step(
                     return false;
                 }
                 cache.last_rss.insert(id.clone(), rss_mb);
+            }
+            if meta_changed || rss_changed || heartbeat_due {
+                cache.last_emit_ms.insert(id.clone(), now_ms);
             }
             cache.seen_live.insert(id, pid);
         } else if pid == 0
@@ -344,6 +359,7 @@ fn poll_step(
         cache.last_meta.remove(&id);
         cache.last_rss.remove(&id);
         cache.last_nonlive_ep.remove(&id);
+        cache.last_emit_ms.remove(&id);
         if tx
             .send(Event::now(SourceKind::ClaudeHook, EventKind::Gone { id }))
             .is_err()
@@ -351,6 +367,9 @@ fn poll_step(
             return false;
         }
     }
+    cache
+        .last_nonlive_ep
+        .retain(|id, _| current_ids.contains(id) || cache.seen_live.contains_key(id));
     true
 }
 
@@ -369,7 +388,7 @@ pub fn spawn(_cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
                 if let Ok(out) = ps_out {
                     if out.status.success() {
                         let ps_text = String::from_utf8_lossy(&out.stdout);
-                        if !poll_step(metas, &ps_text, &mut cache, &tx) {
+                        if !poll_step(metas, &ps_text, paths::now_ms(), &mut cache, &tx) {
                             return;
                         }
                     }
@@ -551,7 +570,7 @@ mod tests {
             cwd: Some("/p/repo".into()),
         };
         let ps1 = "  500     1  2048 /opt/homebrew/bin/claude --cwd /p/repo\n";
-        assert!(poll_step(vec![meta.clone()], ps1, &mut cache, &tx));
+        assert!(poll_step(vec![meta.clone()], ps1, 1_000, &mut cache, &tx));
         let evs1: Vec<_> = rx.try_iter().map(|e| e.kind).collect();
         assert_eq!(evs1.len(), 3);
         assert!(matches!(evs1[0], EventKind::AgentSeen { .. }));
@@ -559,18 +578,18 @@ mod tests {
         assert!(matches!(evs1[2], EventKind::Resources { rss_mb: 2, .. }));
 
         // Identical poll emits nothing
-        assert!(poll_step(vec![meta.clone()], ps1, &mut cache, &tx));
+        assert!(poll_step(vec![meta.clone()], ps1, 4_000, &mut cache, &tx));
         assert_eq!(rx.try_iter().count(), 0);
 
         // RSS-only delta emits only Resources
         let ps2 = "  500     1  4096 /opt/homebrew/bin/claude --cwd /p/repo\n";
-        assert!(poll_step(vec![meta], ps2, &mut cache, &tx));
+        assert!(poll_step(vec![meta], ps2, 7_000, &mut cache, &tx));
         let evs2: Vec<_> = rx.try_iter().map(|e| e.kind).collect();
         assert_eq!(evs2.len(), 1);
         assert!(matches!(evs2[0], EventKind::Resources { rss_mb: 4, .. }));
 
         // Process gone emits Gone and clears all caches
-        assert!(poll_step(vec![], "", &mut cache, &tx));
+        assert!(poll_step(vec![], "", 10_000, &mut cache, &tx));
         let evs3: Vec<_> = rx.try_iter().map(|e| e.kind).collect();
         assert_eq!(evs3.len(), 1);
         assert!(matches!(&evs3[0], EventKind::Gone { id } if id == "cc:s1"));
@@ -578,5 +597,62 @@ mod tests {
         assert!(cache.last_meta.is_empty());
         assert!(cache.last_rss.is_empty());
         assert!(cache.last_nonlive_ep.is_empty());
+        assert!(cache.last_emit_ms.is_empty());
+    }
+
+    #[test]
+    fn poll_step_reemits_live_session_heartbeat_after_30s_and_not_before() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = PollCache::default();
+        let meta = SessionMeta {
+            id: "s-hb".into(),
+            pid: 501,
+            entrypoint: "cli".into(),
+            cwd: Some("/p/repo".into()),
+        };
+        let ps = "  501     1  2048 /opt/homebrew/bin/claude --cwd /p/repo\n";
+        let t0 = 10_000;
+        assert!(poll_step(vec![meta.clone()], ps, t0, &mut cache, &tx));
+        assert_eq!(rx.try_iter().count(), 3);
+
+        // Before 30 s, unchanged session is silent.
+        assert!(poll_step(vec![meta.clone()], ps, t0 + 3_000, &mut cache, &tx));
+        assert!(poll_step(vec![meta.clone()], ps, t0 + HEARTBEAT_MS - 1, &mut cache, &tx));
+        assert_eq!(rx.try_iter().count(), 0);
+
+        // At 30 s, AgentSeen heartbeat is re-emitted.
+        assert!(poll_step(vec![meta.clone()], ps, t0 + HEARTBEAT_MS, &mut cache, &tx));
+        let evs: Vec<_> = rx.try_iter().map(|e| e.kind).collect();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], EventKind::AgentSeen { id, .. } if id == "cc:s-hb"));
+
+        // Silent again right after heartbeat.
+        assert!(poll_step(vec![meta], ps, t0 + HEARTBEAT_MS + 3_000, &mut cache, &tx));
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn poll_step_prunes_nonlive_entrypoint_when_session_disappears() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = PollCache::default();
+        let dead = SessionMeta {
+            id: "s-dead".into(),
+            pid: 0,
+            entrypoint: "cli".into(),
+            cwd: None,
+        };
+        assert!(poll_step(vec![dead.clone()], "", 1_000, &mut cache, &tx));
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(cache.last_nonlive_ep.get("cc:s-dead").map(String::as_str), Some("cli"));
+
+        // Session disappears without ever going live -> pruned from last_nonlive_ep.
+        assert!(poll_step(vec![], "", 4_000, &mut cache, &tx));
+        assert!(cache.last_nonlive_ep.is_empty());
+
+        // If it reappears later, Entrypoint is emitted again.
+        assert!(poll_step(vec![dead], "", 7_000, &mut cache, &tx));
+        let evs: Vec<_> = rx.try_iter().map(|e| e.kind).collect();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], EventKind::Entrypoint { id, entrypoint } if id == "cc:s-dead" && entrypoint == "cli"));
     }
 }

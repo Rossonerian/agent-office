@@ -70,6 +70,7 @@ pub struct Tails {
     offsets: HashMap<PathBuf, u64>,
     skip_until_nl: HashSet<PathBuf>,
     missed_polls: HashMap<PathBuf, u8>,
+    pruned: HashSet<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -127,7 +128,13 @@ pub fn poll(dir: &Path, tails: &mut Tails, initial: bool) -> Vec<EventKind> {
             tails.offsets.remove(&p);
             tails.skip_until_nl.remove(&p);
             tails.missed_polls.remove(&p);
+            if !dir_gone {
+                tails.pruned.insert(p);
+            }
         }
+    }
+    if tails.pruned.len() > 512 {
+        tails.pruned.retain(|p| p.exists());
     }
     tails.skip_until_nl.retain(|p| tails.offsets.contains_key(p));
     tails.missed_polls.retain(|p, _| tails.offsets.contains_key(p));
@@ -664,7 +671,7 @@ fn new_lines(path: &Path, tails: &mut Tails, initial: bool, alerts: &mut Vec<Eve
     let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = match tails.offsets.get(path) {
-        None if initial => {
+        None if initial || tails.pruned.remove(path) => {
             tails.offsets.insert(path.to_path_buf(), len);
             return Vec::new();
         }
@@ -1241,6 +1248,41 @@ mod tests {
         assert!(!t.offsets.contains_key(&lb));
         assert!(!t.skip_until_nl.contains(&lb));
         assert!(!t.missed_polls.contains_key(&lb));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pruned_job_reappearing_starts_at_eof_without_replay() {
+        let d = tmp("rosso_pruned_reappear");
+        let job = d.join("j1");
+        std::fs::create_dir_all(&job).unwrap();
+        let jj = job.join("job.json");
+        std::fs::write(&jj, "{}").unwrap();
+        let lb = job.join("logbook.jsonl");
+        std::fs::write(&lb, "{\"from\":\"Old\",\"to\":[\"CEO\"],\"type\":\"Memo\"}\n").unwrap();
+
+        let mut t = Tails::default();
+        assert!(poll(&d, &mut t, true).is_empty());
+
+        // Miss 5 polls -> offset is pruned.
+        std::fs::remove_file(&jj).unwrap();
+        for _ in 0..5 {
+            assert!(poll(&d, &mut t, false).is_empty());
+        }
+        assert!(!t.offsets.contains_key(&lb));
+        assert!(t.pruned.contains(&lb));
+
+        // job.json comes back -> starts at current EOF, no history replay.
+        std::fs::write(&jj, "{}").unwrap();
+        assert!(poll(&d, &mut t, false).is_empty());
+        assert!(!t.pruned.contains(&lb));
+
+        // Subsequent new line is tailed normally.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&lb).unwrap();
+        writeln!(f, "{{\"from\":\"After\",\"to\":[\"CEO\"],\"type\":\"Memo\"}}").unwrap();
+        let evs = poll(&d, &mut t, false);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], EventKind::RossoMail { from_title, .. } if from_title == "After"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
