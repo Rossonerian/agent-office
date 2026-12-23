@@ -103,7 +103,7 @@ fn read_board_tail(path: &Path) -> Vec<BoardEntry> {
         return Vec::new();
     }
     let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
+    if (&mut f).take(256 * 1024).read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
     let slice = if seek_start > 0 {
