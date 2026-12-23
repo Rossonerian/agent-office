@@ -686,6 +686,7 @@ struct ReapItem {
 struct ReapState {
     items: Vec<ReapItem>,
     running: bool,
+    generation: u64,
 }
 
 static REAPER: std::sync::OnceLock<std::sync::Mutex<ReapState>> = std::sync::OnceLock::new();
@@ -697,16 +698,19 @@ fn lock_reaper() -> std::sync::MutexGuard<'static, ReapState> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-struct ReaperGuard;
+struct ReaperGuard(u64);
 
 impl Drop for ReaperGuard {
     fn drop(&mut self) {
-        lock_reaper().running = false;
+        let mut st = lock_reaper();
+        if st.generation == self.0 {
+            st.running = false;
+        }
     }
 }
 
-fn reaper_loop() {
-    let _guard = ReaperGuard;
+fn reaper_loop(generation: u64) {
+    let _guard = ReaperGuard(generation);
     loop {
         let mut to_kill = Vec::new();
         {
@@ -740,19 +744,31 @@ fn reaper_loop() {
     }
 }
 
-fn reap_item(item: ReapItem) {
+fn reap_item_with_spawn<F>(item: ReapItem, spawn: F)
+where
+    F: FnOnce(u64) -> std::io::Result<std::thread::JoinHandle<()>>,
+{
     let mut st = lock_reaper();
     st.items.push(item);
     if !st.running {
+        st.generation = st.generation.wrapping_add(1);
+        let generation = st.generation;
         st.running = true;
-        if std::thread::Builder::new()
-            .name("office-reaper".into())
-            .spawn(reaper_loop)
-            .is_err()
-        {
+        if spawn(generation).is_err() {
+            let popped = st.items.pop();
             st.running = false;
+            drop(st);
+            drop(popped);
         }
     }
+}
+
+fn reap_item(item: ReapItem) {
+    reap_item_with_spawn(item, |generation| {
+        std::thread::Builder::new()
+            .name("office-reaper".into())
+            .spawn(move || reaper_loop(generation))
+    });
 }
 
 fn reap(child: std::process::Child) {
@@ -1038,11 +1054,12 @@ mod tests {
         assert!(cancel_agy(1).is_err());
         assert!(cancel_agy(0).is_err());
     }
+    static REAPER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn notify_guard_and_lazy_reaper_manage_lifecycle() {
         use std::sync::atomic::Ordering;
-        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = REAPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         // NotifyGuard coalesces concurrent acquisitions and releases on Drop
         let g1 = NotifyGuard::try_acquire().expect("first guard");
@@ -1084,5 +1101,76 @@ mod tests {
         }
         assert!(!NOTIFY_IN_FLIGHT.load(Ordering::Acquire), "NOTIFY_IN_FLIGHT must clear after kill");
         assert!(!lock_reaper().running, "reaper must exit when items are empty");
+    }
+
+    #[test]
+    fn reaper_guard_only_clears_matching_generation() {
+        let _lock = REAPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = lock_reaper();
+            st.generation = 1;
+            st.running = true;
+        }
+        let g1 = ReaperGuard(1);
+        {
+            let mut st = lock_reaper();
+            st.generation = 2;
+            st.running = true;
+        }
+        drop(g1);
+        assert!(
+            lock_reaper().running,
+            "stale ReaperGuard must not clear running for newer generation"
+        );
+        let g2 = ReaperGuard(2);
+        drop(g2);
+        assert!(
+            !lock_reaper().running,
+            "current ReaperGuard must clear running"
+        );
+    }
+
+    #[test]
+    fn reap_item_spawn_failure_drops_item_and_resets_running() {
+        use std::sync::atomic::Ordering;
+        let _lock = REAPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = lock_reaper();
+            st.items.clear();
+            st.running = false;
+        }
+        let guard = NotifyGuard::try_acquire().expect("first guard");
+        #[cfg(unix)]
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        reap_item_with_spawn(
+            ReapItem {
+                child,
+                notify_guard: Some(guard),
+                kill_after: None,
+            },
+            |_| Err(std::io::Error::other("spawn failed")),
+        );
+
+        assert!(
+            !NOTIFY_IN_FLIGHT.load(Ordering::Acquire),
+            "NOTIFY_IN_FLIGHT must clear when reaper spawn fails"
+        );
+        let st = lock_reaper();
+        assert!(!st.running, "running must reset when reaper spawn fails");
+        assert!(st.items.is_empty(), "item must be removed when reaper spawn fails");
     }
 }
