@@ -651,9 +651,115 @@ pub fn prune_agy_brain(agy_route_bin: &str) -> anyhow::Result<String> {
     Ok("pruning old agy brain dirs…".into())
 }
 
-fn reap(mut child: std::process::Child) {
-    std::thread::spawn(move || {
-        let _ = child.wait();
+static NOTIFY_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct NotifyGuard;
+
+impl NotifyGuard {
+    fn try_acquire() -> Option<Self> {
+        NOTIFY_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for NotifyGuard {
+    fn drop(&mut self) {
+        NOTIFY_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct ReapItem {
+    child: std::process::Child,
+    #[allow(dead_code)]
+    notify_guard: Option<NotifyGuard>,
+    kill_after: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+struct ReapState {
+    items: Vec<ReapItem>,
+    running: bool,
+}
+
+static REAPER: std::sync::OnceLock<std::sync::Mutex<ReapState>> = std::sync::OnceLock::new();
+
+fn lock_reaper() -> std::sync::MutexGuard<'static, ReapState> {
+    REAPER
+        .get_or_init(|| std::sync::Mutex::new(ReapState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct ReaperGuard;
+
+impl Drop for ReaperGuard {
+    fn drop(&mut self) {
+        lock_reaper().running = false;
+    }
+}
+
+fn reaper_loop() {
+    let _guard = ReaperGuard;
+    loop {
+        let mut to_kill = Vec::new();
+        {
+            let mut st = lock_reaper();
+            let now = std::time::Instant::now();
+            let mut i = 0;
+            while i < st.items.len() {
+                match st.items[i].child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        st.items.swap_remove(i);
+                    }
+                    Ok(None) => {
+                        if matches!(st.items[i].kill_after, Some(dl) if now >= dl) {
+                            to_kill.push(st.items.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            if st.items.is_empty() && to_kill.is_empty() {
+                st.running = false;
+                return;
+            }
+        }
+        for mut item in to_kill {
+            let _ = item.child.kill();
+            let _ = item.child.wait();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn reap_item(item: ReapItem) {
+    let mut st = lock_reaper();
+    st.items.push(item);
+    if !st.running {
+        st.running = true;
+        if std::thread::Builder::new()
+            .name("office-reaper".into())
+            .spawn(reaper_loop)
+            .is_err()
+        {
+            st.running = false;
+        }
+    }
+}
+
+fn reap(child: std::process::Child) {
+    reap_item(ReapItem {
+        child,
+        notify_guard: None,
+        kill_after: None,
     });
 }
 
@@ -686,14 +792,18 @@ fn encode_utf16le_base64(s: &str) -> String {
     base64_simd::STANDARD.encode_to_string(&bytes)
 }
 
-#[cfg(windows)]
-static NOTIFY_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Desktop notification (macOS via `osascript` argv, Linux via `notify-send --`,
-/// Windows via single-in-flight hidden PowerShell Toast). Must not block.
+/// Windows via hidden PowerShell Toast). Must not block; rapid alerts while a notification
+/// process is already in flight are dropped rather than queued.
 pub fn notify(title: &str, body: &str) {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     #[cfg(target_os = "macos")]
     {
+        let Some(guard) = NotifyGuard::try_acquire() else {
+            return;
+        };
         if let Ok(child) = Command::new("osascript")
             .args([
                 "-e",
@@ -711,11 +821,18 @@ pub fn notify(title: &str, body: &str) {
             .stderr(Stdio::null())
             .spawn()
         {
-            reap(child);
+            reap_item(ReapItem {
+                child,
+                notify_guard: Some(guard),
+                kill_after: Some(std::time::Instant::now() + NOTIFY_TIMEOUT),
+            });
         }
     }
     #[cfg(target_os = "linux")]
     {
+        let Some(guard) = NotifyGuard::try_acquire() else {
+            return;
+        };
         if let Ok(child) = Command::new("notify-send")
             .args(["--", title, body])
             .stdin(Stdio::null())
@@ -723,21 +840,21 @@ pub fn notify(title: &str, body: &str) {
             .stderr(Stdio::null())
             .spawn()
         {
-            reap(child);
+            reap_item(ReapItem {
+                child,
+                notify_guard: Some(guard),
+                kill_after: Some(std::time::Instant::now() + NOTIFY_TIMEOUT),
+            });
         }
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use std::sync::atomic::Ordering;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        if NOTIFY_IN_FLIGHT
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(guard) = NotifyGuard::try_acquire() else {
             return;
-        }
+        };
         let xml_title = xml_escape(title);
         let xml_body = xml_escape(body);
         let ps = format!(
@@ -748,32 +865,27 @@ pub fn notify(title: &str, body: &str) {
              [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('agent-office').Show($toast)"
         );
         let encoded = encode_utf16le_base64(&ps);
-        std::thread::spawn(move || {
-            struct Guard;
-            impl Drop for Guard {
-                fn drop(&mut self) {
-                    NOTIFY_IN_FLIGHT.store(false, Ordering::Release);
-                }
-            }
-            let _guard = Guard;
-            if let Ok(mut child) = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-EncodedCommand",
-                    &encoded,
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let _ = child.wait();
-            }
-        });
+        if let Ok(child) = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            reap_item(ReapItem {
+                child,
+                notify_guard: Some(guard),
+                kill_after: Some(std::time::Instant::now() + NOTIFY_TIMEOUT),
+            });
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -925,5 +1037,52 @@ mod tests {
     fn cancel_refuses_init() {
         assert!(cancel_agy(1).is_err());
         assert!(cancel_agy(0).is_err());
+    }
+    #[test]
+    fn notify_guard_and_lazy_reaper_manage_lifecycle() {
+        use std::sync::atomic::Ordering;
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // NotifyGuard coalesces concurrent acquisitions and releases on Drop
+        let g1 = NotifyGuard::try_acquire().expect("first guard");
+        assert!(NotifyGuard::try_acquire().is_none(), "second guard must be coalesced");
+        drop(g1);
+        assert!(!NOTIFY_IN_FLIGHT.load(Ordering::Acquire));
+
+        // Lazy reaper reaps a hung child after kill_after and releases NotifyGuard
+        let guard = NotifyGuard::try_acquire().expect("reaper guard");
+        #[cfg(unix)]
+        let child = Command::new("sleep")
+            .arg("10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 10 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        reap_item(ReapItem {
+            child,
+            notify_guard: Some(guard),
+            kill_after: Some(std::time::Instant::now() + std::time::Duration::from_millis(80)),
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !NOTIFY_IN_FLIGHT.load(Ordering::Acquire) && !lock_reaper().running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!NOTIFY_IN_FLIGHT.load(Ordering::Acquire), "NOTIFY_IN_FLIGHT must clear after kill");
+        assert!(!lock_reaper().running, "reaper must exit when items are empty");
     }
 }
