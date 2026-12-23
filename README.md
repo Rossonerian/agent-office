@@ -47,11 +47,13 @@ brew install Rossonerian/tap/office_mode
 
 | Method | Platform | Command |
 |---|---|---|
-| **Scoop** | Windows | `scoop install https://raw.githubusercontent.com/Rossonerian/agent-office/main/packaging/scoop/office_mode.json` |
+| **Scoop** | Windows | `scoop install https://github.com/Rossonerian/agent-office/releases/latest/download/office_mode.json` |
 | **Shell (User)** | macOS & Linux | `curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh \| sh` |
 | **Shell (System)** | macOS & Linux | `curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh \| sudo sh` |
 | **PowerShell** | Windows | `irm https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.ps1 \| iex` |
 | **Cargo (Source)** | All | `cargo install --path crates/office-hook && cargo install --path crates/office && cargo install --path crates/office-desktop` |
+
+> **Note:** Existing Scoop installs from the old raw-`main` URL do not auto-migrate (standalone URL installs re-fetch their original URL); migrate with `scoop uninstall office_mode && scoop install https://github.com/Rossonerian/agent-office/releases/latest/download/office_mode.json`.
 
 <details>
 <summary>What gets installed (binaries & desktop bundles)</summary>
