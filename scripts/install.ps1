@@ -330,11 +330,11 @@ try {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $Segments = @()
     if ($UserPath) {
-        $Segments = $UserPath -split ";" | Where-Object { $_ }
+        $Segments = @($UserPath -split ";" | Where-Object { $_ })
     }
     $NormInstallDir = $InstallDir.TrimEnd('\', '/')
-    if (($Segments | Where-Object { $_.TrimEnd('\', '/') -ie $NormInstallDir }).Count -eq 0) {
-        $NewPath = ($Segments + $InstallDir) -join ";"
+    if (@($Segments | Where-Object { $_.TrimEnd('\', '/') -ie $NormInstallDir }).Count -eq 0) {
+        $NewPath = (@($Segments) + @($InstallDir)) -join ";"
         [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
         $env:PATH = "$InstallDir;$env:PATH"
         Write-Host "Added $InstallDir to User PATH."

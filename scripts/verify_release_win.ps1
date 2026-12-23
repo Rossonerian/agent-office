@@ -164,7 +164,7 @@ server.serve_forever()
 "@ | Set-Content -LiteralPath $ServerScript -Encoding UTF8
 
     Write-Host "==> Starting loopback HTTP server"
-    $ServerProc = Start-Process -FilePath $PythonExe -ArgumentList @($ServerScript, $BundlePath, $ScoopWorkDir, $PortFile) -PassThru -WindowStyle Hidden
+    $ServerProc = Start-Process -FilePath $PythonExe -ArgumentList (@($ServerScript, $BundlePath, $ScoopWorkDir, $PortFile) | ForEach-Object { '"' + $_ + '"' }) -PassThru -WindowStyle Hidden
 
     $Ticks = 0
     while (-not (Test-Path -LiteralPath $PortFile) -or [string]::IsNullOrWhiteSpace((Get-Content -LiteralPath $PortFile -Raw -ErrorAction SilentlyContinue))) {
@@ -288,8 +288,15 @@ server.serve_forever()
         }
     }
 
+    # Scoop is third-party code: run it with strict mode off (this script's StrictMode would otherwise apply inside it).
+    function Invoke-Scoop {
+        Set-StrictMode -Off
+        $global:LASTEXITCODE = 0
+        & $ScoopRunner @args
+    }
+
     try {
-        & $ScoopRunner install "$BaseUrl/latest/office_mode.json"
+        Invoke-Scoop install "$BaseUrl/latest/office_mode.json"
         if ($LASTEXITCODE -ne 0) {
             throw "scoop install failed with exit code $LASTEXITCODE"
         }
@@ -307,7 +314,7 @@ server.serve_forever()
         Assert-Exact -Actual ((& office_mode --version).Trim()) -Expected "office $Ver" -Label "Scoop office_mode --version"
     }
     finally {
-        & $ScoopRunner uninstall office_mode
+        Invoke-Scoop uninstall office_mode
         if ($LASTEXITCODE -ne 0) {
             throw "scoop uninstall office_mode failed with exit code $LASTEXITCODE"
         }

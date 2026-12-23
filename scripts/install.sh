@@ -400,6 +400,8 @@ if [ "$OS" = "Linux" ]; then
         fi
         INSTALLED_DESKTOP="${APPS_DIR}/office-desktop.desktop"
     fi
+elif [ "$OS" = "Darwin" ] && [ -d "${UNPACK_DIR}/Agent Office.app" ] && [ -n "$PREFIX" ] && [ -z "$APPS_DIR_OVERRIDE" ]; then
+    echo "Skipped Agent Office.app: --prefix installs leave the app out unless --apps-dir <dir> is given."
 elif [ "$OS" = "Darwin" ] && [ -d "${UNPACK_DIR}/Agent Office.app" ]; then
     refuse_symlink_path "$MAC_APPS_DIR"
     mkdir -p "$MAC_APPS_DIR"
