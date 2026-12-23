@@ -85,6 +85,13 @@ struct DesktopApp {
     prev_states: HashMap<AgentId, AgentState>,
     last_inbox_id: u64,
     last_alert_ms: u64,
+    canvas_dirty: bool,
+    last_compose_ms: u64,
+    last_vp: (u32, u32),
+    last_logical_size: (u32, u32),
+    last_backdrop: [u8; 4],
+    last_selected: Option<AgentId>,
+    cached_overlay: Option<office_core::model::Scene>,
 }
 
 impl DesktopApp {
@@ -171,6 +178,13 @@ impl DesktopApp {
             prev_states: HashMap::new(),
             last_inbox_id: 0,
             last_alert_ms: now_ms,
+            canvas_dirty: true,
+            last_compose_ms: 0,
+            last_vp: (0, 0),
+            last_logical_size: (0, 0),
+            last_backdrop: [0, 0, 0, 255],
+            last_selected: None,
+            cached_overlay: None,
         }
     }
 
@@ -240,7 +254,9 @@ impl DesktopApp {
                     needs_you_hit = Some(format!("{}: {}", a.label, a.activity));
                 }
             }
-            self.prev_states = scene.agents.iter().map(|(k, v)| (k.clone(), v.state)).collect();
+            self.prev_states.clear();
+            self.prev_states
+                .extend(scene.agents.iter().map(|(k, v)| (k.clone(), v.state)));
 
             let mut newest_boss: Option<(u64, String, String)> = None;
             for r in &scene.reports {
@@ -575,22 +591,51 @@ impl eframe::App for DesktopApp {
         }
 
         if scene_changed {
+            self.canvas_dirty = true;
             self.observe_scene_events(now_ms);
             if self.state.whiteboard.sync_from_scene(self.reducer.scene()) {
                 self.renderer.set_whiteboard(&self.state.whiteboard);
             }
         }
 
-        // 3. Compose 1× logical pixel-art frame & upload with TextureOptions::NEAREST (per C4: no compose skipping).
+        // 3. Compose 1× logical pixel-art frame & upload with TextureOptions::NEAREST (C4: skip UI-only repaints; always compose on dirty/resize/selection/tick).
         let ppp = ctx.pixels_per_point().max(1.0);
         let vp_w = (self.last_avail_points.0 * ppp).round().max(64.0) as u32;
         let vp_h = (self.last_avail_points.1 * ppp).round().max(64.0) as u32;
 
-        let overlay_scene =
-            merge_demo_overlay(self.reducer.scene(), self.state.demo, self.state.demo_fixture, now_ms);
-        let active_scene = overlay_scene.as_ref().unwrap_or_else(|| self.reducer.scene());
+        let pre_scene = if self.state.demo {
+            self.cached_overlay.as_ref().unwrap_or_else(|| self.reducer.scene())
+        } else {
+            self.reducer.scene()
+        };
+        let pre_frame_ms = compute_repaint_interval_ms(
+            pre_scene,
+            self.is_walking,
+            self.state.reduced_motion,
+            self.fps,
+        );
+        let need_compose = should_compose_frame(&ComposeGateInput {
+            canvas_dirty: self.canvas_dirty,
+            has_texture: self.texture.is_some(),
+            vp: (vp_w, vp_h),
+            last_vp: self.last_vp,
+            selected: self.state.selected_agent.as_ref(),
+            last_selected: self.last_selected.as_ref(),
+            now_ms,
+            last_compose_ms: self.last_compose_ms,
+            frame_ms: pre_frame_ms,
+        });
 
-        let (logical_size, backdrop) = {
+        let active_scene = resolve_cached_overlay(
+            self.reducer.scene(),
+            self.state.demo,
+            self.state.demo_fixture,
+            now_ms,
+            need_compose,
+            &mut self.cached_overlay,
+        );
+
+        let (logical_size, backdrop) = if need_compose {
             let lf = self
                 .renderer
                 .compose_logical(active_scene, self.state.selected_agent.as_ref(), vp_w, vp_h, now_ms);
@@ -604,10 +649,19 @@ impl eframe::App for DesktopApp {
                     self.texture = Some(ctx.load_texture("office_canvas", color_img, pixel_texture_options()));
                 }
             }
+            self.last_logical_size = (lw, lh);
+            self.last_backdrop = lf.backdrop;
+            self.last_vp = (vp_w, vp_h);
+            self.last_selected = self.state.selected_agent.clone();
+            self.last_compose_ms = now_ms;
+            self.canvas_dirty = false;
             ((lw, lh), lf.backdrop)
+        } else {
+            (self.last_logical_size, self.last_backdrop)
         };
 
         // 4. Draw UI & collect interactions.
+        let prev_fixture = self.state.demo_fixture;
         let vf = self.texture.as_ref().map(|tex| ViewportFrame {
             texture: tex,
             logical_size,
@@ -616,6 +670,16 @@ impl eframe::App for DesktopApp {
         let (actions, vp_out) = draw_desktop_ui(ctx, &mut self.state, active_scene, vf, now_ms);
         if vp_out.avail_points.0 > 1.0 && vp_out.avail_points.1 > 1.0 {
             self.last_avail_points = vp_out.avail_points;
+            let new_vp_w = (self.last_avail_points.0 * ppp).round().max(64.0) as u32;
+            let new_vp_h = (self.last_avail_points.1 * ppp).round().max(64.0) as u32;
+            if (new_vp_w, new_vp_h) != self.last_vp {
+                self.canvas_dirty = true;
+                ctx.request_repaint();
+            }
+        }
+        if self.state.demo_fixture != prev_fixture {
+            self.canvas_dirty = true;
+            ctx.request_repaint();
         }
 
         // 5. Hover & click hit-testing against pixel-art renderer.
@@ -627,15 +691,22 @@ impl eframe::App for DesktopApp {
         if hovered_id != self.state.hovered_id {
             self.state.hovered_id = hovered_id.clone();
             self.renderer.set_hover(hovered_id);
+            self.canvas_dirty = true;
+            ctx.request_repaint();
         }
 
         if let Some((lx, ly)) = vp_out.click_logical {
             let (fx, fy) = logical_to_hit_coords((lx, ly), ox, oy, scale);
             let hit = self.renderer.hit_test(fx, fy);
+            let prev_selected = self.state.selected_agent.clone();
             self.state.handle_viewport_hit(hit);
+            if self.state.selected_agent != prev_selected {
+                self.canvas_dirty = true;
+                ctx.request_repaint();
+            }
         }
 
-        // 7 (computed before actions run, since `active_scene` borrows self). Repaint throttling: <=150ms when idle, slower when reduced_motion is enabled (C4).
+        // 7 (computed before actions run, since `active_scene` borrows self). Repaint throttling: <=150ms when idle, slower when reduced_motion is enabled (C4: UI-only repaints reuse cached frame without skipping visual ticks).
         let frame_ms = compute_repaint_interval_ms(
             active_scene,
             self.is_walking,
@@ -644,8 +715,14 @@ impl eframe::App for DesktopApp {
         );
 
         // 6. Execute UI-triggered control/asset/config actions.
+        let mut any_visual_action = false;
         for action in actions {
+            any_visual_action |= action_dirties_canvas(&action);
             self.execute_action(action, now_ms);
+        }
+        if any_visual_action {
+            self.canvas_dirty = true;
+            ctx.request_repaint();
         }
         ctx.request_repaint_after(Duration::from_millis(frame_ms));
     }
@@ -653,6 +730,58 @@ impl eframe::App for DesktopApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         drop_sock_guard();
     }
+}
+
+struct ComposeGateInput<'a> {
+    canvas_dirty: bool,
+    has_texture: bool,
+    vp: (u32, u32),
+    last_vp: (u32, u32),
+    selected: Option<&'a AgentId>,
+    last_selected: Option<&'a AgentId>,
+    now_ms: u64,
+    last_compose_ms: u64,
+    frame_ms: u64,
+}
+
+fn should_compose_frame(input: &ComposeGateInput<'_>) -> bool {
+    input.canvas_dirty
+        || !input.has_texture
+        || input.vp != input.last_vp
+        || input.selected != input.last_selected
+        || input.now_ms.saturating_sub(input.last_compose_ms) >= input.frame_ms
+}
+
+fn action_dirties_canvas(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::ApplyHiddenAgents
+            | UiAction::ApplyShow
+            | UiAction::ApplyThemeMix
+            | UiAction::ReloadThemes
+            | UiAction::ApplyCeo
+            | UiAction::SyncWhiteboardToRenderer
+            | UiAction::ToggleDemo
+            | UiAction::ToggleReducedMotion(_)
+    )
+}
+
+fn resolve_cached_overlay<'a>(
+    live_scene: &'a office_core::model::Scene,
+    demo_on: bool,
+    fixture: stress::DemoFixtureMode,
+    now_ms: u64,
+    need_compose: bool,
+    cached_overlay: &'a mut Option<office_core::model::Scene>,
+) -> &'a office_core::model::Scene {
+    if !demo_on {
+        *cached_overlay = None;
+        return live_scene;
+    }
+    if need_compose || cached_overlay.is_none() {
+        *cached_overlay = merge_demo_overlay(live_scene, true, fixture, now_ms);
+    }
+    cached_overlay.as_ref().unwrap_or(live_scene)
 }
 
 fn merge_demo_overlay(
@@ -818,5 +947,170 @@ mod tests {
 
         let rm_ms = compute_repaint_interval_ms(&idle_scene, false, true, 30);
         assert!(rm_ms > idle_ms, "reduced_motion ({rm_ms}ms) should be slower than idle ({idle_ms}ms)");
+    }
+
+    #[test]
+    fn compose_gating_skips_ui_only_and_triggers_on_visual_changes() {
+        let sel_a: AgentId = "agent-a".into();
+        let sel_b: AgentId = "agent-b".into();
+        let vp = (900, 660);
+        let frame_ms = 150;
+
+        // Clean UI-only repaint within frame_ms: skip compose.
+        assert!(!should_compose_frame(&ComposeGateInput {
+            canvas_dirty: false,
+            has_texture: true,
+            vp,
+            last_vp: vp,
+            selected: Some(&sel_a),
+            last_selected: Some(&sel_a),
+            now_ms: 10_050,
+            last_compose_ms: 10_000,
+            frame_ms,
+        }));
+
+        // canvas_dirty (scene_changed, hover/click, demo_fixture, visual UiAction) -> compose.
+        assert!(should_compose_frame(&ComposeGateInput {
+            canvas_dirty: true,
+            has_texture: true,
+            vp,
+            last_vp: vp,
+            selected: Some(&sel_a),
+            last_selected: Some(&sel_a),
+            now_ms: 10_050,
+            last_compose_ms: 10_000,
+            frame_ms,
+        }));
+
+        // Missing texture -> compose.
+        assert!(should_compose_frame(&ComposeGateInput {
+            canvas_dirty: false,
+            has_texture: false,
+            vp,
+            last_vp: vp,
+            selected: Some(&sel_a),
+            last_selected: Some(&sel_a),
+            now_ms: 10_050,
+            last_compose_ms: 10_000,
+            frame_ms,
+        }));
+
+        // Viewport / ppp change -> compose.
+        assert!(should_compose_frame(&ComposeGateInput {
+            canvas_dirty: false,
+            has_texture: true,
+            vp: (1800, 1320),
+            last_vp: vp,
+            selected: Some(&sel_a),
+            last_selected: Some(&sel_a),
+            now_ms: 10_050,
+            last_compose_ms: 10_000,
+            frame_ms,
+        }));
+
+        // Selection change -> compose.
+        assert!(should_compose_frame(&ComposeGateInput {
+            canvas_dirty: false,
+            has_texture: true,
+            vp,
+            last_vp: vp,
+            selected: Some(&sel_b),
+            last_selected: Some(&sel_a),
+            now_ms: 10_050,
+            last_compose_ms: 10_000,
+            frame_ms,
+        }));
+        assert!(should_compose_frame(&ComposeGateInput {
+            canvas_dirty: false,
+            has_texture: true,
+            vp,
+            last_vp: vp,
+            selected: None,
+            last_selected: Some(&sel_a),
+            now_ms: 10_050,
+            last_compose_ms: 10_000,
+            frame_ms,
+        }));
+
+        // Animation tick elapsed -> compose.
+        assert!(should_compose_frame(&ComposeGateInput {
+            canvas_dirty: false,
+            has_texture: true,
+            vp,
+            last_vp: vp,
+            selected: Some(&sel_a),
+            last_selected: Some(&sel_a),
+            now_ms: 10_150,
+            last_compose_ms: 10_000,
+            frame_ms,
+        }));
+    }
+
+    #[test]
+    fn cached_overlay_reuses_cloned_scene_on_ui_only_repaints() {
+        let live = office_core::model::Scene::default();
+        let mut cached_overlay = None;
+
+        // First compose builds the cached overlay at now_ms = 10_000.
+        let active = resolve_cached_overlay(
+            &live,
+            true,
+            stress::DemoFixtureMode::Normal,
+            10_000,
+            true,
+            &mut cached_overlay,
+        );
+        assert_eq!(active.now_ms, 10_000);
+        assert!(cached_overlay.is_some());
+
+        // UI-only repaint (need_compose = false) reuses cached_overlay without re-cloning.
+        let active = resolve_cached_overlay(
+            &live,
+            true,
+            stress::DemoFixtureMode::Normal,
+            10_050,
+            false,
+            &mut cached_overlay,
+        );
+        assert_eq!(active.now_ms, 10_000);
+
+        // Next compose tick refreshes cached_overlay.
+        let active = resolve_cached_overlay(
+            &live,
+            true,
+            stress::DemoFixtureMode::Normal,
+            10_200,
+            true,
+            &mut cached_overlay,
+        );
+        assert_eq!(active.now_ms, 10_200);
+
+        // Disabling demo clears cached_overlay and returns live scene.
+        let active = resolve_cached_overlay(
+            &live,
+            false,
+            stress::DemoFixtureMode::Normal,
+            10_250,
+            true,
+            &mut cached_overlay,
+        );
+        assert_eq!(active.agents.len(), 0);
+        assert!(cached_overlay.is_none());
+    }
+
+    #[test]
+    fn visual_ui_actions_dirty_canvas_and_non_visual_do_not() {
+        assert!(action_dirties_canvas(&UiAction::ApplyHiddenAgents));
+        assert!(action_dirties_canvas(&UiAction::ApplyShow));
+        assert!(action_dirties_canvas(&UiAction::ApplyThemeMix));
+        assert!(action_dirties_canvas(&UiAction::ReloadThemes));
+        assert!(action_dirties_canvas(&UiAction::ApplyCeo));
+        assert!(action_dirties_canvas(&UiAction::SyncWhiteboardToRenderer));
+        assert!(action_dirties_canvas(&UiAction::ToggleDemo));
+        assert!(action_dirties_canvas(&UiAction::ToggleReducedMotion(true)));
+
+        assert!(!action_dirties_canvas(&UiAction::ToggleSound(true)));
+        assert!(!action_dirties_canvas(&UiAction::ToggleNotifications(false)));
+        assert!(!action_dirties_canvas(&UiAction::RefreshOutfits));
     }
 }
