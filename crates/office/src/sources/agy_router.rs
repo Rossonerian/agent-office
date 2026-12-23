@@ -70,7 +70,7 @@ pub fn spawn(cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
         let (cfg_c, route, tx, shared) = (cfg.clone(), cfg.agy_route.clone(), tx.clone(), shared.clone());
         let projects_dir = paths::claude_dir().join("projects");
         std::thread::Builder::new().name("agy-dry-run".into()).spawn(move || {
-            let mut cost_cache: HashMap<PathBuf, (std::time::SystemTime, u64, f64)> = HashMap::new();
+            let mut cost_cache = TranscriptCostCache::default();
             loop {
                 if Path::new(&route).exists() {
                     if let Some(text) = run_dry(&route) {
@@ -907,13 +907,20 @@ fn build_credits_status(
     cfg: &Config,
     projects_dir: &Path,
     shared: &Arc<Mutex<Shared>>,
-    cost_cache: &mut HashMap<PathBuf, (std::time::SystemTime, u64, f64)>,
+    cost_cache: &mut TranscriptCostCache,
 ) -> CreditsStatus {
     let (quota_exhausted, quota_note, reset_hint) = shared
         .lock()
         .map(|s| (s.quota_exhausted, s.quota_note.clone(), s.reset_hint.clone()))
         .unwrap_or_default();
-    let today_cost_usd = today_transcript_cost(cfg, projects_dir, cost_cache);
+    if cost_cache
+        .last_scan
+        .is_none_or(|t| t.elapsed() >= CREDITS_REFRESH_EVERY)
+    {
+        cost_cache.last_total = cost_cache.refresh(cfg, projects_dir);
+        cost_cache.last_scan = Some(Instant::now());
+    }
+    let today_cost_usd = cost_cache.last_total;
     let extra_label = cfg.credits.provider_cmd.as_deref().and_then(run_provider_cmd);
     CreditsStatus {
         today_cost_usd,
@@ -981,10 +988,99 @@ fn today_start_system_time() -> std::time::SystemTime {
             let mut tm: libc::tm = unsafe { std::mem::zeroed() };
             unsafe { libc::localtime_r(&secs, &mut tm) };
             let elapsed_today = (tm.tm_hour as u64) * 3600 + (tm.tm_min as u64) * 60 + (tm.tm_sec as u64);
-            return now.checked_sub(Duration::from_secs(elapsed_today)).unwrap_or(now);
+            let day_start_secs = d.as_secs().saturating_sub(elapsed_today);
+            return std::time::UNIX_EPOCH + Duration::from_secs(day_start_secs);
         }
     }
     now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
+}
+
+const MAX_SEEN_KEYS: usize = 16_384;
+const CREDITS_REFRESH_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct FileCostState {
+    offset: u64,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    total: f64,
+    seen: HashMap<String, (u64, u64, u64, u64)>,
+}
+
+#[derive(Default)]
+struct TranscriptCostCache {
+    day_cutoff: Option<std::time::SystemTime>,
+    files: HashMap<PathBuf, FileCostState>,
+    last_scan: Option<Instant>,
+    last_total: f64,
+}
+
+impl TranscriptCostCache {
+    fn refresh(&mut self, cfg: &Config, projects_dir: &Path) -> f64 {
+        self.refresh_with_cutoff(cfg, projects_dir, today_start_system_time())
+    }
+
+    fn refresh_with_cutoff(
+        &mut self,
+        cfg: &Config,
+        projects_dir: &Path,
+        cutoff: std::time::SystemTime,
+    ) -> f64 {
+        let day_changed = match (
+            self.day_cutoff,
+            cutoff.duration_since(std::time::UNIX_EPOCH).ok(),
+        ) {
+            (Some(prev), Some(cur_d)) => prev
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .is_none_or(|prev_d| prev_d.as_secs() != cur_d.as_secs()),
+            _ => true,
+        };
+        if day_changed {
+            self.files.clear();
+            self.day_cutoff = Some(cutoff);
+        }
+
+        let mut files = Vec::new();
+        collect_recent_jsonl(projects_dir, 0, cutoff, &mut files);
+        let live_paths: HashSet<PathBuf> = files.iter().map(|(p, _, _)| p.clone()).collect();
+        self.files.retain(|p, _| live_paths.contains(p));
+
+        let mut sum = 0.0;
+        for (p, mtime, len) in files {
+            let entry = self.files.entry(p.clone()).or_default();
+            if entry.mtime == Some(mtime) && entry.len == len {
+                sum += entry.total;
+                continue;
+            }
+            if entry.mtime.is_none() || len < entry.offset {
+                entry.offset = 0;
+                entry.total = 0.0;
+                entry.seen.clear();
+            }
+            if let Ok(mut f) = std::fs::File::open(&p) {
+                if entry.offset > 0 && f.seek(SeekFrom::Start(entry.offset)).is_err() {
+                    entry.offset = 0;
+                    entry.total = 0.0;
+                    entry.seen.clear();
+                }
+                let budget = (16u64 << 20).saturating_sub(entry.offset);
+                let mut reader = std::io::BufReader::new(f.take(budget));
+                let read_bytes = accumulate_transcript_cost(
+                    &mut reader,
+                    &mut entry.seen,
+                    &mut entry.total,
+                    cfg,
+                    true,
+                );
+                entry.offset += read_bytes;
+                entry.len = len;
+                entry.mtime = Some(mtime);
+            }
+            sum += entry.total;
+        }
+        sum
+    }
 }
 
 fn collect_recent_jsonl(dir: &Path, depth: u32, cutoff: std::time::SystemTime, out: &mut Vec<(PathBuf, std::time::SystemTime, u64)>) {
@@ -1004,13 +1100,29 @@ fn collect_recent_jsonl(dir: &Path, depth: u32, cutoff: std::time::SystemTime, o
     }
 }
 
-fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
-    let Ok(f) = std::fs::File::open(path) else { return 0.0 };
-    let reader = std::io::BufReader::new(f.take(16 << 20));
-    let mut seen: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
-    let mut total = 0.0;
-    for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+fn accumulate_transcript_cost(
+    reader: &mut impl std::io::BufRead,
+    seen: &mut HashMap<String, (u64, u64, u64, u64)>,
+    total: &mut f64,
+    cfg: &Config,
+    require_newline: bool,
+) -> u64 {
+    let mut buf = Vec::new();
+    let mut consumed = 0u64;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if require_newline && !buf.ends_with(b"\n") {
+            break;
+        }
+        consumed += buf.len() as u64;
+        if !buf.windows(7).any(|w| w == b"\"usage\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else { continue };
         let Some(msg) = v.get("message") else { continue };
         let model = msg.get("model").and_then(Value::as_str).unwrap_or("");
         if model == "<synthetic>" {
@@ -1021,13 +1133,16 @@ fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
         let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
         let cw = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
         let cr = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
-        let key = msg
+        let key_str = msg
             .get("id")
             .and_then(Value::as_str)
             .or_else(|| v.get("uuid").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        let prev = seen.get(&key).copied().unwrap_or((0, 0, 0, 0));
+            .unwrap_or("");
+        let prev = if key_str.is_empty() {
+            (0, 0, 0, 0)
+        } else {
+            seen.get(key_str).copied().unwrap_or((0, 0, 0, 0))
+        };
         if prev == (inp, out, cw, cr) {
             continue;
         }
@@ -1037,11 +1152,25 @@ fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
             cw.saturating_sub(prev.2),
             cr.saturating_sub(prev.3),
         );
-        if !key.is_empty() {
-            seen.insert(key, (prev.0.max(inp), prev.1.max(out), prev.2.max(cw), prev.3.max(cr)));
+        if !key_str.is_empty() {
+            let next = (prev.0.max(inp), prev.1.max(out), prev.2.max(cw), prev.3.max(cr));
+            if let Some(entry) = seen.get_mut(key_str) {
+                *entry = next;
+            } else if seen.len() < MAX_SEEN_KEYS {
+                seen.insert(key_str.to_string(), next);
+            }
         }
-        total += cfg.cost_usd(model, di, do_, dcw, dcr);
+        *total += cfg.cost_usd(model, di, do_, dcw, dcr);
     }
+    consumed
+}
+
+fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
+    let Ok(f) = std::fs::File::open(path) else { return 0.0 };
+    let mut reader = std::io::BufReader::new(f.take(16 << 20));
+    let mut seen: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
+    let mut total = 0.0;
+    accumulate_transcript_cost(&mut reader, &mut seen, &mut total, cfg, false);
     total
 }
 
@@ -1070,6 +1199,10 @@ pub fn today_transcript_cost(
 }
 
 fn run_provider_cmd(cmd: &str) -> Option<String> {
+    run_provider_cmd_with_timeout(cmd, Duration::from_secs(2))
+}
+
+fn run_provider_cmd_with_timeout(cmd: &str, timeout: Duration) -> Option<String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;
@@ -1077,6 +1210,7 @@ fn run_provider_cmd(cmd: &str) -> Option<String> {
     #[cfg(unix)]
     let mut child = Command::new("sh")
         .args(["-c", trimmed])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1084,21 +1218,45 @@ fn run_provider_cmd(cmd: &str) -> Option<String> {
     #[cfg(windows)]
     let mut child = Command::new("cmd")
         .args(["/C", trimmed])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+
+    // Drain stdout to EOF in a detached reader thread so large output never deadlocks or
+    // triggers SIGPIPE, and grandchildren holding stdout open never hang us on timeout.
+    let rx = child.stdout.take().map(|mut stdout| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut head = Vec::with_capacity(4096);
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let rem = 4096usize.saturating_sub(head.len());
+                        if rem > 0 {
+                            head.extend_from_slice(&buf[..n.min(rem)]);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(head);
+        });
+        rx
+    });
+
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return None;
                 }
-                let mut out = String::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(4096).read_to_string(&mut out);
-                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let bytes = rx?.recv_timeout(remaining).ok()?;
+                let out = String::from_utf8_lossy(&bytes);
                 let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
                 return Some(super::short(line, 60));
             }
@@ -1418,6 +1576,59 @@ mod tests {
         let mut cache = HashMap::new();
         let cost = today_transcript_cost(&cfg, &dir, &mut cache);
         assert!(cost > 0.0, "expected positive transcript cost, got {cost}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_provider_cmd_handles_large_stdout_without_sigpipe_or_deadlock() {
+        let out = run_provider_cmd("awk 'BEGIN{for(i=0;i<20000;i++) print \"ok-line\"}'");
+        assert_eq!(out.as_deref(), Some("ok-line"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_provider_cmd_detaches_on_timeout_with_grandchild_holding_stdout() {
+        let start = Instant::now();
+        let out = run_provider_cmd_with_timeout("sleep 5 & echo hello", Duration::from_millis(150));
+        assert!(out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2), "hung waiting on grandchild stdout");
+    }
+
+    #[test]
+    fn transcript_cost_cache_handles_append_truncation_and_rollover() {
+        let dir = std::env::temp_dir().join(format!("office-tcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tf = proj.join("sess.jsonl");
+        let l1 = "{\"uuid\":\"u1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n";
+        let l2 = "{\"uuid\":\"u2\",\"message\":{\"id\":\"m2\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n";
+        std::fs::write(&tf, l1).unwrap();
+
+        let cfg = Config::default();
+        let cutoff = today_start_system_time();
+        let mut cache = TranscriptCostCache::default();
+
+        let c1 = cache.refresh_with_cutoff(&cfg, &dir, cutoff);
+        assert!(c1 > 0.0);
+
+        // Append a second message
+        std::fs::write(&tf, format!("{l1}{l2}")).unwrap();
+        let c2 = cache.refresh_with_cutoff(&cfg, &dir, cutoff);
+        assert!((c2 - 2.0 * c1).abs() < 1e-6, "expected doubled cost after append: c1={c1}, c2={c2}");
+
+        // Truncate back to l1
+        std::fs::write(&tf, l1).unwrap();
+        let c3 = cache.refresh_with_cutoff(&cfg, &dir, cutoff);
+        assert!((c3 - c1).abs() < 1e-6, "expected reset cost after truncation: c1={c1}, c3={c3}");
+
+        // Day rollover clears cache and excludes older files
+        let next_day = cutoff + Duration::from_secs(86_400);
+        let c4 = cache.refresh_with_cutoff(&cfg, &dir, next_day);
+        assert_eq!(c4, 0.0);
+        assert!(cache.files.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
