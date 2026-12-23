@@ -4,7 +4,7 @@ use super::basename;
 use office_core::model::{AgentKind, AgentState, Alert, AlertLevel, CreditsStatus, FailureInfo, QueueTicket, ReportKind, RouterExtra, RouterStatus};
 use office_core::{config::Config, paths, AgentId, Event, EventKind, SourceKind};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1004,7 +1004,8 @@ struct FileCostState {
     len: u64,
     mtime: Option<std::time::SystemTime>,
     total: f64,
-    seen: HashMap<String, (u64, u64, u64, u64)>,
+    seen: HashMap<Arc<str>, (u64, u64, u64, u64)>,
+    seen_order: VecDeque<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -1057,18 +1058,21 @@ impl TranscriptCostCache {
                 entry.offset = 0;
                 entry.total = 0.0;
                 entry.seen.clear();
+                entry.seen_order.clear();
             }
             if let Ok(mut f) = std::fs::File::open(&p) {
                 if entry.offset > 0 && f.seek(SeekFrom::Start(entry.offset)).is_err() {
                     entry.offset = 0;
                     entry.total = 0.0;
                     entry.seen.clear();
+                    entry.seen_order.clear();
                 }
                 let budget = (16u64 << 20).saturating_sub(entry.offset);
                 let mut reader = std::io::BufReader::new(f.take(budget));
                 let read_bytes = accumulate_transcript_cost(
                     &mut reader,
                     &mut entry.seen,
+                    &mut entry.seen_order,
                     &mut entry.total,
                     cfg,
                     true,
@@ -1102,7 +1106,8 @@ fn collect_recent_jsonl(dir: &Path, depth: u32, cutoff: std::time::SystemTime, o
 
 fn accumulate_transcript_cost(
     reader: &mut impl std::io::BufRead,
-    seen: &mut HashMap<String, (u64, u64, u64, u64)>,
+    seen: &mut HashMap<Arc<str>, (u64, u64, u64, u64)>,
+    seen_order: &mut VecDeque<Arc<str>>,
     total: &mut f64,
     cfg: &Config,
     require_newline: bool,
@@ -1156,8 +1161,15 @@ fn accumulate_transcript_cost(
             let next = (prev.0.max(inp), prev.1.max(out), prev.2.max(cw), prev.3.max(cr));
             if let Some(entry) = seen.get_mut(key_str) {
                 *entry = next;
-            } else if seen.len() < MAX_SEEN_KEYS {
-                seen.insert(key_str.to_string(), next);
+            } else {
+                let key: Arc<str> = Arc::from(key_str);
+                seen.insert(Arc::clone(&key), next);
+                seen_order.push_back(key);
+                while seen_order.len() > MAX_SEEN_KEYS {
+                    if let Some(old) = seen_order.pop_front() {
+                        seen.remove(&old);
+                    }
+                }
             }
         }
         *total += cfg.cost_usd(model, di, do_, dcw, dcr);
@@ -1168,9 +1180,10 @@ fn accumulate_transcript_cost(
 fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
     let Ok(f) = std::fs::File::open(path) else { return 0.0 };
     let mut reader = std::io::BufReader::new(f.take(16 << 20));
-    let mut seen: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
+    let mut seen: HashMap<Arc<str>, (u64, u64, u64, u64)> = HashMap::new();
+    let mut seen_order: VecDeque<Arc<str>> = VecDeque::new();
     let mut total = 0.0;
-    accumulate_transcript_cost(&mut reader, &mut seen, &mut total, cfg, false);
+    accumulate_transcript_cost(&mut reader, &mut seen, &mut seen_order, &mut total, cfg, false);
     total
 }
 
@@ -1196,6 +1209,37 @@ pub fn today_transcript_cost(
         sum += cost;
     }
     sum
+}
+
+const MAX_DETACHED_READERS: usize = 4;
+static DETACHED_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct DetachedReaderGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> DetachedReaderGuard<'a> {
+    fn try_acquire(counter: &'a std::sync::atomic::AtomicUsize, max: usize) -> Option<Self> {
+        let mut cur = counter.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for DetachedReaderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn run_provider_cmd(cmd: &str) -> Option<String> {
@@ -1226,25 +1270,34 @@ fn run_provider_cmd_with_timeout(cmd: &str, timeout: Duration) -> Option<String>
 
     // Drain stdout to EOF in a detached reader thread so large output never deadlocks or
     // triggers SIGPIPE, and grandchildren holding stdout open never hang us on timeout.
-    let rx = child.stdout.take().map(|mut stdout| {
+    // Cap concurrent detached readers so timed-out grandchildren cannot pile up threads.
+    let rx = child.stdout.take().and_then(|mut stdout| {
+        let reader_guard = DetachedReaderGuard::try_acquire(&DETACHED_READERS, MAX_DETACHED_READERS)?;
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut head = Vec::with_capacity(4096);
-            let mut buf = [0u8; 4096];
-            loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let rem = 4096usize.saturating_sub(head.len());
-                        if rem > 0 {
-                            head.extend_from_slice(&buf[..n.min(rem)]);
+        if std::thread::Builder::new()
+            .name("provider-stdout-reader".into())
+            .spawn(move || {
+                let _guard = reader_guard;
+                let mut head = Vec::with_capacity(4096);
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let rem = 4096usize.saturating_sub(head.len());
+                            if rem > 0 {
+                                head.extend_from_slice(&buf[..n.min(rem)]);
+                            }
                         }
                     }
                 }
-            }
-            let _ = tx.send(head);
-        });
-        rx
+                let _ = tx.send(head);
+            })
+            .is_err()
+        {
+            return None;
+        }
+        Some(rx)
     });
 
     let deadline = Instant::now() + timeout;
@@ -1630,5 +1683,62 @@ mod tests {
         assert!(cache.files.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accumulate_transcript_cost_evicts_fifo_without_double_counting_newest() {
+        use std::fmt::Write as _;
+        let mut jsonl = String::with_capacity((MAX_SEEN_KEYS + 10) * 120);
+        for i in 0..=MAX_SEEN_KEYS {
+            let _ = writeln!(
+                jsonl,
+                r#"{{"message":{{"id":"m{i}","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":0}}}}}}"#
+            );
+        }
+        // Duplicate of the newest message must not be double-counted.
+        let _ = writeln!(
+            jsonl,
+            r#"{{"message":{{"id":"m{MAX_SEEN_KEYS}","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":0}}}}}}"#
+        );
+
+        let cfg = Config::default();
+        let mut seen: HashMap<Arc<str>, (u64, u64, u64, u64)> = HashMap::new();
+        let mut seen_order: VecDeque<Arc<str>> = VecDeque::new();
+        let mut total = 0.0;
+        let mut reader = std::io::BufReader::new(jsonl.as_bytes());
+        accumulate_transcript_cost(&mut reader, &mut seen, &mut seen_order, &mut total, &cfg, false);
+
+        let expected = (MAX_SEEN_KEYS + 1) as f64 * cfg.cost_usd("claude-sonnet-4-6", 1000, 0, 0, 0);
+        assert!(
+            (total - expected).abs() < 1e-9,
+            "newest message was double-counted: total={total}, expected={expected}"
+        );
+        assert_eq!(seen.len(), MAX_SEEN_KEYS);
+        assert_eq!(seen_order.len(), MAX_SEEN_KEYS);
+        assert!(!seen.contains_key("m0"), "oldest key must be evicted");
+        assert!(
+            seen.contains_key(format!("m{MAX_SEEN_KEYS}").as_str()),
+            "newest key must be retained"
+        );
+    }
+
+    #[test]
+    fn detached_reader_guard_caps_and_releases() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counter = AtomicUsize::new(0);
+        let g1 = DetachedReaderGuard::try_acquire(&counter, 2).expect("1st");
+        let g2 = DetachedReaderGuard::try_acquire(&counter, 2).expect("2nd");
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        assert!(
+            DetachedReaderGuard::try_acquire(&counter, 2).is_none(),
+            "3rd must be rejected at cap"
+        );
+        drop(g1);
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        let g3 = DetachedReaderGuard::try_acquire(&counter, 2).expect("re-acquire after drop");
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        drop(g2);
+        drop(g3);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }
