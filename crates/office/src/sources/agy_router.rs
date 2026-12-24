@@ -1,17 +1,25 @@
 //! agy-route watcher: `ps` scan of live routers (1 s), slot/worker lock files, dry-run capacity (5 s),
 //! and the audit log tail (~/.claude/run/agy-route.log.jsonl) for failed calls.
 use super::basename;
-use office_core::model::{AgentKind, AgentState, Alert, AlertLevel, CreditsStatus, FailureInfo, QueueTicket, ReportKind, RouterExtra, RouterStatus};
-use office_core::{config::Config, paths, AgentId, Event, EventKind, SourceKind};
+#[cfg(unix)]
+use office_core::model::{AgentKind, AgentState, QueueTicket};
+use office_core::model::{Alert, AlertLevel, CreditsStatus, FailureInfo, ReportKind, RouterExtra, RouterStatus};
+#[cfg(unix)]
+use office_core::AgentId;
+use office_core::{config::Config, paths, Event, EventKind, SourceKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SCAN_EVERY: Duration = Duration::from_secs(1);
 const DRY_RUN_EVERY: Duration = Duration::from_secs(5);
 const DRY_RUN_TIMEOUT: Duration = Duration::from_secs(4);
@@ -62,6 +70,7 @@ pub fn spawn(cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let run_dir = paths::agy_run_dir();
 
+    #[cfg(unix)]
     {
         let (cfg, tx, shared, run_dir) = (cfg.clone(), tx.clone(), shared.clone(), run_dir.clone());
         std::thread::Builder::new().name("agy-scan".into()).spawn(move || scan_loop(cfg, tx, shared, run_dir))?;
@@ -341,6 +350,7 @@ pub fn short_model(m: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn has_any_lock(run_dir: &Path) -> bool {
     let has_lock = std::fs::read_dir(run_dir).ok().is_some_and(|rd| {
         rd.flatten().take(16_384).any(|e| {
@@ -361,6 +371,7 @@ fn canon_cwd(p: &str) -> String {
     std::fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string())
 }
 
+#[cfg(unix)]
 #[derive(Clone, PartialEq)]
 struct LiveRouter {
     slot: Option<u32>,
@@ -370,6 +381,7 @@ struct LiveRouter {
     queue_key: Option<(u32, bool)>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn resolve_model(
     role: &str,
     audit_models: &HashMap<String, String>,
@@ -383,6 +395,7 @@ fn resolve_model(
         .cloned()
 }
 
+#[cfg(unix)]
 fn scan_loop(cfg: Config, tx: Sender<Event>, shared: Arc<Mutex<Shared>>, run_dir: PathBuf) {
     let mut live: BTreeMap<u32, LiveRouter> = BTreeMap::new();
     let mut live_orphans: HashSet<u32> = HashSet::new();
@@ -558,34 +571,96 @@ fn scan_loop(cfg: Config, tx: Sender<Event>, shared: Arc<Mutex<Shared>>, run_dir
 
 // ---------------------------------------------------------------- dry run
 
+const MAX_DRY_RUN_READERS: usize = 2;
+const MAX_DRY_RUN_BYTES: usize = 256 * 1024;
+static DRY_RUN_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        if let Ok(mut tk) = Command::new(paths::win_system32_exe("taskkill.exe"))
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match tk.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                    _ => {
+                        let _ = tk.kill();
+                        let _ = tk.wait();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn run_dry(route: &str) -> Option<String> {
-    let mut child = Command::new(route)
-        .args(["--status"])
+    let reader_guard = DetachedReaderGuard::try_acquire(&DRY_RUN_READERS, MAX_DRY_RUN_READERS)?;
+    let mut cmd = Command::new(route);
+    cmd.args(["--status"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_child_tree(&mut child);
+        return None;
+    };
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut s = String::new();
-        let ok = stdout.read_to_string(&mut s).is_ok();
-        let _ = tx.send(ok.then_some(s));
-    });
+    if std::thread::Builder::new()
+        .name("agy-dry-run-reader".into())
+        .spawn(move || {
+            let _guard = reader_guard;
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut ok = true;
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let rem = MAX_DRY_RUN_BYTES.saturating_sub(out.len());
+                        if rem > 0 {
+                            out.extend_from_slice(&buf[..n.min(rem)]);
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(ok.then_some(out));
+        })
+        .is_err()
+    {
+        kill_child_tree(&mut child);
+        return None;
+    }
     let t0 = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if t0.elapsed() < DRY_RUN_TIMEOUT => std::thread::sleep(Duration::from_millis(50)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 return None;
             }
         }
     }
-    rx.recv_timeout(Duration::from_millis(200)).ok().flatten()
+    let bytes = rx.recv_timeout(Duration::from_millis(200)).ok().flatten()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn first_num<T: std::str::FromStr>(s: &str) -> Option<T> {
@@ -979,20 +1054,53 @@ pub fn update_quota_from_audit(
     }
 }
 
+fn local_day_start_secs(now_secs: u64, hour: u16, min: u16, sec: u16) -> u64 {
+    let elapsed_today = u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec);
+    now_secs.saturating_sub(elapsed_today)
+}
+
 fn today_start_system_time() -> std::time::SystemTime {
-    let now = std::time::SystemTime::now();
     #[cfg(unix)]
     {
+        let now = std::time::SystemTime::now();
         if let Ok(d) = now.duration_since(std::time::UNIX_EPOCH) {
             let secs = d.as_secs() as libc::time_t;
             let mut tm: libc::tm = unsafe { std::mem::zeroed() };
             unsafe { libc::localtime_r(&secs, &mut tm) };
-            let elapsed_today = (tm.tm_hour as u64) * 3600 + (tm.tm_min as u64) * 60 + (tm.tm_sec as u64);
-            let day_start_secs = d.as_secs().saturating_sub(elapsed_today);
+            let day_start_secs = local_day_start_secs(
+                d.as_secs(),
+                tm.tm_hour.max(0) as u16,
+                tm.tm_min.max(0) as u16,
+                tm.tm_sec.max(0) as u16,
+            );
             return std::time::UNIX_EPOCH + Duration::from_secs(day_start_secs);
         }
+        now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
     }
-    now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
+    #[cfg(windows)]
+    {
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let mut now = std::time::SystemTime::now();
+        for _ in 0..2 {
+            let mut st_before: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+            unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st_before) };
+            now = std::time::SystemTime::now();
+            unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+            if st_before.wYear == st.wYear && st_before.wMonth == st.wMonth && st_before.wDay == st.wDay {
+                break;
+            }
+        }
+        if let Ok(d) = now.duration_since(std::time::UNIX_EPOCH) {
+            let day_start_secs = local_day_start_secs(d.as_secs(), st.wHour, st.wMinute, st.wSecond);
+            return std::time::UNIX_EPOCH + Duration::from_secs(day_start_secs);
+        }
+        now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let now = std::time::SystemTime::now();
+        now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
+    }
 }
 
 const MAX_SEEN_KEYS: usize = 16_384;
@@ -1034,7 +1142,7 @@ impl TranscriptCostCache {
             (Some(prev), Some(cur_d)) => prev
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
-                .is_none_or(|prev_d| prev_d.as_secs() != cur_d.as_secs()),
+                .is_none_or(|prev_d| prev_d.as_secs().abs_diff(cur_d.as_secs()) >= 120),
             _ => true,
         };
         if day_changed {
@@ -1251,6 +1359,7 @@ fn run_provider_cmd_with_timeout(cmd: &str, timeout: Duration) -> Option<String>
     if trimmed.is_empty() {
         return None;
     }
+    let reader_guard = DetachedReaderGuard::try_acquire(&DETACHED_READERS, MAX_DETACHED_READERS)?;
     #[cfg(unix)]
     let mut child = Command::new("sh")
         .args(["-c", trimmed])
@@ -1260,45 +1369,47 @@ fn run_provider_cmd_with_timeout(cmd: &str, timeout: Duration) -> Option<String>
         .spawn()
         .ok()?;
     #[cfg(windows)]
-    let mut child = Command::new("cmd")
+    let mut child = Command::new(paths::win_system32_exe("cmd.exe"))
         .args(["/C", trimmed])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .ok()?;
 
     // Drain stdout to EOF in a detached reader thread so large output never deadlocks or
     // triggers SIGPIPE, and grandchildren holding stdout open never hang us on timeout.
     // Cap concurrent detached readers so timed-out grandchildren cannot pile up threads.
-    let rx = child.stdout.take().and_then(|mut stdout| {
-        let reader_guard = DetachedReaderGuard::try_acquire(&DETACHED_READERS, MAX_DETACHED_READERS)?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        if std::thread::Builder::new()
-            .name("provider-stdout-reader".into())
-            .spawn(move || {
-                let _guard = reader_guard;
-                let mut head = Vec::with_capacity(4096);
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stdout.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let rem = 4096usize.saturating_sub(head.len());
-                            if rem > 0 {
-                                head.extend_from_slice(&buf[..n.min(rem)]);
-                            }
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_child_tree(&mut child);
+        return None;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .name("provider-stdout-reader".into())
+        .spawn(move || {
+            let _guard = reader_guard;
+            let mut head = Vec::with_capacity(4096);
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let rem = 4096usize.saturating_sub(head.len());
+                        if rem > 0 {
+                            head.extend_from_slice(&buf[..n.min(rem)]);
                         }
                     }
                 }
-                let _ = tx.send(head);
-            })
-            .is_err()
-        {
-            return None;
-        }
-        Some(rx)
-    });
+            }
+            let _ = tx.send(head);
+        })
+        .is_err()
+    {
+        kill_child_tree(&mut child);
+        return None;
+    }
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -1308,15 +1419,14 @@ fn run_provider_cmd_with_timeout(cmd: &str, timeout: Duration) -> Option<String>
                     return None;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let bytes = rx?.recv_timeout(remaining).ok()?;
+                let bytes = rx.recv_timeout(remaining).ok()?;
                 let out = String::from_utf8_lossy(&bytes);
                 let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
                 return Some(super::short(line, 60));
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 return None;
             }
         }
@@ -1432,6 +1542,7 @@ mod tests {
         ] {
             std::fs::write(d.join("queue").join(name), "").unwrap();
         }
+        #[cfg(unix)]
         assert!(has_any_lock(&d));
         assert_eq!(
             read_queue_tickets(&d),
@@ -1740,5 +1851,46 @@ mod tests {
         drop(g2);
         drop(g3);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn local_day_start_secs_subtracts_hms_and_saturates() {
+        let base = 1_700_000_000u64;
+        assert_eq!(local_day_start_secs(base, 0, 0, 0), base);
+        assert_eq!(local_day_start_secs(base, 13, 45, 30), base - (13 * 3600 + 45 * 60 + 30));
+        assert_eq!(local_day_start_secs(base, 23, 59, 59), base - 86_399);
+        assert_eq!(local_day_start_secs(100, 1, 0, 0), 0);
+    }
+
+    #[test]
+    fn transcript_cost_cache_preserves_entries_within_120s_cutoff_jitter() {
+        let dir = std::env::temp_dir().join(format!("office-tjitter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tf = proj.join("sess.jsonl");
+        let l1 = "{\"uuid\":\"u1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n";
+        std::fs::write(&tf, l1).unwrap();
+
+        let cfg = Config::default();
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap();
+        let mut cache = TranscriptCostCache::default();
+
+        let c1 = cache.refresh_with_cutoff(&cfg, &dir, cutoff);
+        assert!(c1 > 0.0);
+        assert_eq!(cache.day_cutoff, Some(cutoff));
+
+        let jitter = cutoff + Duration::from_secs(119);
+        let c2 = cache.refresh_with_cutoff(&cfg, &dir, jitter);
+        assert!((c2 - c1).abs() < 1e-9, "expected jitter <120s to preserve cache: c1={c1}, c2={c2}");
+        assert_eq!(cache.day_cutoff, Some(cutoff));
+
+        let rollover = cutoff + Duration::from_secs(120);
+        let _c3 = cache.refresh_with_cutoff(&cfg, &dir, rollover);
+        assert_eq!(cache.day_cutoff, Some(rollover));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
