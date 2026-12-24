@@ -333,7 +333,7 @@ try {
         $Segments = @($UserPath -split ";" | Where-Object { $_ })
     }
     $NormInstallDir = $InstallDir.TrimEnd('\', '/')
-    if (@($Segments | Where-Object { $_.TrimEnd('\', '/') -ie $NormInstallDir }).Count -eq 0) {
+    if (@($Segments | Where-Object { $_.TrimEnd('\', '/') -ieq $NormInstallDir }).Count -eq 0) {
         $NewPath = (@($Segments) + @($InstallDir)) -join ";"
         [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
         $env:PATH = "$InstallDir;$env:PATH"
