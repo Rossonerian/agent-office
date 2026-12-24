@@ -193,7 +193,7 @@ pub(crate) fn validate_custom_wav_in(sounds_dir: &Path, configured: &str) -> Res
 
     let root_meta = std::fs::symlink_metadata(sounds_dir)
         .map_err(|e| format!("sounds dir unavailable ({}): {e}", sounds_dir.display()))?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    if paths::is_reparse_or_symlink(&root_meta) || !root_meta.is_dir() {
         return Err(format!("sounds dir is not a real directory: {}", sounds_dir.display()));
     }
     let canon_root = std::fs::canonicalize(sounds_dir)
@@ -205,7 +205,7 @@ pub(crate) fn validate_custom_wav_in(sounds_dir: &Path, configured: &str) -> Res
         cur.push(part);
         let meta = std::fs::symlink_metadata(&cur)
             .map_err(|e| format!("cannot stat custom WAV {}: {e}", cur.display()))?;
-        if meta.file_type().is_symlink() {
+        if paths::is_reparse_or_symlink(&meta) {
             return Err(format!("refusing symlink in custom WAV path: {}", cur.display()));
         }
     }
@@ -213,7 +213,7 @@ pub(crate) fn validate_custom_wav_in(sounds_dir: &Path, configured: &str) -> Res
     let target = sounds_dir.join(&rel);
     let meta = std::fs::symlink_metadata(&target)
         .map_err(|e| format!("cannot stat custom WAV {}: {e}", target.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !paths::is_regular_non_link(&meta) {
         return Err(format!("custom WAV is not a regular file: {}", target.display()));
     }
 
@@ -434,7 +434,7 @@ fn run_linux_player(canonical_path: &Path) {
 #[cfg(windows)]
 fn play_wav_bytes_win(wav: &[u8]) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
-    if wav.len() < 12 {
+    if validate_wav_bytes(wav, &ImportLimits::default()).is_err() {
         return;
     }
     // SAFETY: `SND_SYNC` blocks until playback completes, so `wav` remains valid for the entire call.
@@ -485,8 +485,14 @@ fn play_on_worker(req: ChimeRequest) {
     {
         let _ = &req.mode;
         if let Some(custom) = req.custom_wav {
-            if let Ok(bytes) = read_wav_bounded(&custom, ImportLimits::default().max_wav_bytes) {
-                play_wav_bytes_win(&bytes);
+            let is_reg = std::fs::symlink_metadata(&custom)
+                .is_ok_and(|m| paths::is_regular_non_link(&m));
+            if is_reg {
+                if let Ok(bytes) = read_wav_bounded(&custom, ImportLimits::default().max_wav_bytes) {
+                    if validate_wav_bytes(&bytes, &ImportLimits::default()).is_ok() {
+                        play_wav_bytes_win(&bytes);
+                    }
+                }
             }
             return;
         }

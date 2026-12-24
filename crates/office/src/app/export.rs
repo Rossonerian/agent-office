@@ -6,10 +6,17 @@ use std::process::{Command, Stdio};
 
 /// Copy text to the system clipboard without blocking the UI: the data is written and the child reaped on a thread.
 pub fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
     #[cfg(target_os = "macos")]
     let mut child = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     #[cfg(target_os = "windows")]
-    let mut child = Command::new("clip").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let mut child = Command::new(office_core::paths::win_system32_exe("clip.exe"))
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut child = {
         let candidates: &[(&str, &[&str])] = &[
@@ -31,7 +38,19 @@ pub fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
     std::thread::spawn(move || {
         let _ = stdin.write_all(data.as_bytes());
         drop(stdin);
-        let _ = child.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
     });
     Ok(())
 }

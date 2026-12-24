@@ -69,7 +69,7 @@ fn hook_bin_name() -> &'static str {
 fn find_sibling_binary(exe: &Path, bin_name: &str) -> Option<PathBuf> {
     let cand = std::fs::canonicalize(exe).ok()?.parent()?.join(bin_name);
     let meta = std::fs::symlink_metadata(&cand).ok()?;
-    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+    if paths::is_regular_non_link(&meta) {
         Some(cand)
     } else {
         None
@@ -258,14 +258,49 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-fn hook_command(source: &str, hook: &Path, extra: &str) -> String {
+fn strip_windows_verbatim_str(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+        if !rest.is_empty() {
+            return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+        }
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return std::borrow::Cow::Borrowed(rest);
+        }
+    }
+    std::borrow::Cow::Borrowed(s)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_windows_hook_command(source: &str, hook: &str, extra: &str) -> anyhow::Result<String> {
+    if source.is_empty()
+        || !source
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        anyhow::bail!("invalid hook source {source:?}");
+    }
+    let stripped = strip_windows_verbatim_str(hook);
+    if stripped.is_empty() {
+        anyhow::bail!("empty hook path");
+    }
+    let has_unsafe = |s: &str| s.chars().any(|c| matches!(c, '"' | '%' | '!') || c.is_control());
+    if has_unsafe(&stripped) || has_unsafe(extra) {
+        anyhow::bail!("refusing unsafe characters in Windows hook command");
+    }
+    Ok(format!("\"{stripped}\" --source {source}{extra}"))
+}
+
+fn hook_command(source: &str, hook: &Path, extra: &str) -> anyhow::Result<String> {
     #[cfg(unix)]
     {
-        format!("OFFICE_SOURCE={source} {}{extra}", sh_quote(&hook.to_string_lossy()))
+        Ok(format!("OFFICE_SOURCE={source} {}{extra}", sh_quote(&hook.to_string_lossy())))
     }
     #[cfg(windows)]
     {
-        format!("\"{}\" --source {source}{extra}", hook.to_string_lossy())
+        format_windows_hook_command(source, &hook.to_string_lossy(), extra)
     }
 }
 
@@ -532,7 +567,7 @@ fn managed_file(path: &Path, marker: &str) -> anyhow::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+        Ok(meta) if !paths::is_regular_non_link(&meta) => {
             anyhow::bail!("refusing non-regular OpenCode plugin path {}", path.display())
         }
         Ok(_) => {
@@ -546,30 +581,13 @@ fn managed_file(path: &Path, marker: &str) -> anyhow::Result<bool> {
 }
 
 fn write_private_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    use std::io::Write;
-    let mut f = opts.open(&tmp)?;
-    f.write_all(contents.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
+    paths::atomic_write(path, contents.as_bytes()).map_err(Into::into)
 }
 
 /// Install a global, metadata-only OpenCode plugin. Existing unowned files are never overwritten.
 pub fn write_opencode_plugin(dir: &Path, hook: &Path) -> anyhow::Result<bool> {
     let directory_exists = match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+        Ok(meta) if paths::is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() => {
             anyhow::bail!("refusing non-directory or symlink OpenCode plugin directory {}", dir.display())
         }
         Ok(_) => true,
@@ -601,7 +619,7 @@ pub fn remove_opencode_plugin(dir: &Path) -> anyhow::Result<bool> {
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+        Ok(meta) if paths::is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() => {
             anyhow::bail!("refusing non-directory or symlink OpenCode plugin directory {}", dir.display())
         }
         Ok(_) => {}
@@ -643,7 +661,7 @@ pub fn update_claude_settings(
 
     strip_ours(hooks);
     if let Some(h) = hook {
-        let base = hook_command("claude", h, "");
+        let base = hook_command("claude", h, "")?;
         for ev in CLAUDE_EVENTS {
             // PreToolUse may block on an AskUserQuestion answer for up to question_timeout_s.
             let timeout = if *ev == "PreToolUse" && question_timeout_s > 0 { question_timeout_s + 5 } else { 5 };
@@ -653,7 +671,7 @@ pub fn update_claude_settings(
             push_group(
                 hooks,
                 "PermissionRequest",
-                hook_entry(hook_command("claude", h, " --permission"), permission_timeout_s + 5),
+                hook_entry(hook_command("claude", h, " --permission")?, permission_timeout_s + 5),
             );
         }
     }
@@ -664,7 +682,7 @@ pub fn update_claude_settings(
     if original.as_deref() == Some(text.as_str()) {
         return Ok(false);
     }
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| paths::is_reparse_or_symlink(&m)) {
         anyhow::bail!("refusing to write through symlink: {}", path.display());
     }
     let orig_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
@@ -751,7 +769,7 @@ fn strip_ours(hooks: &mut Map<String, Value>) {
 /// ~/.gemini/config/plugins/agent-office/{plugin.json,hooks.json}, same shape as other plugins (e.g. pixtuoid).
 pub fn write_antigravity_plugin(dir: &Path, hook: &Path) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+        Ok(meta) if paths::is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() => {
             anyhow::bail!("refusing non-directory or symlink Antigravity plugin directory {}", dir.display())
         }
         Ok(_) => {}
@@ -764,7 +782,7 @@ pub fn write_antigravity_plugin(dir: &Path, hook: &Path) -> anyhow::Result<()> {
     for ev in AG_EVENTS {
         let cmd = json!({
             "type": "command",
-            "command": hook_command("antigravity", hook, &format!(" --hook-event {ev}"))
+            "command": hook_command("antigravity", hook, &format!(" --hook-event {ev}"))?
         });
         let v = if ev.ends_with("ToolUse") { json!([{ "matcher": "*", "hooks": [cmd] }]) } else { json!([cmd]) };
         events.insert(ev.to_string(), v);
@@ -782,7 +800,7 @@ pub fn remove_antigravity_plugin(dir: &Path) -> anyhow::Result<bool> {
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+        Ok(meta) if paths::is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() => {
             anyhow::bail!("refusing non-directory or symlink Antigravity plugin directory {}", dir.display())
         }
         Ok(_) => {}
@@ -790,7 +808,7 @@ pub fn remove_antigravity_plugin(dir: &Path) -> anyhow::Result<bool> {
     let mut removed = false;
     for name in ["plugin.json", "hooks.json"] {
         let f = dir.join(name);
-        if std::fs::symlink_metadata(&f).is_ok_and(|m| m.file_type().is_file()) {
+        if std::fs::symlink_metadata(&f).is_ok_and(|m| paths::is_regular_non_link(&m)) {
             std::fs::remove_file(&f)?;
             removed = true;
         }
@@ -928,16 +946,56 @@ fn distinct_installs(list: &[PathBuf]) -> usize {
 fn probe_hook_version(hook: &Path) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+
     let nowhere = std::env::temp_dir().join(format!("office-doctor-probe-{}", std::process::id()));
-    let mut child = Command::new(hook)
-        .arg("--version")
+    let mut cmd = Command::new(hook);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env("OFFICE_SOCKET", nowhere.join("s"))
-        .env("OFFICE_RUNTIME_DIR", &nowhere)
-        .spawn()
-        .ok()?;
+        .env("OFFICE_RUNTIME_DIR", &nowhere);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let mut child = cmd.spawn().ok()?;
+
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let reader_spawned = std::thread::Builder::new()
+        .name("probe-hook-version".into())
+        .spawn(move || {
+            let mut retained = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let avail = 256usize.saturating_sub(retained.len());
+                        if avail > 0 {
+                            retained.extend_from_slice(&buf[..n.min(avail)]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(retained);
+        });
+    if reader_spawned.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     loop {
         match child.try_wait() {
@@ -948,11 +1006,20 @@ fn probe_hook_version(hook: &Path) -> Option<String> {
                 return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let Ok(bytes) = rx.recv_timeout(remaining) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let out = String::from_utf8_lossy(&bytes);
     out.trim().strip_prefix("office-hook ").map(|v| v.trim().to_string())
 }
 
@@ -1071,7 +1138,9 @@ fn ollama_reachable(host: &str, port: u16) -> bool {
 pub fn render_opencode_plugin(hook: &Path) -> anyhow::Result<(String, &'static str)> {
     let main_template = include_str!("integrations/opencode.ts");
     let protocol_source = include_str!("integrations/opencode-protocol.mjs");
-    let main_source = main_template.replace("__OFFICE_HOOK_JSON__", &serde_json::to_string(&hook.to_string_lossy().to_string())?);
+    let hook_lossy = hook.to_string_lossy();
+    let hook_clean = strip_windows_verbatim_str(&hook_lossy);
+    let main_source = main_template.replace("__OFFICE_HOOK_JSON__", &serde_json::to_string(hook_clean.as_ref())?);
     if main_source.contains("__OFFICE_HOOK_JSON__") {
         anyhow::bail!("OpenCode plugin template was not fully rendered");
     }
@@ -1155,17 +1224,33 @@ pub fn doctor_with(cfg: &Config) -> anyhow::Result<()> {
         }
         #[cfg(windows)]
         {
-            match std::fs::read_to_string(&sock) {
+            use std::io::Read;
+            match std::fs::symlink_metadata(&sock) {
                 Err(_) => "absent (office not running)",
-                Ok(raw) => match raw.trim().parse::<std::net::SocketAddr>() {
-                    Ok(addr)
-                        if addr.ip().is_loopback()
-                            && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok() =>
-                    {
-                        "listening"
+                Ok(meta) if !paths::is_regular_non_link(&meta) => "stale (no listener)",
+                Ok(_) => {
+                    let mut raw = String::new();
+                    let read_ok = std::fs::File::open(&sock)
+                        .and_then(|f| f.take(128).read_to_string(&mut raw))
+                        .is_ok();
+                    if !read_ok {
+                        "stale (no listener)"
+                    } else {
+                        match raw.trim().parse::<std::net::SocketAddr>() {
+                            Ok(addr)
+                                if addr.ip().is_loopback()
+                                    && std::net::TcpStream::connect_timeout(
+                                        &addr,
+                                        std::time::Duration::from_millis(200),
+                                    )
+                                    .is_ok() =>
+                            {
+                                "listening"
+                            }
+                            _ => "stale (no listener)",
+                        }
                     }
-                    _ => "stale (no listener)",
-                },
+                }
             }
         }
     };
@@ -1827,7 +1912,7 @@ mod tests {
         assert_eq!(count_ours(&v, None).n, CLAUDE_EVENTS.len());
         assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "pixtuoid-hook Stop");
-        assert_eq!(v["hooks"]["PreToolUse"][1]["hooks"][0]["command"], hook_command("claude", hook, ""));
+        assert_eq!(v["hooks"]["PreToolUse"][1]["hooks"][0]["command"], hook_command("claude", hook, "").unwrap());
         assert!(v["hooks"].get("PermissionRequest").is_none());
         // idempotent
         assert!(!update_claude_settings(&p, Some(hook), false, 0, 0).unwrap());
@@ -1943,7 +2028,7 @@ mod tests {
             extract_hook_bin("\"C:\\Program Files\\office-hook.exe\" --source claude").as_deref(),
             Some("C:\\Program Files\\office-hook.exe")
         );
-        let cmd = hook_command("claude", Path::new("/home/u/office-hook-src/bin/office-hook"), " --permission");
+        let cmd = hook_command("claude", Path::new("/home/u/office-hook-src/bin/office-hook"), " --permission").unwrap();
         assert_eq!(extract_hook_bin(&cmd).as_deref(), Some("/home/u/office-hook-src/bin/office-hook"));
     }
 
@@ -1955,7 +2040,7 @@ mod tests {
         std::fs::write(&mine, "").unwrap();
         std::fs::write(&other, "").unwrap();
         let v = json!({ "hooks": { "Stop": [
-            { "hooks": [ { "type": "command", "command": hook_command("claude", &other, "") } ] }
+            { "hooks": [ { "type": "command", "command": hook_command("claude", &other, "").unwrap() } ] }
         ] } });
         let r = count_ours(&v, Some(&mine));
         assert_eq!(r.n, 1);
@@ -2022,14 +2107,14 @@ mod tests {
         for ev in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
             assert_eq!(
                 h[AG_PLUGIN][ev][0]["command"],
-                hook_command("antigravity", hook, &format!(" --hook-event {ev}"))
+                hook_command("antigravity", hook, &format!(" --hook-event {ev}")).unwrap()
             );
         }
         for ev in ["PreToolUse", "PostToolUse"] {
             assert_eq!(h[AG_PLUGIN][ev][0]["matcher"], "*");
             assert_eq!(
                 h[AG_PLUGIN][ev][0]["hooks"][0]["command"],
-                hook_command("antigravity", hook, &format!(" --hook-event {ev}"))
+                hook_command("antigravity", hook, &format!(" --hook-event {ev}")).unwrap()
             );
         }
         let p: Value = serde_json::from_str(&std::fs::read_to_string(d.join(AG_PLUGIN).join("plugin.json")).unwrap()).unwrap();
@@ -2618,5 +2703,38 @@ mod tests {
         assert!(opencode_dir.join("agent-office.ts").is_file());
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_str_handles_drives_and_unc() {
+        assert_eq!(strip_windows_verbatim_str(r"\\?\C:\Program Files\office-hook.exe"), r"C:\Program Files\office-hook.exe");
+        assert_eq!(strip_windows_verbatim_str(r"\\?\c:\Users\a\office-hook.exe"), r"c:\Users\a\office-hook.exe");
+        assert_eq!(strip_windows_verbatim_str(r"\\?\UNC\server\share\office-hook.exe"), r"\\server\share\office-hook.exe");
+        assert_eq!(strip_windows_verbatim_str(r"\\?\unc\server\share\office-hook.exe"), r"\\server\share\office-hook.exe");
+        assert_eq!(strip_windows_verbatim_str(r"\\?\UNC\"), r"\\?\UNC\");
+        assert_eq!(strip_windows_verbatim_str(r"\\?\1:\bad"), r"\\?\1:\bad");
+        assert_eq!(strip_windows_verbatim_str("/usr/local/bin/office-hook"), "/usr/local/bin/office-hook");
+    }
+
+    #[test]
+    fn format_windows_hook_command_validates_and_strips_verbatim() {
+        assert_eq!(
+            format_windows_hook_command("claude", r"\\?\C:\Program Files\office-hook.exe", " --permission").unwrap(),
+            r#""C:\Program Files\office-hook.exe" --source claude --permission"#
+        );
+        assert_eq!(
+            format_windows_hook_command("antigravity", r"\\?\unc\nas\bin\office-hook.exe", " --hook-event Stop").unwrap(),
+            r#""\\nas\bin\office-hook.exe" --source antigravity --hook-event Stop"#
+        );
+        // Metacharacters and control characters fail closed
+        for bad_hook in [r#"C:\a"b\hook.exe"#, r"C:\a%PATH%\hook.exe", r"C:\a!VAR!\hook.exe", "C:\\a\nb\\hook.exe", ""] {
+            assert!(format_windows_hook_command("claude", bad_hook, "").is_err(), "expected err for hook {bad_hook:?}");
+        }
+        for bad_extra in [r#" --arg "x""#, " --arg %OS%", " --arg !OS!", " --arg\n"] {
+            assert!(format_windows_hook_command("claude", r"C:\hook.exe", bad_extra).is_err(), "expected err for extra {bad_extra:?}");
+        }
+        for bad_source in ["", "claude!", "claude hook", "a/b", "a\"b"] {
+            assert!(format_windows_hook_command(bad_source, r"C:\hook.exe", "").is_err(), "expected err for source {bad_source:?}");
+        }
     }
 }
