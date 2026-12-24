@@ -8,6 +8,46 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+pub fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+pub fn is_regular_non_link(meta: &std::fs::Metadata) -> bool {
+    !is_reparse_or_symlink(meta) && meta.file_type().is_file()
+}
+
+pub fn win_system32_exe_from(sysroot: Option<&std::ffi::OsStr>, rel_under_system32: &str) -> PathBuf {
+    if let Some(root) = sysroot.filter(|s| !s.is_empty()) {
+        let mut p = PathBuf::from(root);
+        p.push("System32");
+        for seg in rel_under_system32.split(['\\', '/']).filter(|s| !s.is_empty()) {
+            p.push(seg);
+        }
+        p
+    } else {
+        let name = rel_under_system32
+            .split(['\\', '/']).rfind(|s| !s.is_empty())
+            .unwrap_or(rel_under_system32);
+        PathBuf::from(name)
+    }
+}
+
+#[cfg(windows)]
+pub fn win_system32_exe(rel_under_system32: &str) -> PathBuf {
+    let sysroot = std::env::var_os("SystemRoot")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("WINDIR").filter(|s| !s.is_empty()));
+    win_system32_exe_from(sysroot.as_deref(), rel_under_system32)
+}
+
 /// Runtime dir for the hook socket / IPC descriptor: $TMPDIR/agent-office-<uid>/ (0700 on Unix).
 /// On Unix the default location is verified (not a symlink, owned by us, no group/other access);
 /// if it is not, `$XDG_RUNTIME_DIR/agent-office` or a dir under the user cache dir is used instead.
@@ -27,30 +67,51 @@ pub fn runtime_dir() -> PathBuf {
         .map(|s| sanitize_id(&s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "u".into());
-    let primary = std::env::temp_dir().join(format!("agent-office-{uid}"));
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        if is_private_dir(&primary) || is_absent(&primary) {
-            return primary;
+        let temp_fb = std::env::temp_dir().join(format!("agent-office-{uid}"));
+        let Some(primary) = dirs::data_local_dir()
+            .or_else(dirs::cache_dir)
+            .map(|d| d.join("agent-office").join("run"))
+        else {
+            return temp_fb;
+        };
+        if let Ok(m) = std::fs::symlink_metadata(&primary) {
+            if (is_reparse_or_symlink(&m) || !m.is_dir())
+                && (is_private_dir(&temp_fb) || is_absent(&temp_fb))
+            {
+                return temp_fb;
+            }
         }
-        let mut fallbacks = Vec::new();
-        if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
-            fallbacks.push(PathBuf::from(x).join("agent-office"));
-        }
-        if let Some(c) = dirs::cache_dir() {
-            fallbacks.push(c.join("agent-office").join("run"));
-        }
-        if let Some(f) = fallbacks.iter().find(|f| is_private_dir(f) || is_absent(f)) {
-            return f.clone();
-        }
-        if let Some(f) = fallbacks.pop() {
-            return f;
-        }
+        primary
     }
-    primary
+    #[cfg(not(windows))]
+    {
+        let primary = std::env::temp_dir().join(format!("agent-office-{uid}"));
+        #[cfg(unix)]
+        {
+            if is_private_dir(&primary) || is_absent(&primary) {
+                return primary;
+            }
+            let mut fallbacks = Vec::new();
+            if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
+                fallbacks.push(PathBuf::from(x).join("agent-office"));
+            }
+            if let Some(c) = dirs::cache_dir() {
+                fallbacks.push(c.join("agent-office").join("run"));
+            }
+            if let Some(f) = fallbacks.iter().find(|f| is_private_dir(f) || is_absent(f)) {
+                return f.clone();
+            }
+            if let Some(f) = fallbacks.pop() {
+                return f;
+            }
+        }
+        primary
+    }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_absent(p: &Path) -> bool {
     matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
@@ -71,7 +132,7 @@ pub fn is_private_dir(p: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        p.is_dir()
+        std::fs::symlink_metadata(p).is_ok_and(|m| !is_reparse_or_symlink(&m) && m.is_dir())
     }
 }
 
@@ -173,6 +234,20 @@ pub fn validate_config_dir(dir: &Path) -> Result<(), String> {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("OFFICE_CONFIG_DIR {} unavailable: {e}", dir.display()))?;
+        if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+            return Err(format!("OFFICE_CONFIG_DIR {} must be a non-reparse directory", dir.display()));
+        }
+        let cfg = dir.join("config.toml");
+        if let Ok(cmeta) = std::fs::symlink_metadata(&cfg) {
+            if !is_regular_non_link(&cmeta) {
+                return Err(format!("config.toml in {} must be a regular non-reparse file", dir.display()));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -234,7 +309,18 @@ pub fn ensure_runtime_dir() -> std::io::Result<PathBuf> {
     {
         ensure_private_dir(&dir)?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(&dir)?;
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a non-reparse directory", dir.display()),
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::create_dir_all(&dir)?;
     }
@@ -242,10 +328,10 @@ pub fn ensure_runtime_dir() -> std::io::Result<PathBuf> {
 }
 
 /// Atomically write `bytes` to `path` via a unique same-directory temp file (`create_new(true)`).
-/// Refuses to write if `path` already exists as a symlink.
+/// Refuses to write if `path` already exists as a symlink or reparse point.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if is_reparse_or_symlink(&meta) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("refusing to write through symlink: {}", path.display()),
@@ -296,6 +382,15 @@ fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dst)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn win_replace_retry_delay_ms(os_err: i32, attempt: usize) -> Option<u64> {
+    match os_err {
+        32 => [10, 25, 50, 100].get(attempt).copied(),
+        5 => [10, 25].get(attempt).copied(),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -305,9 +400,9 @@ fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
 
     let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
     let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    const ERROR_SHARING_VIOLATION: i32 = 32;
 
-    for attempt in 0..4 {
+    let mut attempt = 0usize;
+    loop {
         let ok = unsafe {
             MoveFileExW(
                 src_w.as_ptr(),
@@ -319,13 +414,13 @@ fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < 3 {
-            std::thread::sleep(std::time::Duration::from_millis(25));
+        if let Some(delay_ms) = err.raw_os_error().and_then(|code| win_replace_retry_delay_ms(code, attempt)) {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            attempt += 1;
             continue;
         }
         return Err(err);
     }
-    Err(std::io::Error::last_os_error())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -519,5 +614,50 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(is_private_dir(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn win_system32_exe_from_handles_sysroot_segments_and_fallback() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            win_system32_exe_from(Some(OsStr::new("C:\\Windows")), "cmd.exe"),
+            PathBuf::from("C:\\Windows").join("System32").join("cmd.exe")
+        );
+        assert_eq!(
+            win_system32_exe_from(
+                Some(OsStr::new("C:\\Windows")),
+                "WindowsPowerShell\\v1.0\\powershell.exe"
+            ),
+            PathBuf::from("C:\\Windows")
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        );
+        assert_eq!(
+            win_system32_exe_from(Some(OsStr::new("C:\\Windows")), "wbem/wmic.exe"),
+            PathBuf::from("C:\\Windows").join("System32").join("wbem").join("wmic.exe")
+        );
+        assert_eq!(win_system32_exe_from(None, "cmd.exe"), PathBuf::from("cmd.exe"));
+        assert_eq!(
+            win_system32_exe_from(Some(OsStr::new("")), "WindowsPowerShell\\v1.0\\powershell.exe"),
+            PathBuf::from("powershell.exe")
+        );
+        assert_eq!(win_system32_exe_from(None, "wbem/wmic.exe"), PathBuf::from("wmic.exe"));
+    }
+
+    #[test]
+    fn win_replace_retry_delay_ms_matches_backoff_schedule() {
+        assert_eq!(
+            (0..5).map(|i| win_replace_retry_delay_ms(32, i)).collect::<Vec<_>>(),
+            vec![Some(10), Some(25), Some(50), Some(100), None]
+        );
+        assert_eq!(
+            (0..3).map(|i| win_replace_retry_delay_ms(5, i)).collect::<Vec<_>>(),
+            vec![Some(10), Some(25), None]
+        );
+        assert_eq!(win_replace_retry_delay_ms(2, 0), None);
+        assert_eq!(win_replace_retry_delay_ms(183, 0), None);
     }
 }
