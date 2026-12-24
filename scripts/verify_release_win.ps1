@@ -223,6 +223,157 @@ server.serve_forever()
                 throw "office.exe doctor produced no output under $Shell"
             }
 
+            Write-Host "==> Testing isolated hooks, doctor, and TCP delivery under $Shell"
+            $SmokeRoot = Join-Path $TempRoot "smoke-$ShellSlug"
+            $SmokeConfigDir = Join-Path $SmokeRoot "config"
+            $SmokeRuntimeDir = Join-Path $SmokeRoot "runtime"
+            New-Item -ItemType Directory -Path $SmokeConfigDir -Force | Out-Null
+            New-Item -ItemType Directory -Path $SmokeRuntimeDir -Force | Out-Null
+
+            $SmokeClaudeSettings = Join-Path $SmokeRoot "claude\settings.json"
+            $SmokeGeminiDir = Join-Path $SmokeRoot "gemini"
+            $SmokeOpencodeDir = Join-Path $SmokeRoot "opencode"
+            $SmokeSocket = Join-Path $SmokeRuntimeDir "office.sock"
+
+            $SmokeEnvNames = @(
+                "OFFICE_CONFIG_DIR",
+                "OFFICE_CLAUDE_SETTINGS",
+                "OFFICE_GEMINI_PLUGINS",
+                "OFFICE_OPENCODE_PLUGINS",
+                "OFFICE_RUNTIME_DIR",
+                "OFFICE_SOCKET"
+            )
+            $SavedSmokeEnv = @{}
+            foreach ($EnvName in $SmokeEnvNames) {
+                $SavedSmokeEnv[$EnvName] = [Environment]::GetEnvironmentVariable($EnvName, "Process")
+            }
+            $TcpListener = $null
+
+            try {
+                [Environment]::SetEnvironmentVariable("OFFICE_CONFIG_DIR", $SmokeConfigDir, "Process")
+                [Environment]::SetEnvironmentVariable("OFFICE_CLAUDE_SETTINGS", $SmokeClaudeSettings, "Process")
+                [Environment]::SetEnvironmentVariable("OFFICE_GEMINI_PLUGINS", $SmokeGeminiDir, "Process")
+                [Environment]::SetEnvironmentVariable("OFFICE_OPENCODE_PLUGINS", $SmokeOpencodeDir, "Process")
+                [Environment]::SetEnvironmentVariable("OFFICE_RUNTIME_DIR", $SmokeRuntimeDir, "Process")
+                [Environment]::SetEnvironmentVariable("OFFICE_SOCKET", $SmokeSocket, "Process")
+
+                $OfficeExe = Join-Path $InstallDir "office.exe"
+                $HookExe = Join-Path $InstallDir "office-hook.exe"
+
+                for ($Pass = 1; $Pass -le 2; $Pass++) {
+                    & $OfficeExe install-hooks --claude --antigravity --opencode
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "office.exe install-hooks (pass $Pass) under $Shell exited with $LASTEXITCODE"
+                    }
+                }
+
+                $OpencodeTs = Join-Path $SmokeOpencodeDir "agent-office.ts"
+                $OpencodeProto = Join-Path $SmokeOpencodeDir "agent-office-protocol.mjs"
+                $AgPluginJson = Join-Path $SmokeGeminiDir "agent-office\plugin.json"
+                $AgHooksJson = Join-Path $SmokeGeminiDir "agent-office\hooks.json"
+
+                foreach ($HookFile in @($SmokeClaudeSettings, $OpencodeTs, $OpencodeProto, $AgPluginJson, $AgHooksJson)) {
+                    if (-not (Test-Path -LiteralPath $HookFile -PathType Leaf)) {
+                        throw "Missing installed hook file under ${Shell}: $HookFile"
+                    }
+                    $HookContent = [System.IO.File]::ReadAllText($HookFile, [System.Text.Encoding]::UTF8)
+                    if ($HookContent.Contains('\\?\')) {
+                        throw "Hook file contains verbatim prefix '\\?\' under ${Shell}: $HookFile"
+                    }
+                }
+                $ClaudeContent = [System.IO.File]::ReadAllText($SmokeClaudeSettings, [System.Text.Encoding]::UTF8)
+                if (-not $ClaudeContent.Contains("office-hook.exe")) {
+                    throw "Claude settings.json missing office-hook.exe under $Shell"
+                }
+
+                $TcpListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+                $TcpListener.Start()
+                $ListenPort = ([System.Net.IPEndPoint]$TcpListener.LocalEndpoint).Port
+                [System.IO.File]::WriteAllText($SmokeSocket, "127.0.0.1:$ListenPort", [System.Text.UTF8Encoding]::new($false))
+
+                $HookOut = ('{"session_id":"ci-smoke","cwd":"C:\\work"}' | & $HookExe --source claude --hook-event SessionStart | Out-String)
+                if ($LASTEXITCODE -ne 0) {
+                    throw "office-hook.exe exited with $LASTEXITCODE under $Shell"
+                }
+                if (-not [string]::IsNullOrEmpty($HookOut)) {
+                    throw "office-hook.exe produced unexpected stdout under ${Shell}: $HookOut"
+                }
+
+                $Deadline = [DateTime]::UtcNow.AddSeconds(3)
+                $ReceivedLine = $null
+                while ([DateTime]::UtcNow -lt $Deadline) {
+                    if (-not $TcpListener.Pending()) {
+                        Start-Sleep -Milliseconds 20
+                        continue
+                    }
+                    $Client = $TcpListener.AcceptTcpClient()
+                    try {
+                        $Client.ReceiveTimeout = 1000
+                        $Reader = [System.IO.StreamReader]::new($Client.GetStream(), [System.Text.Encoding]::UTF8)
+                        $Candidate = $Reader.ReadLine()
+                        if (-not [string]::IsNullOrWhiteSpace($Candidate)) {
+                            $ReceivedLine = $Candidate
+                            break
+                        }
+                    }
+                    finally {
+                        $Client.Close()
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($ReceivedLine)) {
+                    throw "Timed out waiting for office-hook.exe TCP payload under $Shell"
+                }
+
+                $Msg = $ReceivedLine | ConvertFrom-Json
+                Assert-Exact -Actual ([string]$Msg.source) -Expected "claude" -Label "$Shell TCP hook source"
+                Assert-Exact -Actual ([string]$Msg.hook_event) -Expected "SessionStart" -Label "$Shell TCP hook_event"
+                Assert-Exact -Actual ([string]$Msg.payload.session_id) -Expected "ci-smoke" -Label "$Shell TCP payload.session_id"
+
+                $IsoDoctorOut = (& $OfficeExe doctor 2>&1 | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0) {
+                    throw "isolated office.exe doctor exited with $LASTEXITCODE under $Shell"
+                }
+                if ([string]::IsNullOrWhiteSpace($IsoDoctorOut)) {
+                    throw "isolated office.exe doctor produced no output under $Shell"
+                }
+                if (-not $IsoDoctorOut.Contains("[listening]")) {
+                    throw "isolated office.exe doctor missing [listening] under ${Shell}:`n$IsoDoctorOut"
+                }
+                if ($IsoDoctorOut.Contains("no --version answer")) {
+                    throw "isolated office.exe doctor reported 'no --version answer' under ${Shell}:`n$IsoDoctorOut"
+                }
+                if ($IsoDoctorOut -match '(?m)^--\s+(claude hooks|antigravity|opencode|hook in)\b.*missing' -or $IsoDoctorOut -match '(?m)^--\s+hook in\b') {
+                    throw "isolated office.exe doctor reported missing or broken hook under ${Shell}:`n$IsoDoctorOut"
+                }
+
+                $TcpListener.Stop()
+                $TcpListener = $null
+
+                & $OfficeExe install-hooks --uninstall --claude --antigravity --opencode
+                if ($LASTEXITCODE -ne 0) {
+                    throw "office.exe install-hooks --uninstall under $Shell exited with $LASTEXITCODE"
+                }
+                foreach ($RemovedFile in @($OpencodeTs, $OpencodeProto, $AgPluginJson, $AgHooksJson)) {
+                    if (Test-Path -LiteralPath $RemovedFile) {
+                        throw "Plugin file still exists after uninstall under ${Shell}: $RemovedFile"
+                    }
+                }
+                if (Test-Path -LiteralPath $SmokeClaudeSettings -PathType Leaf) {
+                    $ClaudeAfter = [System.IO.File]::ReadAllText($SmokeClaudeSettings, [System.Text.Encoding]::UTF8)
+                    if ($ClaudeAfter.Contains("office-hook.exe") -or $ClaudeAfter.Contains("OFFICE_SOURCE=")) {
+                        throw "Claude settings.json still contains office hook after uninstall under $Shell"
+                    }
+                }
+            }
+            finally {
+                if ($null -ne $TcpListener) {
+                    try { $TcpListener.Stop() } catch {}
+                }
+                foreach ($EnvName in $SmokeEnvNames) {
+                    [Environment]::SetEnvironmentVariable($EnvName, $SavedSmokeEnv[$EnvName], "Process")
+                }
+            }
+
             $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
             $NormInstall = $InstallDir.TrimEnd('\', '/')
             $PathHits = @($UserPath -split ";" | Where-Object { $_ -and ($_.TrimEnd('\', '/') -ieq $NormInstall) })
