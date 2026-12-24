@@ -202,9 +202,8 @@ fn ps_comm_cmd(pid: u32) -> Option<(String, String)> {
     let filter = format!("PID eq {pid}");
     let mut cmd = Command::new(paths::win_system32_exe("tasklist.exe"));
     cmd.args(["/FI", &filter, "/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    let out = hide_window(&mut cmd).output().ok()?;
+        .stdin(Stdio::null());
+    let out = super::output_with_timeout(hide_window(&mut cmd), Duration::from_secs(2))?;
     if !out.status.success() {
         return None;
     }

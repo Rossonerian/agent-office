@@ -286,7 +286,15 @@ fn format_windows_hook_command(source: &str, hook: &str, extra: &str) -> anyhow:
     if stripped.is_empty() {
         anyhow::bail!("empty hook path");
     }
-    let has_unsafe = |s: &str| s.chars().any(|c| matches!(c, '"' | '%' | '!') || c.is_control());
+    if stripped.starts_with(r"\\") {
+        anyhow::bail!(
+            "refusing UNC hook path {stripped:?}: office-hook must be installed on a local drive"
+        );
+    }
+    let has_unsafe = |s: &str| {
+        s.chars()
+            .any(|c| matches!(c, '"' | '%' | '!' | '$' | '`') || c.is_control())
+    };
     if has_unsafe(&stripped) || has_unsafe(extra) {
         anyhow::bail!("refusing unsafe characters in Windows hook command");
     }
@@ -2722,19 +2730,68 @@ mod tests {
             format_windows_hook_command("claude", r"\\?\C:\Program Files\office-hook.exe", " --permission").unwrap(),
             r#""C:\Program Files\office-hook.exe" --source claude --permission"#
         );
-        assert_eq!(
-            format_windows_hook_command("antigravity", r"\\?\unc\nas\bin\office-hook.exe", " --hook-event Stop").unwrap(),
-            r#""\\nas\bin\office-hook.exe" --source antigravity --hook-event Stop"#
-        );
-        // Metacharacters and control characters fail closed
-        for bad_hook in [r#"C:\a"b\hook.exe"#, r"C:\a%PATH%\hook.exe", r"C:\a!VAR!\hook.exe", "C:\\a\nb\\hook.exe", ""] {
+        // UNC paths are rejected (Git Bash collapses \\server and UNC hooks are unsafe)
+        for unc in [r"\\?\unc\nas\bin\office-hook.exe", r"\\nas\bin\office-hook.exe"] {
+            let err = format_windows_hook_command("antigravity", unc, " --hook-event Stop").unwrap_err();
+            assert!(
+                err.to_string().contains("local drive"),
+                "expected local drive message for {unc:?}, got: {err}"
+            );
+        }
+        // Metacharacters (including Git Bash $ and `) and control characters fail closed
+        for bad_hook in [
+            r#"C:\a"b\hook.exe"#,
+            r"C:\a%PATH%\hook.exe",
+            r"C:\a!VAR!\hook.exe",
+            r"C:\a$VAR\hook.exe",
+            r"C:\a`id`\hook.exe",
+            "C:\\a\nb\\hook.exe",
+            "",
+        ] {
             assert!(format_windows_hook_command("claude", bad_hook, "").is_err(), "expected err for hook {bad_hook:?}");
         }
-        for bad_extra in [r#" --arg "x""#, " --arg %OS%", " --arg !OS!", " --arg\n"] {
+        for bad_extra in [r#" --arg "x""#, " --arg %OS%", " --arg !OS!", " --arg $HOME", " --arg `id`", " --arg\n"] {
             assert!(format_windows_hook_command("claude", r"C:\hook.exe", bad_extra).is_err(), "expected err for extra {bad_extra:?}");
         }
         for bad_source in ["", "claude!", "claude hook", "a/b", "a\"b"] {
             assert!(format_windows_hook_command(bad_source, r"C:\hook.exe", "").is_err(), "expected err for source {bad_source:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_hook_version_bounds_output_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tmpdir("probe-hook-version");
+
+        // 1. Prints >64 KiB then exits: returns within timeout with truncated version
+        let flood = d.join("flood-hook");
+        std::fs::write(
+            &flood,
+            "#!/bin/sh\nprintf 'office-hook '\ndd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'a'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&flood, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let start = std::time::Instant::now();
+        let res = probe_hook_version(&flood);
+        assert!(start.elapsed() < Duration::from_secs(2), "flood hook took too long");
+        let ver = res.expect("flood hook should return truncated version");
+        assert!(ver.len() <= 256, "version should be bounded, got len {}", ver.len());
+        assert!(!ver.is_empty());
+
+        // 2. Sleeps longer than the 1 s timeout: killed and returns None within ~2 s
+        let slow = d.join("slow-hook");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let start = std::time::Instant::now();
+        let slow_res = probe_hook_version(&slow);
+        let elapsed = start.elapsed();
+        assert_eq!(slow_res, None);
+        assert!(elapsed < Duration::from_secs(2), "slow hook took too long: {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

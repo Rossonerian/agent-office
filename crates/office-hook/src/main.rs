@@ -389,4 +389,31 @@ mod tests {
             std::io::ErrorKind::InvalidData
         );
     }
+
+    #[test]
+    fn read_regular_decision_file_caps_oversized_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("office-hook-decision-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing");
+        assert_eq!(read_regular_decision_file(&missing, 64), None);
+
+        let small = dir.join("small");
+        std::fs::write(&small, "allow\n").unwrap();
+        assert_eq!(read_regular_decision_file(&small, 64).as_deref(), Some("allow\n"));
+
+        let over = dir.join("over");
+        std::fs::write(&over, "abcdefghij").unwrap();
+        assert_eq!(read_regular_decision_file(&over, 4).as_deref(), Some("abcd"));
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            assert_eq!(read_regular_decision_file(&link, 64), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

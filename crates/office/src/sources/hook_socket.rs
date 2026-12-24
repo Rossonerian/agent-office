@@ -134,13 +134,11 @@ fn is_office_tasklist_csv(stdout: &str) -> bool {
 #[cfg(windows)]
 fn is_office_process_win(pid: u32) -> bool {
     let filter = format!("PID eq {pid}");
-    std::process::Command::new(paths::win_system32_exe("tasklist.exe"))
-        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+    let mut cmd = std::process::Command::new(paths::win_system32_exe("tasklist.exe"));
+    cmd.args(["/FI", &filter, "/FO", "CSV", "/NH"])
         .creation_flags(CREATE_NO_WINDOW)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
+        .stdin(std::process::Stdio::null());
+    super::output_with_timeout(&mut cmd, Duration::from_secs(2))
         .is_some_and(|o| o.status.success() && is_office_tasklist_csv(&String::from_utf8_lossy(&o.stdout)))
 }
 
