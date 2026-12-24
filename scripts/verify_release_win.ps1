@@ -422,6 +422,7 @@ server.serve_forever()
         $HeadSha = (& git -C $ScoopCurrent rev-parse HEAD).Trim()
         Assert-Exact -Actual $HeadSha -Expected $PinnedScoopSha -Label "Pinned Scoop HEAD SHA"
         $ScoopShims = Join-Path $ScoopRoot "shims"
+        New-Item -ItemType Directory -Path $ScoopShims -Force | Out-Null
         $env:PATH = "$ScoopShims;$env:PATH"
         $ScoopRunner = Join-Path $ScoopCurrent "bin\scoop.ps1"
     }

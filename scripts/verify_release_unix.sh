@@ -221,8 +221,12 @@ SERVER_PID="$!"
 
 WAIT_TICKS=0
 while [ ! -s "$PORT_FILE" ]; do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        echo "error: loopback HTTP server exited before it was ready" >&2
+        exit 1
+    fi
     WAIT_TICKS=$((WAIT_TICKS + 1))
-    if [ "$WAIT_TICKS" -ge 100 ]; then
+    if [ "$WAIT_TICKS" -ge 600 ]; then
         echo "error: timed out waiting for loopback HTTP server" >&2
         exit 1
     fi

@@ -224,6 +224,7 @@ jobs:
 
           try {
             New-Item -ItemType Directory -Path (Split-Path $ScoopDir -Parent) -Force | Out-Null
+            New-Item -ItemType Directory -Path $ShimsDir -Force | Out-Null
             git clone https://github.com/ScoopInstaller/Scoop $ScoopDir
             if ($LASTEXITCODE -ne 0) { throw "git clone Scoop failed" }
             git -C $ScoopDir checkout --detach fdd8f6a77e42e9650a53b0a6f033b92f263e6dc5
