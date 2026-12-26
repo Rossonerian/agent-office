@@ -280,3 +280,35 @@ to fix. Common cases:
 - **Blocky picture or unsupported terminal**: pass `office --text` for full-parity text mode, `office --ascii` for ASCII glyphs, or launch the native desktop app with `office desktop`.
 - `office config` prints the settings that are actually in effect; `office demo` (or `office desktop --demo`) runs with fake
   agents so you can try every key safely.
+
+## Rolling back a bad release
+
+office_mode has no server, so a rollback means two things: point users back at the last good
+version, and stop new installs from picking up the bad one. Replace `vX.Y.Z` with the last good tag
+and `vBAD` with the bad one.
+
+### Pin a single machine to the last good version
+
+| Install method | Command |
+|---|---|
+| Shell (macOS/Linux) | `curl -fsSL https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.sh \| sh -s -- --version vX.Y.Z` |
+| PowerShell (Windows) | `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/install.ps1))) -Version vX.Y.Z` |
+| Scoop (Windows) | `scoop uninstall office_mode`, then `scoop install https://github.com/Rossonerian/agent-office/releases/download/vX.Y.Z/office_mode.json` |
+| Homebrew | Wait for the tap rollback below, then `brew update && brew reinstall office_mode`. |
+
+Your config, themes, sprites and whiteboard live in the config directory, not next to the
+binaries, so reinstalling an older version keeps them. Run `office install-hooks` after the
+reinstall so the agent hooks point at the restored `office-hook`, then run `office doctor`.
+
+### Stop new installs from getting the bad version (maintainer)
+
+1. Mark the bad release as a pre-release so `releases/latest` (used by `install.sh`,
+   `install.ps1` and the Scoop URL) falls back to the last good one:
+   `gh release edit vBAD --prerelease --repo Rossonerian/agent-office`.
+   Check it: `gh release view --repo Rossonerian/agent-office` must show `vX.Y.Z`.
+2. Roll the Homebrew formula back. In `Rossonerian/homebrew-tap`, revert the
+   `chore: update office_mode to BAD` commit (`git revert <sha>`) and push it.
+   Check it: `brew update && brew info office_mode` shows `X.Y.Z`.
+3. Do not delete the bad tag or its assets: existing Scoop and pinned installs still reference
+   them by URL. Ship the fix as a new patch version instead of re-using `vBAD`.
+4. Say what happened in the release notes of `vBAD` and of the fix release.

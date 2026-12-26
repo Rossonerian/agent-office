@@ -1,0 +1,15 @@
+# cargo-audit configuration (read by `cargo audit` in CI, see .github/workflows/ci.yml).
+# Every ignore needs a reason and a trigger for removing it.
+
+[advisories]
+ignore = [
+    # quick-xml 0.30 (RUSTSEC-2026-0194, RUSTSEC-2026-0195): pulled in only on Linux by
+    # eframe/accesskit -> accesskit_unix -> atspi-common -> zbus-lockstep -> zbus_xml.
+    # atspi-common uses it from the `#[validate]` proc macro and its own #[cfg(test)] module,
+    # which parse the crate's bundled D-Bus XML at compile time. office_mode never parses
+    # untrusted XML with it at runtime.
+    # Remove when eframe moves to an atspi release that drops zbus-lockstep or uses
+    # quick-xml >= 0.41 (re-check on every eframe upgrade).
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]

@@ -107,6 +107,26 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  audit:
+    name: Dependency audit (RustSec)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install cargo-audit (pinned)
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      # Fails on any vulnerability advisory for a crate in Cargo.lock.
+      # Unmaintained/unsound/yanked advisories are reported as warnings;
+      # see docs/production-readiness.md for the current list and triggers.
+      - name: Audit Cargo.lock
+        run: cargo audit
+
   prepare:
     name: Resolve package tag
     runs-on: ubuntu-latest
