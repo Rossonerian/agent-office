@@ -1,12 +1,12 @@
 {
-  "version": "2.0.0",
+  "version": "__GENERATED_AT_RELEASE__",
   "description": "Pixel-art terminal office for your AI coding agents",
   "homepage": "https://github.com/Rossonerian/agent-office",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Rossonerian/agent-office/releases/download/v2.0.0/office_mode-v2.0.0-x86_64-pc-windows-msvc.zip",
-      "hash": "ed9719a389c7cf71ca5c8e19b9a5a883c6dcfeeb790aa32d140d1b8c148dbaa3"
+      "url": "__GENERATED_AT_RELEASE__",
+      "hash": "__GENERATED_AT_RELEASE__"
     }
   },
   "bin": [
@@ -17,6 +17,15 @@
       "office.exe",
       "office_mode"
     ]
+  ],
+  "shortcuts": [
+    [
+      "office-desktop.exe",
+      "Agent Office"
+    ]
+  ],
+  "notes": [
+    "Run 'office setup' to wire agent hooks, then 'office doctor' to verify your installation."
   ],
   "checkver": "github",
   "autoupdate": {

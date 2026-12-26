@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,29 +20,118 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Check install script syntax
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Check shell script syntax
         if: matrix.os == 'ubuntu-latest'
-        run: sh -n scripts/install.sh
+        run: |
+          sh -n scripts/install.sh
+          sh -n scripts/verify_release_unix.sh
 
-      - name: Check PowerShell install script syntax
+      - name: Check PowerShell script syntax
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          $errors = $null
-          $path = (Resolve-Path scripts/install.ps1).Path
-          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
-          if ($errors) { $errors | ForEach-Object { Write-Host $_ }; exit 1 }
+          foreach ($script in @("scripts/install.ps1", "scripts/verify_release_win.ps1")) {
+            $errors = $null
+            $path = (Resolve-Path $script).Path
+            [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+            if ($errors) { $errors | ForEach-Object { Write-Host $_ }; exit 1 }
+          }
+
+      - name: Check version parity and packaging scripts
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 - <<'PY'
+          import json
+          import plistlib
+          import subprocess
+          import tempfile
+          import tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = cargo["workspace"]["package"]["version"]
+          lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          for name in ("office-core", "office-hook", "office", "office-desktop"):
+              matches = [p["version"] for p in lock["package"] if p["name"] == name]
+              assert matches == [ver], f"Cargo.lock mismatch for {name}: {matches} != {ver}"
+
+          with Path("packaging/macos/Info.plist").open("rb") as fh:
+              plist = plistlib.load(fh)
+          assert plist["CFBundleShortVersionString"] == ver, f"Info.plist short version mismatch: {plist['CFBundleShortVersionString']}"
+          assert plist["CFBundleVersion"] == ver, f"Info.plist bundle version mismatch: {plist['CFBundleVersion']}"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_dir = Path(tmp)
+              sums = tmp_dir / "SHA256SUMS.txt"
+              out = tmp_dir / "office_mode.json"
+              fake_hash = "a" * 64
+              sums.write_text(f"{fake_hash}  office_mode-v{ver}-x86_64-pc-windows-msvc.zip\n", encoding="utf-8")
+              subprocess.run(
+                  [
+                      "python3",
+                      "scripts/build_scoop_manifest.py",
+                      "packaging/scoop/office_mode.json",
+                      f"v{ver}",
+                      str(sums),
+                      str(out),
+                  ],
+                  check=True,
+              )
+              manifest = json.loads(out.read_text(encoding="utf-8"))
+              assert manifest["version"] == ver
+              assert manifest["architecture"]["64bit"]["hash"] == fake_hash
+              assert "__GENERATED_AT_RELEASE__" not in out.read_text(encoding="utf-8")
+          PY
+          python3 -m py_compile scripts/build_scoop_manifest.py scripts/update_homebrew_formula.py
+
+      - name: Run OpenCode protocol tests
+        run: node --test crates/office/tests/opencode-protocol.test.mjs
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  prepare:
+    name: Resolve package tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Read Cargo.toml version
+        id: ver
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          ver = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag=v{ver}\n")
+          PY
+
+  package-verify:
+    needs: [test, prepare]
+    uses: ./.github/workflows/build-verify.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}

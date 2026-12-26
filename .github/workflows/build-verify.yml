@@ -1,0 +1,214 @@
+name: Build and Verify
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.1.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            archive: tar.gz
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        timeout-minutes: 10
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y gcc-aarch64-linux-gnu
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --workspace --locked --target "$TARGET"
+
+      - name: Package release archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          STAGE="stage"
+          ARCHIVE="office_mode-${TAG}-${TARGET}.tar.gz"
+          mkdir -p "$STAGE" dist
+          cp "target/${TARGET}/release/office" "$STAGE/"
+          cp "target/${TARGET}/release/office-hook" "$STAGE/"
+          cp "target/${TARGET}/release/office-desktop" "$STAGE/"
+          cp -R assets "$STAGE/assets"
+          cp LICENSE README.md "$STAGE/"
+          chmod +x "$STAGE/office" "$STAGE/office-hook" "$STAGE/office-desktop"
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            APP_DIR="$STAGE/Agent Office.app/Contents"
+            mkdir -p "$APP_DIR/MacOS" "$APP_DIR/Resources"
+            cp "target/${TARGET}/release/office-desktop" "$APP_DIR/MacOS/office-desktop"
+            chmod +x "$APP_DIR/MacOS/office-desktop"
+            cp "packaging/macos/Info.plist" "$APP_DIR/Info.plist"
+            cp -R assets "$APP_DIR/Resources/assets"
+          elif [[ "$TARGET" == *-unknown-linux-gnu ]]; then
+            cp "packaging/linux/office-desktop.desktop" "$STAGE/office-desktop.desktop"
+          fi
+          tar -czf "dist/${ARCHIVE}" -C "$STAGE" .
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          else
+            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          fi
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $Tag = $env:TAG
+          $Target = $env:TARGET
+          $Stage = "stage"
+          $Archive = "office_mode-$Tag-$Target.zip"
+          New-Item -ItemType Directory -Path $Stage, "dist" -Force | Out-Null
+          Copy-Item "target\$Target\release\office.exe" "$Stage\"
+          Copy-Item "target\$Target\release\office-hook.exe" "$Stage\"
+          Copy-Item "target\$Target\release\office-desktop.exe" "$Stage\"
+          Copy-Item "assets" "$Stage\assets" -Recurse
+          Copy-Item "LICENSE", "README.md" "$Stage\"
+          "@echo off`r`nstart `"`" `"%~dp0office-desktop.exe`" %*`r`n" | Out-File -FilePath "$Stage\Launch Agent Office.cmd" -Encoding ascii
+          Compress-Archive -Path "$Stage\*" -DestinationPath "dist\$Archive" -Force
+          $Hash = (Get-FileHash -Path "dist\$Archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$Hash  $Archive" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  assemble:
+    name: Assemble release bundle
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: dist-*
+          path: bundle
+          merge-multiple: true
+
+      - name: Build SHA256SUMS.txt
+        run: |
+          cd bundle
+          awk 1 ./*.sha256 | tr -d '\r' | awk 'NF' | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 5
+          rm -f ./*.sha256
+          cat SHA256SUMS.txt
+
+      - name: Build Scoop manifest
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python3 scripts/build_scoop_manifest.py packaging/scoop/office_mode.json "$TAG" bundle/SHA256SUMS.txt bundle/office_mode.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundle
+          path: bundle/*
+          if-no-files-found: error
+
+  verify:
+    name: Verify (${{ matrix.target }})
+    needs: assemble
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            os_kind: unix
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            os_kind: unix
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            os_kind: unix
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            os_kind: unix
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            os_kind: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+          path: bundle
+
+      - name: Verify release bundle (Unix)
+        if: matrix.os_kind == 'unix'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: sh scripts/verify_release_unix.sh "$TAG" "$TARGET" bundle
+
+      - name: Verify release bundle (Windows)
+        if: matrix.os_kind == 'windows'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: pwsh -NoProfile -File scripts/verify_release_win.ps1 -Tag "$env:TAG" -BundleDir bundle -BootstrapPinnedScoop

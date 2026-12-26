@@ -1,17 +1,25 @@
 //! agy-route watcher: `ps` scan of live routers (1 s), slot/worker lock files, dry-run capacity (5 s),
 //! and the audit log tail (~/.claude/run/agy-route.log.jsonl) for failed calls.
 use super::basename;
-use office_core::model::{AgentKind, AgentState, Alert, AlertLevel, CreditsStatus, FailureInfo, QueueTicket, ReportKind, RouterExtra, RouterStatus};
-use office_core::{config::Config, paths, AgentId, Event, EventKind, SourceKind};
+#[cfg(unix)]
+use office_core::model::{AgentKind, AgentState, QueueTicket};
+use office_core::model::{Alert, AlertLevel, CreditsStatus, FailureInfo, ReportKind, RouterExtra, RouterStatus};
+#[cfg(unix)]
+use office_core::AgentId;
+use office_core::{config::Config, paths, Event, EventKind, SourceKind};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SCAN_EVERY: Duration = Duration::from_secs(1);
 const DRY_RUN_EVERY: Duration = Duration::from_secs(5);
 const DRY_RUN_TIMEOUT: Duration = Duration::from_secs(4);
@@ -62,6 +70,7 @@ pub fn spawn(cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let run_dir = paths::agy_run_dir();
 
+    #[cfg(unix)]
     {
         let (cfg, tx, shared, run_dir) = (cfg.clone(), tx.clone(), shared.clone(), run_dir.clone());
         std::thread::Builder::new().name("agy-scan".into()).spawn(move || scan_loop(cfg, tx, shared, run_dir))?;
@@ -70,7 +79,7 @@ pub fn spawn(cfg: &Config, tx: Sender<Event>) -> anyhow::Result<()> {
         let (cfg_c, route, tx, shared) = (cfg.clone(), cfg.agy_route.clone(), tx.clone(), shared.clone());
         let projects_dir = paths::claude_dir().join("projects");
         std::thread::Builder::new().name("agy-dry-run".into()).spawn(move || {
-            let mut cost_cache: HashMap<PathBuf, (std::time::SystemTime, u64, f64)> = HashMap::new();
+            let mut cost_cache = TranscriptCostCache::default();
             loop {
                 if Path::new(&route).exists() {
                     if let Some(text) = run_dry(&route) {
@@ -341,6 +350,7 @@ pub fn short_model(m: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn has_any_lock(run_dir: &Path) -> bool {
     let has_lock = std::fs::read_dir(run_dir).ok().is_some_and(|rd| {
         rd.flatten().take(16_384).any(|e| {
@@ -361,6 +371,7 @@ fn canon_cwd(p: &str) -> String {
     std::fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string())
 }
 
+#[cfg(unix)]
 #[derive(Clone, PartialEq)]
 struct LiveRouter {
     slot: Option<u32>,
@@ -370,6 +381,7 @@ struct LiveRouter {
     queue_key: Option<(u32, bool)>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn resolve_model(
     role: &str,
     audit_models: &HashMap<String, String>,
@@ -383,6 +395,7 @@ fn resolve_model(
         .cloned()
 }
 
+#[cfg(unix)]
 fn scan_loop(cfg: Config, tx: Sender<Event>, shared: Arc<Mutex<Shared>>, run_dir: PathBuf) {
     let mut live: BTreeMap<u32, LiveRouter> = BTreeMap::new();
     let mut live_orphans: HashSet<u32> = HashSet::new();
@@ -558,34 +571,96 @@ fn scan_loop(cfg: Config, tx: Sender<Event>, shared: Arc<Mutex<Shared>>, run_dir
 
 // ---------------------------------------------------------------- dry run
 
+const MAX_DRY_RUN_READERS: usize = 2;
+const MAX_DRY_RUN_BYTES: usize = 256 * 1024;
+static DRY_RUN_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        if let Ok(mut tk) = Command::new(paths::win_system32_exe("taskkill.exe"))
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match tk.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                    _ => {
+                        let _ = tk.kill();
+                        let _ = tk.wait();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn run_dry(route: &str) -> Option<String> {
-    let mut child = Command::new(route)
-        .args(["--status"])
+    let reader_guard = DetachedReaderGuard::try_acquire(&DRY_RUN_READERS, MAX_DRY_RUN_READERS)?;
+    let mut cmd = Command::new(route);
+    cmd.args(["--status"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_child_tree(&mut child);
+        return None;
+    };
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut s = String::new();
-        let ok = stdout.read_to_string(&mut s).is_ok();
-        let _ = tx.send(ok.then_some(s));
-    });
+    if std::thread::Builder::new()
+        .name("agy-dry-run-reader".into())
+        .spawn(move || {
+            let _guard = reader_guard;
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut ok = true;
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let rem = MAX_DRY_RUN_BYTES.saturating_sub(out.len());
+                        if rem > 0 {
+                            out.extend_from_slice(&buf[..n.min(rem)]);
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(ok.then_some(out));
+        })
+        .is_err()
+    {
+        kill_child_tree(&mut child);
+        return None;
+    }
     let t0 = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if t0.elapsed() < DRY_RUN_TIMEOUT => std::thread::sleep(Duration::from_millis(50)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 return None;
             }
         }
     }
-    rx.recv_timeout(Duration::from_millis(200)).ok().flatten()
+    let bytes = rx.recv_timeout(Duration::from_millis(200)).ok().flatten()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn first_num<T: std::str::FromStr>(s: &str) -> Option<T> {
@@ -907,13 +982,20 @@ fn build_credits_status(
     cfg: &Config,
     projects_dir: &Path,
     shared: &Arc<Mutex<Shared>>,
-    cost_cache: &mut HashMap<PathBuf, (std::time::SystemTime, u64, f64)>,
+    cost_cache: &mut TranscriptCostCache,
 ) -> CreditsStatus {
     let (quota_exhausted, quota_note, reset_hint) = shared
         .lock()
         .map(|s| (s.quota_exhausted, s.quota_note.clone(), s.reset_hint.clone()))
         .unwrap_or_default();
-    let today_cost_usd = today_transcript_cost(cfg, projects_dir, cost_cache);
+    if cost_cache
+        .last_scan
+        .is_none_or(|t| t.elapsed() >= CREDITS_REFRESH_EVERY)
+    {
+        cost_cache.last_total = cost_cache.refresh(cfg, projects_dir);
+        cost_cache.last_scan = Some(Instant::now());
+    }
+    let today_cost_usd = cost_cache.last_total;
     let extra_label = cfg.credits.provider_cmd.as_deref().and_then(run_provider_cmd);
     CreditsStatus {
         today_cost_usd,
@@ -972,19 +1054,145 @@ pub fn update_quota_from_audit(
     }
 }
 
+fn local_day_start_secs(now_secs: u64, hour: u16, min: u16, sec: u16) -> u64 {
+    let elapsed_today = u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec);
+    now_secs.saturating_sub(elapsed_today)
+}
+
 fn today_start_system_time() -> std::time::SystemTime {
-    let now = std::time::SystemTime::now();
     #[cfg(unix)]
     {
+        let now = std::time::SystemTime::now();
         if let Ok(d) = now.duration_since(std::time::UNIX_EPOCH) {
             let secs = d.as_secs() as libc::time_t;
             let mut tm: libc::tm = unsafe { std::mem::zeroed() };
             unsafe { libc::localtime_r(&secs, &mut tm) };
-            let elapsed_today = (tm.tm_hour as u64) * 3600 + (tm.tm_min as u64) * 60 + (tm.tm_sec as u64);
-            return now.checked_sub(Duration::from_secs(elapsed_today)).unwrap_or(now);
+            let day_start_secs = local_day_start_secs(
+                d.as_secs(),
+                tm.tm_hour.max(0) as u16,
+                tm.tm_min.max(0) as u16,
+                tm.tm_sec.max(0) as u16,
+            );
+            return std::time::UNIX_EPOCH + Duration::from_secs(day_start_secs);
         }
+        now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
     }
-    now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
+    #[cfg(windows)]
+    {
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let mut now = std::time::SystemTime::now();
+        for _ in 0..2 {
+            let mut st_before: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+            unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st_before) };
+            now = std::time::SystemTime::now();
+            unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+            if st_before.wYear == st.wYear && st_before.wMonth == st.wMonth && st_before.wDay == st.wDay {
+                break;
+            }
+        }
+        if let Ok(d) = now.duration_since(std::time::UNIX_EPOCH) {
+            let day_start_secs = local_day_start_secs(d.as_secs(), st.wHour, st.wMinute, st.wSecond);
+            return std::time::UNIX_EPOCH + Duration::from_secs(day_start_secs);
+        }
+        now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let now = std::time::SystemTime::now();
+        now.checked_sub(Duration::from_secs(24 * 3600)).unwrap_or(now)
+    }
+}
+
+const MAX_SEEN_KEYS: usize = 16_384;
+const CREDITS_REFRESH_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct FileCostState {
+    offset: u64,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    total: f64,
+    seen: HashMap<Arc<str>, (u64, u64, u64, u64)>,
+    seen_order: VecDeque<Arc<str>>,
+}
+
+#[derive(Default)]
+struct TranscriptCostCache {
+    day_cutoff: Option<std::time::SystemTime>,
+    files: HashMap<PathBuf, FileCostState>,
+    last_scan: Option<Instant>,
+    last_total: f64,
+}
+
+impl TranscriptCostCache {
+    fn refresh(&mut self, cfg: &Config, projects_dir: &Path) -> f64 {
+        self.refresh_with_cutoff(cfg, projects_dir, today_start_system_time())
+    }
+
+    fn refresh_with_cutoff(
+        &mut self,
+        cfg: &Config,
+        projects_dir: &Path,
+        cutoff: std::time::SystemTime,
+    ) -> f64 {
+        let day_changed = match (
+            self.day_cutoff,
+            cutoff.duration_since(std::time::UNIX_EPOCH).ok(),
+        ) {
+            (Some(prev), Some(cur_d)) => prev
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .is_none_or(|prev_d| prev_d.as_secs().abs_diff(cur_d.as_secs()) >= 120),
+            _ => true,
+        };
+        if day_changed {
+            self.files.clear();
+            self.day_cutoff = Some(cutoff);
+        }
+
+        let mut files = Vec::new();
+        collect_recent_jsonl(projects_dir, 0, cutoff, &mut files);
+        let live_paths: HashSet<PathBuf> = files.iter().map(|(p, _, _)| p.clone()).collect();
+        self.files.retain(|p, _| live_paths.contains(p));
+
+        let mut sum = 0.0;
+        for (p, mtime, len) in files {
+            let entry = self.files.entry(p.clone()).or_default();
+            if entry.mtime == Some(mtime) && entry.len == len {
+                sum += entry.total;
+                continue;
+            }
+            if entry.mtime.is_none() || len < entry.offset {
+                entry.offset = 0;
+                entry.total = 0.0;
+                entry.seen.clear();
+                entry.seen_order.clear();
+            }
+            if let Ok(mut f) = std::fs::File::open(&p) {
+                if entry.offset > 0 && f.seek(SeekFrom::Start(entry.offset)).is_err() {
+                    entry.offset = 0;
+                    entry.total = 0.0;
+                    entry.seen.clear();
+                    entry.seen_order.clear();
+                }
+                let budget = (16u64 << 20).saturating_sub(entry.offset);
+                let mut reader = std::io::BufReader::new(f.take(budget));
+                let read_bytes = accumulate_transcript_cost(
+                    &mut reader,
+                    &mut entry.seen,
+                    &mut entry.seen_order,
+                    &mut entry.total,
+                    cfg,
+                    true,
+                );
+                entry.offset += read_bytes;
+                entry.len = len;
+                entry.mtime = Some(mtime);
+            }
+            sum += entry.total;
+        }
+        sum
+    }
 }
 
 fn collect_recent_jsonl(dir: &Path, depth: u32, cutoff: std::time::SystemTime, out: &mut Vec<(PathBuf, std::time::SystemTime, u64)>) {
@@ -1004,13 +1212,30 @@ fn collect_recent_jsonl(dir: &Path, depth: u32, cutoff: std::time::SystemTime, o
     }
 }
 
-fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
-    let Ok(f) = std::fs::File::open(path) else { return 0.0 };
-    let reader = std::io::BufReader::new(f.take(16 << 20));
-    let mut seen: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
-    let mut total = 0.0;
-    for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+fn accumulate_transcript_cost(
+    reader: &mut impl std::io::BufRead,
+    seen: &mut HashMap<Arc<str>, (u64, u64, u64, u64)>,
+    seen_order: &mut VecDeque<Arc<str>>,
+    total: &mut f64,
+    cfg: &Config,
+    require_newline: bool,
+) -> u64 {
+    let mut buf = Vec::new();
+    let mut consumed = 0u64;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if require_newline && !buf.ends_with(b"\n") {
+            break;
+        }
+        consumed += buf.len() as u64;
+        if !buf.windows(7).any(|w| w == b"\"usage\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else { continue };
         let Some(msg) = v.get("message") else { continue };
         let model = msg.get("model").and_then(Value::as_str).unwrap_or("");
         if model == "<synthetic>" {
@@ -1021,13 +1246,16 @@ fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
         let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
         let cw = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
         let cr = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
-        let key = msg
+        let key_str = msg
             .get("id")
             .and_then(Value::as_str)
             .or_else(|| v.get("uuid").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        let prev = seen.get(&key).copied().unwrap_or((0, 0, 0, 0));
+            .unwrap_or("");
+        let prev = if key_str.is_empty() {
+            (0, 0, 0, 0)
+        } else {
+            seen.get(key_str).copied().unwrap_or((0, 0, 0, 0))
+        };
         if prev == (inp, out, cw, cr) {
             continue;
         }
@@ -1037,11 +1265,33 @@ fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
             cw.saturating_sub(prev.2),
             cr.saturating_sub(prev.3),
         );
-        if !key.is_empty() {
-            seen.insert(key, (prev.0.max(inp), prev.1.max(out), prev.2.max(cw), prev.3.max(cr)));
+        if !key_str.is_empty() {
+            let next = (prev.0.max(inp), prev.1.max(out), prev.2.max(cw), prev.3.max(cr));
+            if let Some(entry) = seen.get_mut(key_str) {
+                *entry = next;
+            } else {
+                let key: Arc<str> = Arc::from(key_str);
+                seen.insert(Arc::clone(&key), next);
+                seen_order.push_back(key);
+                while seen_order.len() > MAX_SEEN_KEYS {
+                    if let Some(old) = seen_order.pop_front() {
+                        seen.remove(&old);
+                    }
+                }
+            }
         }
-        total += cfg.cost_usd(model, di, do_, dcw, dcr);
+        *total += cfg.cost_usd(model, di, do_, dcw, dcr);
     }
+    consumed
+}
+
+fn transcript_file_cost(cfg: &Config, path: &Path) -> f64 {
+    let Ok(f) = std::fs::File::open(path) else { return 0.0 };
+    let mut reader = std::io::BufReader::new(f.take(16 << 20));
+    let mut seen: HashMap<Arc<str>, (u64, u64, u64, u64)> = HashMap::new();
+    let mut seen_order: VecDeque<Arc<str>> = VecDeque::new();
+    let mut total = 0.0;
+    accumulate_transcript_cost(&mut reader, &mut seen, &mut seen_order, &mut total, cfg, false);
     total
 }
 
@@ -1069,43 +1319,114 @@ pub fn today_transcript_cost(
     sum
 }
 
+const MAX_DETACHED_READERS: usize = 4;
+static DETACHED_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct DetachedReaderGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> DetachedReaderGuard<'a> {
+    fn try_acquire(counter: &'a std::sync::atomic::AtomicUsize, max: usize) -> Option<Self> {
+        let mut cur = counter.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for DetachedReaderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn run_provider_cmd(cmd: &str) -> Option<String> {
+    run_provider_cmd_with_timeout(cmd, Duration::from_secs(2))
+}
+
+fn run_provider_cmd_with_timeout(cmd: &str, timeout: Duration) -> Option<String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let reader_guard = DetachedReaderGuard::try_acquire(&DETACHED_READERS, MAX_DETACHED_READERS)?;
     #[cfg(unix)]
     let mut child = Command::new("sh")
         .args(["-c", trimmed])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
     #[cfg(windows)]
-    let mut child = Command::new("cmd")
+    let mut child = Command::new(paths::win_system32_exe("cmd.exe"))
         .args(["/C", trimmed])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+
+    // Drain stdout to EOF in a detached reader thread so large output never deadlocks or
+    // triggers SIGPIPE, and grandchildren holding stdout open never hang us on timeout.
+    // Cap concurrent detached readers so timed-out grandchildren cannot pile up threads.
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_child_tree(&mut child);
+        return None;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .name("provider-stdout-reader".into())
+        .spawn(move || {
+            let _guard = reader_guard;
+            let mut head = Vec::with_capacity(4096);
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let rem = 4096usize.saturating_sub(head.len());
+                        if rem > 0 {
+                            head.extend_from_slice(&buf[..n.min(rem)]);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(head);
+        })
+        .is_err()
+    {
+        kill_child_tree(&mut child);
+        return None;
+    }
+
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return None;
                 }
-                let mut out = String::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(4096).read_to_string(&mut out);
-                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let bytes = rx.recv_timeout(remaining).ok()?;
+                let out = String::from_utf8_lossy(&bytes);
                 let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
                 return Some(super::short(line, 60));
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 return None;
             }
         }
@@ -1221,6 +1542,7 @@ mod tests {
         ] {
             std::fs::write(d.join("queue").join(name), "").unwrap();
         }
+        #[cfg(unix)]
         assert!(has_any_lock(&d));
         assert_eq!(
             read_queue_tickets(&d),
@@ -1418,6 +1740,157 @@ mod tests {
         let mut cache = HashMap::new();
         let cost = today_transcript_cost(&cfg, &dir, &mut cache);
         assert!(cost > 0.0, "expected positive transcript cost, got {cost}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_provider_cmd_handles_large_stdout_without_sigpipe_or_deadlock() {
+        let out = run_provider_cmd("awk 'BEGIN{for(i=0;i<20000;i++) print \"ok-line\"}'");
+        assert_eq!(out.as_deref(), Some("ok-line"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_provider_cmd_detaches_on_timeout_with_grandchild_holding_stdout() {
+        let start = Instant::now();
+        let out = run_provider_cmd_with_timeout("sleep 5 & echo hello", Duration::from_millis(150));
+        assert!(out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2), "hung waiting on grandchild stdout");
+    }
+
+    #[test]
+    fn transcript_cost_cache_handles_append_truncation_and_rollover() {
+        let dir = std::env::temp_dir().join(format!("office-tcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tf = proj.join("sess.jsonl");
+        let l1 = "{\"uuid\":\"u1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n";
+        let l2 = "{\"uuid\":\"u2\",\"message\":{\"id\":\"m2\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n";
+        std::fs::write(&tf, l1).unwrap();
+
+        let cfg = Config::default();
+        let cutoff = today_start_system_time();
+        let mut cache = TranscriptCostCache::default();
+
+        let c1 = cache.refresh_with_cutoff(&cfg, &dir, cutoff);
+        assert!(c1 > 0.0);
+
+        // Append a second message
+        std::fs::write(&tf, format!("{l1}{l2}")).unwrap();
+        let c2 = cache.refresh_with_cutoff(&cfg, &dir, cutoff);
+        assert!((c2 - 2.0 * c1).abs() < 1e-6, "expected doubled cost after append: c1={c1}, c2={c2}");
+
+        // Truncate back to l1
+        std::fs::write(&tf, l1).unwrap();
+        let c3 = cache.refresh_with_cutoff(&cfg, &dir, cutoff);
+        assert!((c3 - c1).abs() < 1e-6, "expected reset cost after truncation: c1={c1}, c3={c3}");
+
+        // Day rollover clears cache and excludes older files
+        let next_day = cutoff + Duration::from_secs(86_400);
+        let c4 = cache.refresh_with_cutoff(&cfg, &dir, next_day);
+        assert_eq!(c4, 0.0);
+        assert!(cache.files.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accumulate_transcript_cost_evicts_fifo_without_double_counting_newest() {
+        use std::fmt::Write as _;
+        let mut jsonl = String::with_capacity((MAX_SEEN_KEYS + 10) * 120);
+        for i in 0..=MAX_SEEN_KEYS {
+            let _ = writeln!(
+                jsonl,
+                r#"{{"message":{{"id":"m{i}","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":0}}}}}}"#
+            );
+        }
+        // Duplicate of the newest message must not be double-counted.
+        let _ = writeln!(
+            jsonl,
+            r#"{{"message":{{"id":"m{MAX_SEEN_KEYS}","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":0}}}}}}"#
+        );
+
+        let cfg = Config::default();
+        let mut seen: HashMap<Arc<str>, (u64, u64, u64, u64)> = HashMap::new();
+        let mut seen_order: VecDeque<Arc<str>> = VecDeque::new();
+        let mut total = 0.0;
+        let mut reader = std::io::BufReader::new(jsonl.as_bytes());
+        accumulate_transcript_cost(&mut reader, &mut seen, &mut seen_order, &mut total, &cfg, false);
+
+        let expected = (MAX_SEEN_KEYS + 1) as f64 * cfg.cost_usd("claude-sonnet-4-6", 1000, 0, 0, 0);
+        assert!(
+            (total - expected).abs() < 1e-9,
+            "newest message was double-counted: total={total}, expected={expected}"
+        );
+        assert_eq!(seen.len(), MAX_SEEN_KEYS);
+        assert_eq!(seen_order.len(), MAX_SEEN_KEYS);
+        assert!(!seen.contains_key("m0"), "oldest key must be evicted");
+        assert!(
+            seen.contains_key(format!("m{MAX_SEEN_KEYS}").as_str()),
+            "newest key must be retained"
+        );
+    }
+
+    #[test]
+    fn detached_reader_guard_caps_and_releases() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counter = AtomicUsize::new(0);
+        let g1 = DetachedReaderGuard::try_acquire(&counter, 2).expect("1st");
+        let g2 = DetachedReaderGuard::try_acquire(&counter, 2).expect("2nd");
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        assert!(
+            DetachedReaderGuard::try_acquire(&counter, 2).is_none(),
+            "3rd must be rejected at cap"
+        );
+        drop(g1);
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        let g3 = DetachedReaderGuard::try_acquire(&counter, 2).expect("re-acquire after drop");
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        drop(g2);
+        drop(g3);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn local_day_start_secs_subtracts_hms_and_saturates() {
+        let base = 1_700_000_000u64;
+        assert_eq!(local_day_start_secs(base, 0, 0, 0), base);
+        assert_eq!(local_day_start_secs(base, 13, 45, 30), base - (13 * 3600 + 45 * 60 + 30));
+        assert_eq!(local_day_start_secs(base, 23, 59, 59), base - 86_399);
+        assert_eq!(local_day_start_secs(100, 1, 0, 0), 0);
+    }
+
+    #[test]
+    fn transcript_cost_cache_preserves_entries_within_120s_cutoff_jitter() {
+        let dir = std::env::temp_dir().join(format!("office-tjitter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tf = proj.join("sess.jsonl");
+        let l1 = "{\"uuid\":\"u1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n";
+        std::fs::write(&tf, l1).unwrap();
+
+        let cfg = Config::default();
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap();
+        let mut cache = TranscriptCostCache::default();
+
+        let c1 = cache.refresh_with_cutoff(&cfg, &dir, cutoff);
+        assert!(c1 > 0.0);
+        assert_eq!(cache.day_cutoff, Some(cutoff));
+
+        let jitter = cutoff + Duration::from_secs(119);
+        let c2 = cache.refresh_with_cutoff(&cfg, &dir, jitter);
+        assert!((c2 - c1).abs() < 1e-9, "expected jitter <120s to preserve cache: c1={c1}, c2={c2}");
+        assert_eq!(cache.day_cutoff, Some(cutoff));
+
+        let rollover = cutoff + Duration::from_secs(120);
+        let _c3 = cache.refresh_with_cutoff(&cfg, &dir, rollover);
+        assert_eq!(cache.day_cutoff, Some(rollover));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

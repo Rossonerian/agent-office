@@ -18,6 +18,7 @@ const DISCOVER_EVERY_POLLS: u64 = 5;
 const WINDOW: Duration = Duration::from_secs(30 * 60);
 const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
 const CHUNK: u64 = 8 << 20;
+const MAX_CHUNKS_PER_POLL: usize = 4;
 const MAX_PARTIAL_LINE: usize = 16 << 20;
 const MAX_DEPTH: u32 = 4;
 
@@ -73,6 +74,19 @@ struct Session {
     tokens: Option<Tokens>,
     meta_dirty: bool,
     usage_dirty: bool,
+}
+
+fn is_interesting_line(line: &[u8]) -> bool {
+    let interesting = [
+        &b"session_meta"[..],
+        b"turn_context",
+        b"task_started",
+        b"task_complete",
+        b"token_count",
+        b"function_call",
+        b"custom_tool_call",
+    ];
+    interesting.iter().any(|k| line.windows(k.len()).any(|w| w == *k))
 }
 
 impl Session {
@@ -135,8 +149,7 @@ impl Session {
     /// Fold one JSONL line into the session; returns the events this line implies.
     fn apply(&mut self, line: &[u8]) -> Vec<EventKind> {
         let mut out = Vec::new();
-        let interesting = [&b"session_meta"[..], b"turn_context", b"task_started", b"task_complete", b"token_count", b"function_call", b"custom_tool_call"];
-        if !interesting.iter().any(|k| line.windows(k.len()).any(|w| w == *k)) {
+        if !is_interesting_line(line) {
             return out;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else { return out };
@@ -245,6 +258,7 @@ struct FileState {
     session: Session,
     announced_id: Option<String>,
     idled: bool,
+    priming: bool,
 }
 
 pub struct Tailer {
@@ -252,11 +266,12 @@ pub struct Tailer {
     root: PathBuf,
     files: HashMap<PathBuf, FileState>,
     poll_count: u64,
+    chunk: u64,
 }
 
 impl Tailer {
     pub fn new(cfg: Config, root: PathBuf) -> Self {
-        Tailer { cfg, root, files: HashMap::new(), poll_count: 0 }
+        Tailer { cfg, root, files: HashMap::new(), poll_count: 0, chunk: CHUNK }
     }
 
     pub fn poll(&mut self, now: SystemTime) -> Vec<Event> {
@@ -290,21 +305,28 @@ impl Tailer {
                 }
                 continue;
             }
-            let first = !self.files.contains_key(&path);
-            if first {
+            if !self.files.contains_key(&path) {
                 let id = id_from_filename(&path);
                 self.files.insert(
                     path.clone(),
-                    FileState { offset: 0, partial: Vec::new(), session: Session::new(id), announced_id: None, idled: false },
+                    FileState {
+                        offset: 0,
+                        partial: Vec::new(),
+                        session: Session::new(id),
+                        announced_id: None,
+                        idled: false,
+                        priming: true,
+                    },
                 );
             }
-            let evs = self.read_new(&path, first);
+            let (evs, eof) = self.read_new(&path);
             let Some(st) = self.files.get_mut(&path) else { continue };
-            let grew = first || !evs.is_empty() || st.session.meta_dirty || st.session.usage_dirty;
-            if grew {
+            if st.priming {
+                if !eof {
+                    continue;
+                }
+                st.priming = false;
                 st.idled = false;
-            }
-            if first {
                 // Final state only: no history replay.
                 st.session.meta_dirty = true;
                 out.push(ev(st.session.seen()));
@@ -319,6 +341,10 @@ impl Tailer {
                 }
                 st.session.usage_dirty = false;
             } else {
+                let grew = !evs.is_empty() || st.session.meta_dirty || st.session.usage_dirty;
+                if grew {
+                    st.idled = false;
+                }
                 if st.session.meta_dirty {
                     st.session.meta_dirty = false;
                     out.push(ev(st.session.seen()));
@@ -343,23 +369,30 @@ impl Tailer {
     }
 
     /// Read bytes appended since the last offset and fold complete lines into the session.
-    /// Returns per-line events (callers drop them on first sight).
-    fn read_new(&mut self, path: &Path, _first: bool) -> Vec<EventKind> {
+    /// Returns `(events, eof)` where `eof` is true when all bytes up to `len` have been consumed.
+    fn read_new(&mut self, path: &Path) -> (Vec<EventKind>, bool) {
         let mut evs = Vec::new();
-        let Some(st) = self.files.get_mut(path) else { return evs };
-        let Ok(mut f) = std::fs::File::open(path) else { return evs };
+        let Some(st) = self.files.get_mut(path) else { return (evs, false) };
+        let Ok(mut f) = std::fs::File::open(path) else { return (evs, false) };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if len < st.offset {
             st.offset = 0;
             st.partial.clear();
         }
-        if len == st.offset || f.seek(SeekFrom::Start(st.offset)).is_err() {
-            return evs;
+        if len == st.offset {
+            return (evs, true);
         }
-        loop {
-            let mut buf = Vec::new();
-            let n = (&mut f).take(CHUNK).read_to_end(&mut buf).unwrap_or(0) as u64;
+        if f.seek(SeekFrom::Start(st.offset)).is_err() {
+            return (evs, false);
+        }
+        let chunk = self.chunk.max(1);
+        let mut buf = Vec::with_capacity(chunk.min(64 * 1024) as usize);
+        let mut eof = false;
+        for _ in 0..MAX_CHUNKS_PER_POLL {
+            buf.clear();
+            let n = (&mut f).take(chunk).read_to_end(&mut buf).unwrap_or(0) as u64;
             if n == 0 {
+                eof = true;
                 break;
             }
             st.offset += n;
@@ -367,16 +400,19 @@ impl Tailer {
             if let Some(nl) = st.partial.iter().rposition(|b| *b == b'\n') {
                 let complete: Vec<u8> = st.partial.drain(..=nl).collect();
                 for line in complete.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                    evs.extend(st.session.apply(line));
+                    if is_interesting_line(line) {
+                        evs.extend(st.session.apply(line));
+                    }
                 }
             } else if st.partial.len() > MAX_PARTIAL_LINE {
                 st.partial.clear();
             }
-            if n < CHUNK {
+            if st.offset >= len || n < chunk {
+                eof = true;
                 break;
             }
         }
-        evs
+        (evs, eof)
     }
 }
 
@@ -546,5 +582,37 @@ mod tests {
             assert_eq!(sessions_root(&cfg), PathBuf::from("/cfg/dir"));
         }
         assert_eq!(id_from_filename(Path::new("rollout-2026-01-02T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl")), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    }
+
+    #[test]
+    fn multi_poll_priming_suppresses_history_until_eof() {
+        let root = tmp("priming");
+        let f = root.join("2026/01/02/rollout-2026-01-02T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl");
+        append(&f, &[META, CTX, START, CALL, OUT, CALL, OUT, TOK, DONE]);
+
+        let mut t = Tailer::new(Config::default(), root.clone());
+        t.chunk = 128; // 4 * 128 = 512 bytes per poll -> requires multiple polls to reach EOF
+
+        // Poll 1 & 2: still priming -> no events emitted
+        let evs1 = t.poll(SystemTime::now());
+        assert!(evs1.is_empty(), "expected no events while priming, got {evs1:?}");
+        assert!(t.files[&f].priming);
+
+        // Drain remaining polls until EOF
+        let mut final_evs = Vec::new();
+        for _ in 0..10 {
+            let evs = t.poll(SystemTime::now());
+            if !evs.is_empty() {
+                final_evs = evs;
+                break;
+            }
+        }
+        assert!(!t.files[&f].priming);
+        assert_eq!(kinds(&final_evs), vec!["seen", "state", "usage"]);
+        assert!(matches!(&final_evs[1].kind, EventKind::State { state: AgentState::Done, .. }));
+
+        // Subsequent poll with no new bytes is silent
+        assert!(t.poll(SystemTime::now()).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

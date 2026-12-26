@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "office"
-version = "2.1.2"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "base64-simd",
@@ -2382,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "office-core"
-version = "2.1.2"
+version = "2.1.3"
 dependencies = [
  "dirs",
  "libc",
@@ -2394,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "office-desktop"
-version = "2.1.2"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "catppuccin-egui",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "office-hook"
-version = "2.1.2"
+version = "2.1.3"
 dependencies = [
  "office-core",
  "serde_json",

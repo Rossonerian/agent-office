@@ -6,6 +6,10 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 #[cfg(windows)]
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -44,8 +48,24 @@ pub fn pid_file(sock: &Path) -> PathBuf {
     sock.with_file_name("office.pid")
 }
 
+fn read_small_regular_file(p: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if !paths::is_regular_non_link(&meta) {
+        return None;
+    }
+    let mut s = String::new();
+    std::fs::File::open(p).ok()?.take(max_bytes).read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_loopback_addr(raw: &str) -> Option<std::net::SocketAddr> {
+    let addr: std::net::SocketAddr = raw.trim().parse().ok()?;
+    (addr.ip().is_loopback() && addr.port() != 0).then_some(addr)
+}
+
 fn read_pid(p: &Path) -> Option<u32> {
-    std::fs::read_to_string(p).ok()?.trim().parse().ok()
+    read_small_regular_file(p, 64)?.trim().parse().ok()
 }
 
 #[cfg(unix)]
@@ -114,17 +134,18 @@ fn is_office_tasklist_csv(stdout: &str) -> bool {
 #[cfg(windows)]
 fn is_office_process_win(pid: u32) -> bool {
     let filter = format!("PID eq {pid}");
-    std::process::Command::new("tasklist")
-        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-        .output()
-        .ok()
+    let mut cmd = std::process::Command::new(paths::win_system32_exe("tasklist.exe"));
+    cmd.args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null());
+    super::output_with_timeout(&mut cmd, Duration::from_secs(2))
         .is_some_and(|o| o.status.success() && is_office_tasklist_csv(&String::from_utf8_lossy(&o.stdout)))
 }
 
 #[cfg(windows)]
 fn read_loopback_addr(path: &Path) -> Option<SocketAddr> {
-    let addr: SocketAddr = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
-    addr.ip().is_loopback().then_some(addr)
+    let raw = read_small_regular_file(path, 128)?;
+    parse_loopback_addr(&raw)
 }
 
 #[cfg(windows)]
@@ -134,9 +155,27 @@ fn take_over_windows(path: &Path) {
     if pid <= 1 || pid == me || !is_office_process_win(pid) {
         return;
     }
-    let _ = std::process::Command::new("taskkill")
+    if let Ok(mut child) = std::process::Command::new(paths::win_system32_exe("taskkill.exe"))
         .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .output();
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= kill_deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
     let deadline = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < deadline && is_office_process_win(pid) {
         std::thread::sleep(Duration::from_millis(50));
@@ -189,22 +228,55 @@ pub fn bind(path: &Path) -> anyhow::Result<Listener> {
 /// Bind a loopback TCP listener and write `127.0.0.1:<port>` to `path`.
 pub fn bind(path: &Path) -> anyhow::Result<Listener> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        if dir == paths::runtime_dir() {
+            paths::ensure_runtime_dir()?;
+        } else {
+            match std::fs::symlink_metadata(dir) {
+                Ok(m) => {
+                    if paths::is_reparse_or_symlink(&m) || !m.is_dir() {
+                        anyhow::bail!("refusing to bind hook socket in reparse/non-dir parent: {}", dir.display());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(dir)?;
+                    let m = std::fs::symlink_metadata(dir)?;
+                    if paths::is_reparse_or_symlink(&m) || !m.is_dir() {
+                        anyhow::bail!("refusing to bind hook socket in reparse/non-dir parent: {}", dir.display());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
-    if let Some(addr) = read_loopback_addr(path) {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            take_over_windows(path);
-            std::thread::sleep(Duration::from_millis(100));
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if !paths::is_regular_non_link(&m) {
+            anyhow::bail!("refusing to bind over non-regular or linked hook socket: {}", path.display());
+        }
+        if let Some(addr) = read_loopback_addr(path) {
             if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-                anyhow::bail!("another office is already listening on {} ({addr}) and did not hand over", path.display());
+                take_over_windows(path);
+                std::thread::sleep(Duration::from_millis(100));
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+                    anyhow::bail!("another office is already listening on {} ({addr}) and did not hand over", path.display());
+                }
             }
         }
         let _ = std::fs::remove_file(path);
     }
     let l = TcpListener::bind("127.0.0.1:0")?;
     let addr = l.local_addr()?;
-    paths::atomic_write(path, addr.to_string().as_bytes())?;
-    paths::atomic_write(&pid_file(path), std::process::id().to_string().as_bytes())?;
+    let pf = pid_file(path);
+    if let Err(e) = paths::atomic_write(path, addr.to_string().as_bytes()) {
+        if read_pid(&pf) == Some(std::process::id()) {
+            let _ = std::fs::remove_file(&pf);
+        }
+        return Err(e.into());
+    }
+    if let Err(e) = paths::atomic_write(&pf, std::process::id().to_string().as_bytes()) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&pf);
+        return Err(e.into());
+    }
     Ok(l)
 }
 
@@ -1629,5 +1701,43 @@ mod tests {
             got.iter().any(|e| matches!(&e.kind, EventKind::AgentSeen { id, .. } if id == "op:oc-e2e")),
             "no OpenCode AgentSeen received: {got:?}"
         );
+    }
+
+    #[test]
+    fn read_small_regular_file_respects_cap_and_rejects_links() {
+        let dir = std::env::temp_dir().join(format!("office-hook-read-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.txt");
+        assert_eq!(read_small_regular_file(&missing, 64), None);
+
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "12345\n").unwrap();
+        assert_eq!(read_small_regular_file(&small, 64).as_deref(), Some("12345\n"));
+
+        let over = dir.join("over.txt");
+        std::fs::write(&over, "abcdefghij").unwrap();
+        assert_eq!(read_small_regular_file(&over, 4).as_deref(), Some("abcd"));
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            assert_eq!(read_small_regular_file(&link, 64), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_loopback_addr_validates_ip_port_and_syntax() {
+        assert_eq!(
+            parse_loopback_addr(" 127.0.0.1:4321 \n"),
+            Some("127.0.0.1:4321".parse().unwrap())
+        );
+        assert_eq!(parse_loopback_addr("127.0.0.1:0"), None);
+        assert_eq!(parse_loopback_addr("192.168.1.10:4321"), None);
+        assert_eq!(parse_loopback_addr("invalid"), None);
     }
 }

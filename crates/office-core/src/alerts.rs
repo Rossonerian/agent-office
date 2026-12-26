@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 pub const LOOP_REPEATS: u32 = 4;
 /// Failed tool calls in a row => "tool_failures".
 pub const FAILURE_STREAK: u32 = 3;
+/// Max departed agents retained in `Detector::cost_alerted`.
+const MAX_COST_ALERTED: usize = 512;
 
 #[derive(Default)]
 struct PerAgent {
@@ -21,8 +23,9 @@ pub struct Detector {
     cost_alert_usd: f64,
     stuck_after_ms: u64,
     per: BTreeMap<AgentId, PerAgent>,
-    /// Highest multiple of `cost_alert_usd` already alerted per agent (re-fires at each multiple).
-    cost_alerted: BTreeMap<AgentId, u64>,
+    /// Highest multiple of `cost_alert_usd` already alerted per agent (re-fires at each multiple),
+    /// paired with `last_seen_ms` for oldest-first eviction of departed agents.
+    cost_alerted: BTreeMap<AgentId, (u64, u64)>,
 }
 
 impl Default for Detector {
@@ -124,9 +127,9 @@ impl Detector {
                 // fire once per multiple crossed: $50, $100, $150, …
                 let step = self.cost_alert_usd;
                 let level = if step > 0.0 && cost_usd.is_finite() { (*cost_usd / step).floor() as u64 } else { 0 };
-                let done = self.cost_alerted.get(id).copied().unwrap_or(0);
+                let done = self.cost_alerted.get(id).map(|&(l, _)| l).unwrap_or(0);
                 if level > done {
-                    self.cost_alerted.insert(id.clone(), level);
+                    self.cost_alerted.insert(id.clone(), (level, at));
                     out.push(alert(
                         at,
                         AlertLevel::Critical,
@@ -134,6 +137,8 @@ impl Detector {
                         "cost",
                         format!("{} passed ${:.2} (now ${cost_usd:.2})", label_of(scene, id), step * level as f64),
                     ));
+                } else if let Some((_, last_seen_ms)) = self.cost_alerted.get_mut(id) {
+                    *last_seen_ms = (*last_seen_ms).max(at);
                 }
             }
             EventKind::Gone { id } => {
@@ -148,6 +153,19 @@ impl Detector {
     pub fn tick(&mut self, scene: &Scene, now_ms: u64) -> Vec<Alert> {
         let mut out = Vec::new();
         self.per.retain(|id, _| scene.agents.contains_key(id));
+        if self.cost_alerted.len() > MAX_COST_ALERTED {
+            let excess = self.cost_alerted.len() - MAX_COST_ALERTED;
+            let mut departed: Vec<(u64, AgentId)> = self
+                .cost_alerted
+                .iter()
+                .filter(|(id, _)| !scene.agents.contains_key(*id))
+                .map(|(id, &(_, last_seen_ms))| (last_seen_ms, id.clone()))
+                .collect();
+            departed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, id) in departed.into_iter().take(excess) {
+                self.cost_alerted.remove(&id);
+            }
+        }
         for (id, a) in &scene.agents {
             let watched = !matches!(
                 a.state,
@@ -180,5 +198,125 @@ impl Detector {
             ));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::event::SourceKind;
+    use crate::model::{Agent, AgentKind};
+
+    fn make_agent(id: &str) -> Agent {
+        Agent {
+            id: id.to_string(),
+            kind: AgentKind::Other,
+            label: id.to_string(),
+            parent: None,
+            cwd: None,
+            role: None,
+            model: None,
+            slot: None,
+            pid: None,
+            state: AgentState::Idle,
+            activity: String::new(),
+            started_ms: 0,
+            last_event_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cache_read: 0,
+            tokens_cache_write: 0,
+            cost_usd: None,
+            context_pct: None,
+            rss_mb: None,
+            tool_calls: 0,
+            tool_failures: 0,
+            current_tool: None,
+            last_tool: None,
+            last_tool_ok: None,
+            resume_id: None,
+            pending_permission: None,
+            pending_question: None,
+        }
+    }
+
+    fn usage_event(id: &str, at_ms: u64, cost_usd: f64) -> Event {
+        Event {
+            at_ms,
+            source: SourceKind::Demo,
+            kind: EventKind::Usage {
+                id: id.to_string(),
+                tokens_in: 0,
+                tokens_out: 0,
+                tokens_cache_read: 0,
+                tokens_cache_write: 0,
+                cost_usd: Some(cost_usd),
+                context_pct: None,
+                model: None,
+            },
+        }
+    }
+
+    #[test]
+    fn cost_alerted_preserves_more_than_512_live_agents_without_refire() {
+        let cfg = Config { cost_alert_usd: 50.0, ..Default::default() };
+        let mut det = Detector::new(&cfg);
+        let mut scene = Scene::default();
+
+        for i in 0..600 {
+            let id = format!("live-{i:03}");
+            scene.agents.insert(id.clone(), make_agent(&id));
+            let alerts = det.observe(&usage_event(&id, 1_000 + i as u64, 55.0), &scene);
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].code, "cost");
+        }
+
+        let tick_alerts = det.tick(&scene, 10_000);
+        assert!(tick_alerts.is_empty());
+        assert_eq!(det.cost_alerted.len(), 600);
+
+        for i in 0..600 {
+            let id = format!("live-{i:03}");
+            let alerts = det.observe(&usage_event(&id, 20_000 + i as u64, 55.0), &scene);
+            assert!(alerts.is_empty(), "live agent {id} re-fired cost alert");
+        }
+    }
+
+    #[test]
+    fn cost_alerted_evicts_oldest_departed_agents_to_bound_512() {
+        let cfg = Config { cost_alert_usd: 50.0, ..Default::default() };
+        let mut det = Detector::new(&cfg);
+        let mut scene = Scene::default();
+
+        // Insert 10 live agents with the oldest timestamps so we verify they are never evicted.
+        for i in 0..10 {
+            let id = format!("live-{i:02}");
+            scene.agents.insert(id.clone(), make_agent(&id));
+            let alerts = det.observe(&usage_event(&id, 100 + i as u64, 55.0), &scene);
+            assert_eq!(alerts.len(), 1);
+        }
+
+        // Observe 590 departed agents (absent from scene.agents).
+        for i in 0..590 {
+            let id = format!("gone-{i:03}");
+            let alerts = det.observe(&usage_event(&id, 1_000 + i as u64, 55.0), &scene);
+            assert_eq!(alerts.len(), 1);
+        }
+
+        det.tick(&scene, 10_000);
+        assert_eq!(det.cost_alerted.len(), MAX_COST_ALERTED);
+
+        // All 10 live agents remain despite having the oldest timestamps.
+        for i in 0..10 {
+            let id = format!("live-{i:02}");
+            assert!(det.cost_alerted.contains_key(&id), "live agent {id} was evicted");
+        }
+
+        // Oldest 88 departed agents (gone-000..gone-087) were evicted; newest 502 remain.
+        assert!(!det.cost_alerted.contains_key("gone-000"));
+        assert!(!det.cost_alerted.contains_key("gone-087"));
+        assert!(det.cost_alerted.contains_key("gone-088"));
+        assert!(det.cost_alerted.contains_key("gone-589"));
     }
 }

@@ -7,217 +7,130 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v2.1.2)"
         required: true
 
-permissions:
-  contents: write
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            cross: false
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            cross: true
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            archive: tar.gz
-            cross: false
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04
-            archive: tar.gz
-            cross: true
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
-            cross: false
-    runs-on: ${{ matrix.os }}
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Determine tag
-        id: tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install Linux aarch64 cross-linker
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          targets: ${{ matrix.target }}
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Build release binaries
-        shell: bash
+      - name: Validate release tag, version parity, and secrets
+        id: validate
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: |
-          cargo build --release --workspace --target "${{ matrix.target }}"
-
-      - name: Package release archive (Unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
-          STAGE="stage"
-          ARCHIVE="office_mode-${TAG}-${TARGET}.tar.gz"
-          mkdir -p "$STAGE" dist
-          cp "target/${TARGET}/release/office" "$STAGE/"
-          cp "target/${TARGET}/release/office-hook" "$STAGE/"
-          cp "target/${TARGET}/release/office-desktop" "$STAGE/"
-          cp -R assets "$STAGE/assets"
-          cp LICENSE README.md "$STAGE/"
-          chmod +x "$STAGE/office" "$STAGE/office-hook" "$STAGE/office-desktop"
-          if [[ "$TARGET" == *-apple-darwin ]]; then
-            APP_DIR="$STAGE/Agent Office.app/Contents"
-            mkdir -p "$APP_DIR/MacOS" "$APP_DIR/Resources"
-            cp "target/${TARGET}/release/office-desktop" "$APP_DIR/MacOS/office-desktop"
-            chmod +x "$APP_DIR/MacOS/office-desktop"
-            cp "packaging/macos/Info.plist" "$APP_DIR/Info.plist"
-            cp -R assets "$APP_DIR/Resources/assets"
-          elif [[ "$TARGET" == *-unknown-linux-gnu ]]; then
-            cp "packaging/linux/office-desktop.desktop" "$STAGE/office-desktop.desktop"
-          fi
-          tar -czf "dist/${ARCHIVE}" -C "$STAGE" .
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
-          else
-            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
-          fi
-
-      - name: Package release archive (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          $Tag = "${{ steps.tag.outputs.tag }}"
-          $Target = "${{ matrix.target }}"
-          $Stage = "stage"
-          $Archive = "office_mode-$Tag-$Target.zip"
-          New-Item -ItemType Directory -Path $Stage, "dist" -Force | Out-Null
-          Copy-Item "target\$Target\release\office.exe" "$Stage\"
-          Copy-Item "target\$Target\release\office-hook.exe" "$Stage\"
-          Copy-Item "target\$Target\release\office-desktop.exe" "$Stage\"
-          Copy-Item "assets" "$Stage\assets" -Recurse
-          Copy-Item "LICENSE", "README.md" "$Stage\"
-          "@echo off`r`nstart `"`" `"%~dp0office-desktop.exe`" %*`r`n" | Out-File -FilePath "$Stage\Launch Agent Office.cmd" -Encoding ascii
-          Compress-Archive -Path "$Stage\*" -DestinationPath "dist\$Archive" -Force
-          $Hash = (Get-FileHash -Path "dist\$Archive" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$Hash  $Archive" | Out-File -FilePath "dist\$Archive.sha256" -Encoding ascii
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-${{ matrix.target }}
-          path: dist/*
-
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Determine tag
-        id: tag
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: dist-*
-          path: artifacts
-          merge-multiple: true
-
-      - name: Build SHA256SUMS.txt
-        run: |
-          cd artifacts
-          awk 1 *.sha256 | tr -d '\r' | awk 'NF' | LC_ALL=C sort -k2 > SHA256SUMS.txt
-          test "$(wc -l < SHA256SUMS.txt)" -eq 5
-          cat SHA256SUMS.txt
-
-      - name: Build Scoop manifest
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-
-          tag = os.environ["TAG"]
-          ver = tag.lstrip("v")
-          win_name = f"office_mode-{tag}-x86_64-pc-windows-msvc.zip"
-          sums = {}
-          for line in Path("artifacts/SHA256SUMS.txt").read_text().splitlines():
-              if line.strip():
-                  digest, fname = line.split(maxsplit=1)
-                  sums[fname.strip()] = digest
-          win_hash = sums.get(win_name)
-          if not win_hash:
-              raise SystemExit(f"Missing Windows SHA-256 for {win_name}")
-          data = json.loads(Path("packaging/scoop/office_mode.json").read_text())
-          data["version"] = ver
-          data["homepage"] = "https://github.com/Rossonerian/agent-office"
-          data["architecture"]["64bit"]["url"] = (
-              f"https://github.com/Rossonerian/agent-office/releases/download/{tag}/{win_name}"
-          )
-          data["architecture"]["64bit"]["hash"] = win_hash
-          data["autoupdate"]["architecture"]["64bit"]["url"] = (
-              "https://github.com/Rossonerian/agent-office/releases/download/v$version/office_mode-v$version-x86_64-pc-windows-msvc.zip"
-          )
-          Path("artifacts/office_mode.json").write_text(json.dumps(data, indent=2) + "\n")
-          PY
-
-      - name: Create Release Notes
-        shell: bash
-        run: |
-          cp RELEASE_NOTES.md release-notes.md
-
-      - name: Require Homebrew tap token
-        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '$TAG' must match ^v[0-9]+\.[0-9]+\.[0-9]+$."
+            exit 1
+          fi
+
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
             echo "::error::Configure the HOMEBREW_TAP_TOKEN repository secret with write access to Rossonerian/homebrew-tap."
             exit 1
           fi
 
-      - uses: actions/checkout@v4
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub release $TAG already exists."
+            exit 1
+          fi
+
+          TAG="$TAG" python3 - <<'PY'
+          import os
+          import plistlib
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          ver = tag[1:]
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          if cargo_ver != ver:
+              raise SystemExit(f"Cargo.toml version {cargo_ver!r} != {ver!r}")
+
+          lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          for name in ("office-core", "office-hook", "office", "office-desktop"):
+              matches = [p["version"] for p in lock["package"] if p["name"] == name]
+              if matches != [ver]:
+                  raise SystemExit(f"Cargo.lock {name} version {matches!r} != [{ver!r}]")
+
+          with Path("packaging/macos/Info.plist").open("rb") as fh:
+              plist = plistlib.load(fh)
+          for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+              if plist.get(key) != ver:
+                  raise SystemExit(f"Info.plist {key} {plist.get(key)!r} != {ver!r}")
+
+          notes = Path("RELEASE_NOTES.md").read_text(encoding="utf-8")
+          if not re.search(rf"^##\s+{re.escape(tag)}\s*$", notes, re.MULTILINE):
+              raise SystemExit(f"RELEASE_NOTES.md does not contain a '## {tag}' section")
+          PY
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build-verify:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-verify.yml
+    with:
+      tag: ${{ needs.preflight.outputs.tag }}
+
+  release:
+    needs: [preflight, build-verify]
+    runs-on: ubuntu-22.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+          path: artifacts
+
+      - name: Create Release Notes
+        shell: bash
+        run: cp RELEASE_NOTES.md release-notes.md
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Rossonerian/homebrew-tap
           ref: main
           path: homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
 
       - name: Update Homebrew formula
         env:
-          TAG: ${{ steps.tag.outputs.tag }}
+          TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           python3 scripts/update_homebrew_formula.py "$TAG" artifacts/SHA256SUMS.txt homebrew-tap/Formula/office_mode.rb
           git -C homebrew-tap diff --check
@@ -225,25 +138,129 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt artifacts/office_mode.json --clobber
-            gh release edit "$TAG" --title "office_mode $TAG" --notes-file release-notes.md
-          else
-            gh release create "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt artifacts/office_mode.json \
-              --title "office_mode $TAG" \
-              --notes-file release-notes.md
-          fi
+          gh release create "$TAG" artifacts/*.tar.gz artifacts/*.zip artifacts/SHA256SUMS.txt artifacts/office_mode.json \
+            --title "office_mode $TAG" \
+            --notes-file release-notes.md
 
       - name: Commit and publish Homebrew formula
         env:
-          TAG: ${{ steps.tag.outputs.tag }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           git -C homebrew-tap config user.name "github-actions[bot]"
           git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C homebrew-tap add Formula/office_mode.rb
-          if ! git -C homebrew-tap diff --cached --quiet; then
-            git -C homebrew-tap commit -m "chore: update office_mode to ${TAG#v}"
-            git -C homebrew-tap push origin HEAD:main
+          if git -C homebrew-tap diff --cached --quiet; then
+            echo "No Homebrew formula changes to push."
+            exit 0
           fi
+          git -C homebrew-tap commit -m "chore: update office_mode to ${TAG#v}"
+          ASKPASS_SCRIPT="$(mktemp)"
+          trap 'rm -f "$ASKPASS_SCRIPT"' EXIT INT TERM
+          chmod 700 "$ASKPASS_SCRIPT"
+          cat <<'EOF' > "$ASKPASS_SCRIPT"
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *) printf '%s\n' "$HOMEBREW_TAP_TOKEN" ;;
+          esac
+          EOF
+          export GIT_ASKPASS="$ASKPASS_SCRIPT"
+          export GIT_TERMINAL_PROMPT=0
+          for attempt in 1 2 3; do
+            if git -C homebrew-tap push https://github.com/Rossonerian/homebrew-tap.git HEAD:main; then
+              exit 0
+            fi
+            echo "Homebrew tap push attempt $attempt failed."
+            sleep 5
+          done
+          echo "::error::Failed to push Formula/office_mode.rb to Rossonerian/homebrew-tap after 3 attempts. Manual recovery: update Formula/office_mode.rb in Rossonerian/homebrew-tap for $TAG using artifacts/SHA256SUMS.txt."
+          exit 1
+
+  post-release-smoke:
+    name: Post-release Scoop smoke
+    needs: [preflight, release]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify live Scoop manifest and install
+        shell: pwsh
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = $env:TAG
+          $Ver = $Tag.TrimStart("v")
+          $ManifestUrl = "https://github.com/Rossonerian/agent-office/releases/latest/download/office_mode.json"
+
+          $Ready = $false
+          for ($i = 1; $i -le 5; $i++) {
+            try {
+              $Manifest = Invoke-RestMethod -Uri $ManifestUrl -Headers @{ "User-Agent" = "agent-office-release-smoke" }
+              if ($Manifest.version -eq $Ver) {
+                $Ready = $true
+                break
+              }
+              Write-Host "Attempt ${i}: latest manifest version is '$($Manifest.version)', waiting for '$Ver'..."
+            } catch {
+              Write-Host "Attempt ${i}: failed to fetch $ManifestUrl ($($_.Exception.Message))"
+            }
+            if ($i -lt 5) {
+              Start-Sleep -Seconds 30
+            }
+          }
+          if (-not $Ready) {
+            throw "Timed out waiting for $ManifestUrl to report version $Ver"
+          }
+
+          $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("scoop-smoke-" + [guid]::NewGuid().ToString("N"))
+          $ScoopDir = Join-Path $TempRoot "apps\scoop\current"
+          $ShimsDir = Join-Path $TempRoot "shims"
+          $env:SCOOP = $TempRoot
+          $env:PATH = "$ShimsDir;$env:PATH"
+
+          try {
+            New-Item -ItemType Directory -Path (Split-Path $ScoopDir -Parent) -Force | Out-Null
+            New-Item -ItemType Directory -Path $ShimsDir -Force | Out-Null
+            git clone https://github.com/ScoopInstaller/Scoop $ScoopDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone Scoop failed" }
+            git -C $ScoopDir checkout --detach fdd8f6a77e42e9650a53b0a6f033b92f263e6dc5
+            if ($LASTEXITCODE -ne 0) { throw "git checkout Scoop SHA failed" }
+            $Head = (git -C $ScoopDir rev-parse HEAD).Trim()
+            if ($Head -ne "fdd8f6a77e42e9650a53b0a6f033b92f263e6dc5") {
+              throw "Scoop HEAD mismatch: $Head"
+            }
+
+            $ScoopPs1 = Join-Path $ScoopDir "bin\scoop.ps1"
+            & $ScoopPs1 install $ManifestUrl
+            if ($LASTEXITCODE -ne 0) { throw "scoop install failed" }
+
+            $CmdPath = (Get-Command office).Source
+            if (-not $CmdPath.StartsWith($ShimsDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "office resolved outside Scoop shims: $CmdPath"
+            }
+
+            $Checks = @(
+              @{ Bin = "office"; Expected = "office $Ver" },
+              @{ Bin = "office_mode"; Expected = "office $Ver" },
+              @{ Bin = "office-hook"; Expected = "office-hook $Ver" },
+              @{ Bin = "office-desktop"; Expected = "office-desktop $Ver" }
+            )
+            foreach ($Check in $Checks) {
+              $Out = (& $Check.Bin --version | Out-String).Trim()
+              if ($Out -ne $Check.Expected) {
+                throw "Expected '$($Check.Expected)' from $($Check.Bin) --version, got '$Out'"
+              }
+            }
+          } finally {
+            $ScoopPs1 = Join-Path $ScoopDir "bin\scoop.ps1"
+            if (Test-Path $ScoopPs1) {
+              & $ScoopPs1 uninstall office_mode
+            }
+            if (Test-Path $TempRoot) {
+              Remove-Item -Path $TempRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }

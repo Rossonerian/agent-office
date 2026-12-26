@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 const POLL: Duration = Duration::from_secs(2);
@@ -27,6 +28,7 @@ const CHUNK: u64 = 8 << 20;
 const MAX_CHUNKS_PER_POLL: usize = 4;
 const MAX_PARTIAL_LINE: usize = 16 << 20;
 const MAX_RETIRED_OFFSETS: usize = 256;
+const MAX_SEEN_IDS: usize = 16_384;
 
 #[derive(Deserialize)]
 struct TranscriptLine<'a> {
@@ -78,7 +80,8 @@ struct Totals {
     context_pct: Option<f32>,
     model: Option<String>,
     /// message.id -> usage already counted (assistant messages are split over several lines).
-    seen: HashMap<String, Tok>,
+    seen: HashMap<Arc<str>, Tok>,
+    seen_order: VecDeque<Arc<str>>,
     dirty: bool,
 }
 
@@ -338,7 +341,7 @@ impl Tailer {
         };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if len < st.offset {
-            // truncated/rewritten: start over (message-id dedupe prevents double counting)
+            // truncated/rewritten: start over (message-id dedupe prevents double counting up to MAX_SEEN_IDS)
             st.offset = 0;
             st.partial.clear();
         }
@@ -352,8 +355,9 @@ impl Tailer {
         let target = st.target.clone();
         let is_sub = st.is_sub;
         let mut total_read = 0u64;
+        let mut buf = Vec::with_capacity(64 * 1024);
         for _ in 0..MAX_CHUNKS_PER_POLL {
-            let mut buf = Vec::new();
+            buf.clear();
             let n = (&mut f).take(CHUNK).read_to_end(&mut buf).unwrap_or(0) as u64;
             if n == 0 {
                 break;
@@ -402,14 +406,13 @@ impl Tailer {
         if model == "<synthetic>" {
             return;
         }
-        let key = msg
-            .id
-            .as_deref()
-            .map(str::to_string)
-            .or_else(|| v.uuid.as_deref().map(str::to_string))
-            .unwrap_or_default();
+        let key_str = msg.id.as_deref().or(v.uuid.as_deref()).unwrap_or("");
         let t = self.totals.entry(target.to_string()).or_default();
-        let prev = t.seen.get(&key).copied().unwrap_or_default();
+        let prev = if key_str.is_empty() {
+            Tok::default()
+        } else {
+            t.seen.get(key_str).copied().unwrap_or_default()
+        };
         if prev == tok {
             return;
         }
@@ -420,14 +423,25 @@ impl Tailer {
             cache_write: tok.cache_write.saturating_sub(prev.cache_write),
             cache_read: tok.cache_read.saturating_sub(prev.cache_read),
         };
-        if !key.is_empty() {
+        if !key_str.is_empty() {
             let merged = Tok {
                 input: prev.input.max(tok.input),
                 output: prev.output.max(tok.output),
                 cache_write: prev.cache_write.max(tok.cache_write),
                 cache_read: prev.cache_read.max(tok.cache_read),
             };
-            t.seen.insert(key, merged);
+            if let Some(existing) = t.seen.get_mut(key_str) {
+                *existing = merged;
+            } else {
+                let key: Arc<str> = Arc::from(key_str);
+                t.seen.insert(Arc::clone(&key), merged);
+                t.seen_order.push_back(key);
+                while t.seen_order.len() > MAX_SEEN_IDS {
+                    if let Some(old) = t.seen_order.pop_front() {
+                        t.seen.remove(&old);
+                    }
+                }
+            }
         }
         t.tokens_in += d.input;
         t.tokens_out += d.output;
@@ -659,5 +673,73 @@ mod tests {
         });
         assert_eq!(tin, Some(200));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seen_ids_are_capped_and_deduped() {
+        let mut t = Tailer::new(Config::default(), PathBuf::from("/unused"));
+        for i in 0..(MAX_SEEN_IDS + 10) {
+            let id = format!("m-{i}");
+            let v = TranscriptLine {
+                uuid: None,
+                is_sidechain: false,
+                message: Some(TranscriptMsg {
+                    id: Some(Cow::Owned(id)),
+                    model: Some(Cow::Borrowed("claude-opus-5")),
+                    usage: Some(TranscriptUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                    }),
+                }),
+            };
+            t.ingest("cc:s1", false, &v);
+        }
+        let tot = &t.totals["cc:s1"];
+        assert_eq!(tot.seen.len(), MAX_SEEN_IDS);
+        assert_eq!(tot.seen_order.len(), MAX_SEEN_IDS);
+        assert!(!tot.seen.contains_key("m-0"));
+        assert!(!tot.seen.contains_key("m-9"));
+        assert!(tot.seen.contains_key("m-10"));
+        assert!(tot.seen.contains_key(format!("m-{}", MAX_SEEN_IDS + 9).as_str()));
+
+        let before_in = tot.tokens_in;
+        // Re-ingesting a live key with identical usage is a no-op.
+        let dup = TranscriptLine {
+            uuid: None,
+            is_sidechain: false,
+            message: Some(TranscriptMsg {
+                id: Some(Cow::Borrowed("m-100")),
+                model: Some(Cow::Borrowed("claude-opus-5")),
+                usage: Some(TranscriptUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                }),
+            }),
+        };
+        t.ingest("cc:s1", false, &dup);
+        assert_eq!(t.totals["cc:s1"].tokens_in, before_in);
+
+        // Re-ingesting a live key with higher usage books only the delta.
+        let grew = TranscriptLine {
+            uuid: None,
+            is_sidechain: false,
+            message: Some(TranscriptMsg {
+                id: Some(Cow::Borrowed("m-100")),
+                model: Some(Cow::Borrowed("claude-opus-5")),
+                usage: Some(TranscriptUsage {
+                    input_tokens: 15,
+                    output_tokens: 5,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                }),
+            }),
+        };
+        t.ingest("cc:s1", false, &grew);
+        assert_eq!(t.totals["cc:s1"].tokens_in, before_in + 5);
+        assert_eq!(t.totals["cc:s1"].seen.len(), MAX_SEEN_IDS);
     }
 }

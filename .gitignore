@@ -5,3 +5,6 @@ target/
 # paid theme packs (LimeZu, Shubibubi, ...): never commit
 themes/premium/
 **/themes/premium/
+
+__pycache__/
+*.pyc

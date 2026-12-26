@@ -46,21 +46,48 @@ fn connect_and_write(line: &str, timeout: Duration) -> std::io::Result<()> {
     s.flush()
 }
 
-#[cfg(windows)]
-fn connect_and_write(line: &str, timeout: Duration) -> std::io::Result<()> {
-    let raw = std::fs::read_to_string(paths::hook_socket())?;
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_loopback_endpoint(raw: &str) -> std::io::Result<std::net::SocketAddr> {
     let addr: std::net::SocketAddr = raw
         .trim()
         .parse()
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid hook endpoint"))?;
     if !addr.ip().is_loopback() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "non-loopback endpoint"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-loopback endpoint",
+        ));
     }
+    if addr.port() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "zero port endpoint",
+        ));
+    }
+    Ok(addr)
+}
+
+#[cfg(windows)]
+fn connect_and_write(line: &str, timeout: Duration) -> std::io::Result<()> {
+    let sock = paths::hook_socket();
+    let meta = std::fs::symlink_metadata(&sock)?;
+    if !paths::is_regular_non_link(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "hook endpoint is not a regular non-link file",
+        ));
+    }
+    let mut raw = String::new();
+    std::fs::File::open(&sock)?.take(128).read_to_string(&mut raw)?;
+    let addr = parse_loopback_endpoint(&raw)?;
     let mut s = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+    let _ = s.set_nodelay(true);
     s.set_write_timeout(Some(timeout))?;
     s.write_all(line.as_bytes())?;
     s.write_all(b"\n")?;
-    s.flush()
+    s.flush()?;
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 /// Send one line to the socket with an overall deadline (UnixStream has no connect timeout).
@@ -197,6 +224,15 @@ fn run() {
     }
 }
 
+fn read_regular_decision_file(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| paths::is_regular_non_link(&m)) {
+        return None;
+    }
+    let mut s = String::new();
+    std::fs::File::open(path).ok()?.take(max_bytes).read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
 /// Poll <runtime_dir>/decisions/<id> for "allow"/"deny". None on timeout.
 fn wait_decision(request_id: &str, timeout: Duration) -> Option<bool> {
     let dir = paths::decisions_dir();
@@ -206,7 +242,7 @@ fn wait_decision(request_id: &str, timeout: Duration) -> Option<bool> {
     let deadline = Instant::now() + timeout;
     let mut res = None;
     while Instant::now() < deadline {
-        if let Ok(s) = std::fs::read_to_string(&path) {
+        if let Some(s) = read_regular_decision_file(&path, 64) {
             let s = s.trim().to_ascii_lowercase();
             if s == "allow" || s == "deny" {
                 let _ = std::fs::remove_file(&path);
@@ -229,7 +265,7 @@ fn wait_json_decision(request_id: &str, timeout: Duration) -> Option<Value> {
     let deadline = Instant::now() + timeout;
     let mut res = None;
     while Instant::now() < deadline {
-        if let Ok(s) = std::fs::read_to_string(&path) {
+        if let Some(s) = read_regular_decision_file(&path, 65_536) {
             if let Ok(v) = serde_json::from_str::<Value>(&s) {
                 let _ = std::fs::remove_file(&path);
                 res = Some(v);
@@ -328,5 +364,56 @@ mod tests {
         );
         assert_eq!(multi["hookSpecificOutput"]["updatedInput"]["questions"].as_array().unwrap().len(), 2);
         assert_eq!(multi["hookSpecificOutput"]["updatedInput"]["answers"]["Q2"], "B, C");
+    }
+
+    #[test]
+    fn parse_loopback_endpoint_validates_loopback_and_port() {
+        assert_eq!(
+            parse_loopback_endpoint(" 127.0.0.1:8080 \n").unwrap(),
+            "127.0.0.1:8080".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_loopback_endpoint("[::1]:8080").unwrap(),
+            "[::1]:8080".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_loopback_endpoint("127.0.0.1:0").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            parse_loopback_endpoint("10.0.0.1:8080").unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            parse_loopback_endpoint("not-an-addr").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn read_regular_decision_file_caps_oversized_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("office-hook-decision-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing");
+        assert_eq!(read_regular_decision_file(&missing, 64), None);
+
+        let small = dir.join("small");
+        std::fs::write(&small, "allow\n").unwrap();
+        assert_eq!(read_regular_decision_file(&small, 64).as_deref(), Some("allow\n"));
+
+        let over = dir.join("over");
+        std::fs::write(&over, "abcdefghij").unwrap();
+        assert_eq!(read_regular_decision_file(&over, 4).as_deref(), Some("abcd"));
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            assert_eq!(read_regular_decision_file(&link, 64), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

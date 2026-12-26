@@ -2,8 +2,21 @@
 use office_core::{model::AgentKind, paths};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hide_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 /// Terminate an agy-route router process (`SIGTERM` on Unix, `taskkill` on Windows).
 pub fn cancel_agy(router_pid: u32) -> anyhow::Result<()> {
@@ -18,14 +31,13 @@ pub fn cancel_agy(router_pid: u32) -> anyhow::Result<()> {
     }
     #[cfg(windows)]
     {
-        let st = Command::new("taskkill")
-            .args(["/PID", &router_pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        anyhow::ensure!(st.success(), "taskkill /PID {router_pid} failed");
-        Ok(())
+        anyhow::ensure!(!is_refused_pid(router_pid), "refusing to signal pid {router_pid}");
+        let (comm, cmd) = ps_comm_cmd(router_pid).ok_or_else(|| anyhow::anyhow!("process {router_pid} not found"))?;
+        anyhow::ensure!(
+            is_killable_agent_cmd(&comm, &cmd),
+            "refusing to signal non-agent process {router_pid} ({comm})"
+        );
+        run_taskkill_bounded(router_pid, Duration::from_secs(2))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -79,10 +91,42 @@ pub fn is_killable_agent_cmd(comm: &str, cmd: &str) -> bool {
     }
     if matches!(
         comm_base.as_str(),
-        "zsh" | "bash" | "sh" | "fish" | "dash" | "tcsh" | "csh" | "launchd" | "office"
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "dash"
+            | "tcsh"
+            | "csh"
+            | "launchd"
+            | "office"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "wt"
+            | "conhost"
+            | "explorer"
+            | "office-desktop"
+            | "office-hook"
     ) || matches!(
         cmd_base.as_str(),
-        "zsh" | "bash" | "sh" | "fish" | "dash" | "tcsh" | "csh" | "launchd" | "office"
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "dash"
+            | "tcsh"
+            | "csh"
+            | "launchd"
+            | "office"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "wt"
+            | "conhost"
+            | "explorer"
+            | "office-desktop"
+            | "office-hook"
     ) {
         return false;
     }
@@ -140,28 +184,58 @@ fn ps_comm_cmd(pid: u32) -> Option<(String, String)> {
     Some((comm, cmd))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_tasklist_image(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let rest = line.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let image = rest[..end].trim();
+    if image.is_empty() {
+        None
+    } else {
+        Some(image.to_string())
+    }
+}
+
 #[cfg(windows)]
 fn ps_comm_cmd(pid: u32) -> Option<(String, String)> {
     let filter = format!("PID eq {pid}");
-    let out = Command::new("tasklist")
-        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(paths::win_system32_exe("tasklist.exe"));
+    cmd.args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null());
+    let out = super::output_with_timeout(hide_window(&mut cmd), Duration::from_secs(2))?;
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next()?.trim();
-    if !line.starts_with('"') {
-        return None;
-    }
-    let image = line.split(',').next()?.trim_matches('"').to_string();
-    if image.is_empty() {
-        return None;
-    }
+    let image = parse_tasklist_image(&String::from_utf8_lossy(&out.stdout))?;
     Some((image.clone(), image))
+}
+
+#[cfg(windows)]
+fn run_taskkill_bounded(pid: u32, timeout: Duration) -> anyhow::Result<()> {
+    let mut cmd = Command::new(paths::win_system32_exe("taskkill.exe"));
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = hide_window(&mut cmd).spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(st) => {
+                anyhow::ensure!(st.success(), "taskkill /PID {pid} failed");
+                return Ok(());
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("taskkill /PID {pid} timed out");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 fn is_refused_pid(pid: u32) -> bool {
@@ -207,14 +281,7 @@ pub fn kill_agent_pid(pid: u32) -> anyhow::Result<()> {
     }
     #[cfg(windows)]
     {
-        let st = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        anyhow::ensure!(st.success(), "taskkill /PID {pid} failed");
-        Ok(())
+        run_taskkill_bounded(pid, Duration::from_secs(2))
     }
 }
 
@@ -260,6 +327,12 @@ fn write_decision(request_id: &str, suffix: &str, bytes: &[u8]) -> anyhow::Resul
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(&dir)?;
+        let m = std::fs::symlink_metadata(&dir)?;
+        anyhow::ensure!(
+            !paths::is_reparse_or_symlink(&m) && m.is_dir(),
+            "refusing unsafe decisions dir: {}",
+            dir.display()
+        );
     }
     paths::atomic_write(&dir.join(format!("{id}{suffix}")), bytes)?;
     Ok(())
@@ -448,7 +521,11 @@ fn agy_cli_bin() -> &'static str {
 }
 
 fn spawn_detached_cmd(cmd: &mut Command) -> std::io::Result<()> {
-    let child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let child = hide_window(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
     reap(child);
     Ok(())
 }
@@ -558,9 +635,9 @@ pub fn abort_rosso_auto(job: &str) -> Result<String, String> {
     if !is_valid_rosso_job(job) {
         return Err(format!("invalid rosso-auto job name: {job}"));
     }
-    let out = Command::new(rosso_auto_bin())
-        .args(["abort", job])
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(rosso_auto_bin());
+    cmd.args(["abort", job]).stdin(Stdio::null());
+    let out = hide_window(&mut cmd)
         .output()
         .map_err(|e| format!("failed to abort rosso-auto {job}: {e}"))?;
     if out.status.success() {
@@ -651,23 +728,141 @@ pub fn prune_agy_brain(agy_route_bin: &str) -> anyhow::Result<String> {
     Ok("pruning old agy brain dirs…".into())
 }
 
-fn reap(mut child: std::process::Child) {
-    std::thread::spawn(move || {
-        let _ = child.wait();
+static NOTIFY_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct NotifyGuard;
+
+impl NotifyGuard {
+    fn try_acquire() -> Option<Self> {
+        NOTIFY_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for NotifyGuard {
+    fn drop(&mut self) {
+        NOTIFY_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct ReapItem {
+    child: std::process::Child,
+    #[allow(dead_code)]
+    notify_guard: Option<NotifyGuard>,
+    kill_after: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+struct ReapState {
+    items: Vec<ReapItem>,
+    running: bool,
+    generation: u64,
+}
+
+static REAPER: std::sync::OnceLock<std::sync::Mutex<ReapState>> = std::sync::OnceLock::new();
+
+fn lock_reaper() -> std::sync::MutexGuard<'static, ReapState> {
+    REAPER
+        .get_or_init(|| std::sync::Mutex::new(ReapState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct ReaperGuard(u64);
+
+impl Drop for ReaperGuard {
+    fn drop(&mut self) {
+        let mut st = lock_reaper();
+        if st.generation == self.0 {
+            st.running = false;
+        }
+    }
+}
+
+fn reaper_loop(generation: u64) {
+    let _guard = ReaperGuard(generation);
+    loop {
+        let mut to_kill = Vec::new();
+        {
+            let mut st = lock_reaper();
+            let now = std::time::Instant::now();
+            let mut i = 0;
+            while i < st.items.len() {
+                match st.items[i].child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        st.items.swap_remove(i);
+                    }
+                    Ok(None) => {
+                        if matches!(st.items[i].kill_after, Some(dl) if now >= dl) {
+                            to_kill.push(st.items.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            if st.items.is_empty() && to_kill.is_empty() {
+                st.running = false;
+                return;
+            }
+        }
+        for mut item in to_kill {
+            let _ = item.child.kill();
+            let _ = item.child.wait();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn reap_item_with_spawn<F>(item: ReapItem, spawn: F)
+where
+    F: FnOnce(u64) -> std::io::Result<std::thread::JoinHandle<()>>,
+{
+    let mut st = lock_reaper();
+    st.items.push(item);
+    if !st.running {
+        st.generation = st.generation.wrapping_add(1);
+        let generation = st.generation;
+        st.running = true;
+        if spawn(generation).is_err() {
+            let popped = st.items.pop();
+            st.running = false;
+            drop(st);
+            drop(popped);
+        }
+    }
+}
+
+fn reap_item(item: ReapItem) {
+    reap_item_with_spawn(item, |generation| {
+        std::thread::Builder::new()
+            .name("office-reaper".into())
+            .spawn(move || reaper_loop(generation))
     });
 }
 
-/// Escape XML special characters for Windows Toast notification templates.
+fn reap(child: std::process::Child) {
+    reap_item(ReapItem {
+        child,
+        notify_guard: None,
+        kill_after: None,
+    });
+}
+
+/// Sanitize text for Windows Toast notifications via environment variables:
+/// replaces `\r`/`\n` with `' '` and strips all other control characters (including `\0`).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn xml_escape(s: &str) -> String {
+fn sanitize_toast_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
             '\r' | '\n' => out.push(' '),
             c if c.is_control() => {}
             c => out.push(c),
@@ -675,6 +870,19 @@ fn xml_escape(s: &str) -> String {
     }
     out
 }
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_TOAST_PS: &str = "\
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\"></text><text id=\"2\"></text></binding></visual></toast>'); \
+$nodes = $xml.GetElementsByTagName('text'); \
+if ($nodes.Count -ge 2) { \
+  [void]$nodes.Item(0).AppendChild($xml.CreateTextNode([string]$env:OFFICE_TOAST_TITLE)); \
+  [void]$nodes.Item(1).AppendChild($xml.CreateTextNode([string]$env:OFFICE_TOAST_BODY)); \
+}; \
+$toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('agent-office').Show($toast)";
 
 /// Encode a UTF-8 string as UTF-16LE Base64 for PowerShell `-EncodedCommand`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -686,14 +894,18 @@ fn encode_utf16le_base64(s: &str) -> String {
     base64_simd::STANDARD.encode_to_string(&bytes)
 }
 
-#[cfg(windows)]
-static NOTIFY_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Desktop notification (macOS via `osascript` argv, Linux via `notify-send --`,
-/// Windows via single-in-flight hidden PowerShell Toast). Must not block.
+/// Windows via hidden PowerShell Toast). Must not block; rapid alerts while a notification
+/// process is already in flight are dropped rather than queued.
 pub fn notify(title: &str, body: &str) {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     #[cfg(target_os = "macos")]
     {
+        let Some(guard) = NotifyGuard::try_acquire() else {
+            return;
+        };
         if let Ok(child) = Command::new("osascript")
             .args([
                 "-e",
@@ -711,11 +923,18 @@ pub fn notify(title: &str, body: &str) {
             .stderr(Stdio::null())
             .spawn()
         {
-            reap(child);
+            reap_item(ReapItem {
+                child,
+                notify_guard: Some(guard),
+                kill_after: Some(std::time::Instant::now() + NOTIFY_TIMEOUT),
+            });
         }
     }
     #[cfg(target_os = "linux")]
     {
+        let Some(guard) = NotifyGuard::try_acquire() else {
+            return;
+        };
         if let Ok(child) = Command::new("notify-send")
             .args(["--", title, body])
             .stdin(Stdio::null())
@@ -723,57 +942,40 @@ pub fn notify(title: &str, body: &str) {
             .stderr(Stdio::null())
             .spawn()
         {
-            reap(child);
+            reap_item(ReapItem {
+                child,
+                notify_guard: Some(guard),
+                kill_after: Some(std::time::Instant::now() + NOTIFY_TIMEOUT),
+            });
         }
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        use std::sync::atomic::Ordering;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        if NOTIFY_IN_FLIGHT
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(guard) = NotifyGuard::try_acquire() else {
             return;
+        };
+        let encoded = encode_utf16le_base64(WINDOWS_TOAST_PS);
+        let mut cmd = Command::new(paths::win_system32_exe("WindowsPowerShell\\v1.0\\powershell.exe"));
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .env("OFFICE_TOAST_TITLE", sanitize_toast_text(title))
+        .env("OFFICE_TOAST_BODY", sanitize_toast_text(body))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        if let Ok(child) = hide_window(&mut cmd).spawn() {
+            reap_item(ReapItem {
+                child,
+                notify_guard: Some(guard),
+                kill_after: Some(std::time::Instant::now() + NOTIFY_TIMEOUT),
+            });
         }
-        let xml_title = xml_escape(title);
-        let xml_body = xml_escape(body);
-        let ps = format!(
-            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;\
-             $xml = New-Object Windows.Data.Xml.Dom.XmlDocument;\
-             $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{xml_title}</text><text id=\"2\">{xml_body}</text></binding></visual></toast>');\
-             $toast = New-Object Windows.UI.Notifications.ToastNotification $xml;\
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('agent-office').Show($toast)"
-        );
-        let encoded = encode_utf16le_base64(&ps);
-        std::thread::spawn(move || {
-            struct Guard;
-            impl Drop for Guard {
-                fn drop(&mut self) {
-                    NOTIFY_IN_FLIGHT.store(false, Ordering::Release);
-                }
-            }
-            let _guard = Guard;
-            if let Ok(mut child) = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-EncodedCommand",
-                    &encoded,
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let _ = child.wait();
-            }
-        });
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -909,11 +1111,49 @@ mod tests {
         }
     }
     #[test]
-    fn xml_escape_handles_special_chars() {
+    fn parse_tasklist_image_extracts_csv_and_ignores_info() {
         assert_eq!(
-            xml_escape("A & <B> \"C\" 'D'\nE\x07F"),
-            "A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos; EF"
+            parse_tasklist_image("\"claude.exe\",\"1234\",\"Console\",\"1\",\"12,345 K\"\r\n"),
+            Some("claude.exe".to_string())
         );
+        assert_eq!(
+            parse_tasklist_image("INFO: No tasks are running which match the specified criteria.\r\n"),
+            None
+        );
+        assert_eq!(parse_tasklist_image(""), None);
+        assert_eq!(parse_tasklist_image("\"\",\"1234\"\n"), None);
+    }
+    #[test]
+    fn sanitize_toast_text_strips_controls_and_preserves_xml_chars() {
+        assert_eq!(
+            sanitize_toast_text("A & <B> \"C\" 'D'\r\nE\x00\x07F"),
+            "A & <B> \"C\" 'D'  EF"
+        );
+    }
+    #[test]
+    fn windows_toast_ps_uses_static_template_and_string_env_casts() {
+        assert!(WINDOWS_TOAST_PS.contains("[string]$env:OFFICE_TOAST_TITLE"));
+        assert!(WINDOWS_TOAST_PS.contains("[string]$env:OFFICE_TOAST_BODY"));
+        assert!(WINDOWS_TOAST_PS.contains("$nodes.Count -ge 2"));
+        assert!(WINDOWS_TOAST_PS.contains("CreateTextNode"));
+    }
+    #[test]
+    fn killable_agent_cmd_refuses_windows_system_and_office_binaries() {
+        for exe in [
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "wt",
+            "conhost",
+            "explorer",
+            "office-desktop",
+            "office-hook",
+        ] {
+            assert!(!is_killable_agent_cmd(exe, exe), "expected refused: {exe}");
+            assert!(!is_killable_agent_cmd(exe, &format!("{exe} claude")), "expected refused: {exe}");
+        }
     }
     #[test]
     fn utf16le_base64_matches_powershell_format() {
@@ -925,5 +1165,124 @@ mod tests {
     fn cancel_refuses_init() {
         assert!(cancel_agy(1).is_err());
         assert!(cancel_agy(0).is_err());
+    }
+    static REAPER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn notify_guard_and_lazy_reaper_manage_lifecycle() {
+        use std::sync::atomic::Ordering;
+        let _lock = REAPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // NotifyGuard coalesces concurrent acquisitions and releases on Drop
+        let g1 = NotifyGuard::try_acquire().expect("first guard");
+        assert!(NotifyGuard::try_acquire().is_none(), "second guard must be coalesced");
+        drop(g1);
+        assert!(!NOTIFY_IN_FLIGHT.load(Ordering::Acquire));
+
+        // Lazy reaper reaps a hung child after kill_after and releases NotifyGuard
+        let guard = NotifyGuard::try_acquire().expect("reaper guard");
+        #[cfg(unix)]
+        let child = Command::new("sleep")
+            .arg("10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 10 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        reap_item(ReapItem {
+            child,
+            notify_guard: Some(guard),
+            kill_after: Some(std::time::Instant::now() + std::time::Duration::from_millis(80)),
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !NOTIFY_IN_FLIGHT.load(Ordering::Acquire) && !lock_reaper().running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!NOTIFY_IN_FLIGHT.load(Ordering::Acquire), "NOTIFY_IN_FLIGHT must clear after kill");
+        assert!(!lock_reaper().running, "reaper must exit when items are empty");
+    }
+
+    #[test]
+    fn reaper_guard_only_clears_matching_generation() {
+        let _lock = REAPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = lock_reaper();
+            st.generation = 1;
+            st.running = true;
+        }
+        let g1 = ReaperGuard(1);
+        {
+            let mut st = lock_reaper();
+            st.generation = 2;
+            st.running = true;
+        }
+        drop(g1);
+        assert!(
+            lock_reaper().running,
+            "stale ReaperGuard must not clear running for newer generation"
+        );
+        let g2 = ReaperGuard(2);
+        drop(g2);
+        assert!(
+            !lock_reaper().running,
+            "current ReaperGuard must clear running"
+        );
+    }
+
+    #[test]
+    fn reap_item_spawn_failure_drops_item_and_resets_running() {
+        use std::sync::atomic::Ordering;
+        let _lock = REAPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = lock_reaper();
+            st.items.clear();
+            st.running = false;
+        }
+        let guard = NotifyGuard::try_acquire().expect("first guard");
+        #[cfg(unix)]
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        reap_item_with_spawn(
+            ReapItem {
+                child,
+                notify_guard: Some(guard),
+                kill_after: None,
+            },
+            |_| Err(std::io::Error::other("spawn failed")),
+        );
+
+        assert!(
+            !NOTIFY_IN_FLIGHT.load(Ordering::Acquire),
+            "NOTIFY_IN_FLIGHT must clear when reaper spawn fails"
+        );
+        let st = lock_reaper();
+        assert!(!st.running, "running must reset when reaper spawn fails");
+        assert!(st.items.is_empty(), "item must be removed when reaper spawn fails");
     }
 }

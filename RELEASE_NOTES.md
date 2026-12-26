@@ -2,6 +2,16 @@
 
 Pixel-art native desktop studio (`office-desktop`) and terminal office (`office` / `office_mode`) for your AI coding agents (**Claude Code**, **Antigravity**, and **OpenCode**).
 
+## v2.1.3
+
+- **Scoop:** The install command now uses the manifest attached to each release, so it always installs the latest version. The old command, which used `packaging/scoop/office_mode.json` from the repository, installed 2.0.0. If you installed with it, reinstall: `scoop uninstall office_mode`, then `scoop install https://github.com/Rossonerian/agent-office/releases/latest/download/office_mode.json`. Scoop now also adds an Agent Office Start Menu shortcut.
+- **Windows PowerShell installer:** Uninstalling no longer closes the PowerShell window it runs in. The installer works in Windows PowerShell 5.1 and PowerShell 7, checks the download against `SHA256SUMS.txt` more strictly, and replaces bundled assets safely.
+- **Linux and macOS installer:** The Linux launcher now starts Agent Office even when the install folder is not on `PATH`. `--prefix` installs no longer touch `~/Applications`, and the new `--apps-dir` option sets where the macOS app goes.
+- **Release checks:** Every pull request and every release now builds all five targets and runs them on matching hardware: Linux x86_64 and ARM, macOS Apple silicon and Intel, and Windows. Each build is installed with the real installers (and Scoop on Windows) and must report the right version before anything is published.
+- **Windows hooks:** `office setup` and `office install-hooks` saved Windows hook paths with a `\\?\` prefix that breaks when Claude Code runs hooks through Git Bash, so hooks could silently never fire. Paths are now saved in plain form. If you set up office on Windows before 2.1.3, run `office install-hooks` again (and `office install-hooks --opencode` for OpenCode). Hook paths on network shares (`\\server\share`) are refused; install office on a local drive.
+- **Windows reliability:** Windows tools (`tasklist`, `taskkill`, `powershell`, `clip`) run from System32 with time limits and no flashing console windows; notification text is no longer inserted into the PowerShell script; the hook connection handles slow or closed listeners. The Windows runtime folder moved to `%LOCALAPPDATA%\agent-office\run`: restart any running `office` or `office-desktop` after upgrading.
+- **Stability and size:** Memory used by long sessions is now capped (transcript, router and alert caches), large or growing log files are read in bounded chunks, a pipe deadlock and a zombie-process leak in background commands are fixed, and the desktop app no longer redraws the office when only side panels change. Release binaries are about 16-18% smaller.
+
 ## v2.1.2
 
 - **OpenCode live events work again:** The plugin wrapped each event twice, so the office ignored live OpenCode activity. Events now arrive correctly, including from plugins installed by 2.1.0 and 2.1.1. After upgrading, `office doctor` reports the installed plugin as outdated; run `office install-hooks --opencode` and restart OpenCode to update it.
@@ -87,12 +97,12 @@ irm https://raw.githubusercontent.com/Rossonerian/agent-office/main/scripts/inst
 
 ### Windows (Scoop)
 ```powershell
-scoop install https://raw.githubusercontent.com/Rossonerian/agent-office/main/packaging/scoop/office_mode.json
+scoop install https://github.com/Rossonerian/agent-office/releases/latest/download/office_mode.json
 ```
 
 ## Quickstart
 ```sh
-office install-hooks
+office setup
 office doctor
 office desktop --demo
 office demo
