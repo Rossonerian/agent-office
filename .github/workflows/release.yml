@@ -18,7 +18,8 @@ env:
 jobs:
   preflight:
     name: Preflight
-    runs-on: ubuntu-22.04
+    # ubuntu-24.04 ships Python 3.12; the version check needs tomllib (3.11+).
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
